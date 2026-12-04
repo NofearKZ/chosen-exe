@@ -158,22 +158,19 @@ function AltarQTEClient.Start()
 	local screen = UI.screen("AltarQTEGui", 20)
 	gui = screen
 
-	local frame = UI.apply(Instance.new("Frame"), {
+	local frame = UI.glitchPanel({
 		AnchorPoint = Vector2.new(0.5, 0.5),
-		Position = UDim2.fromScale(0.5, 0.7),
-		Size = UDim2.fromOffset(BAR_WIDTH, 26),
-		BackgroundColor3 = Color3.fromRGB(12, 12, 16),
-		BackgroundTransparency = 0.1,
-		BorderSizePixel = 0,
+		Position = UDim2.fromScale(0.5, 0.68),
+		Size = UDim2.fromOffset(BAR_WIDTH, 30),
+		BackgroundColor3 = Color3.fromRGB(10, 11, 18),
+		BackgroundTransparency = 0.08,
 		Visible = false,
 		Parent = screen,
-	})
-	UI.corner(frame, 6)
-	UI.stroke(frame, Color3.fromRGB(230, 230, 240), 2)
+	}, UI.Colors.AccentCyan)
 	container = frame
 
 	zoneFrame = UI.apply(Instance.new("Frame"), {
-		BackgroundColor3 = Color3.fromRGB(235, 235, 245),
+		BackgroundColor3 = Color3.fromRGB(230, 240, 255),
 		BackgroundTransparency = 0.15,
 		BorderSizePixel = 0,
 		ZIndex = 2,
@@ -188,18 +185,20 @@ function AltarQTEClient.Start()
 	needle = UI.apply(Instance.new("Frame"), {
 		AnchorPoint = Vector2.new(0.5, 0.5),
 		Position = UDim2.fromScale(0, 0.5),
-		Size = UDim2.new(0, 4, 1, 12),
-		BackgroundColor3 = UI.Colors.Killer,
+		Size = UDim2.new(0, 5, 1, 14),
+		BackgroundColor3 = UI.Colors.AccentCrimson,
 		BorderSizePixel = 0,
 		ZIndex = 4,
 		Parent = frame,
 	})
+	UI.corner(needle, 2)
 	hintLabel = UI.label({
 		AnchorPoint = Vector2.new(0.5, 1),
-		Position = UDim2.new(0.5, 0, 0, -8),
+		Position = UDim2.new(0.5, 0, 0, -10),
 		Size = UDim2.new(1, 0, 0, 24),
-		Text = "SKILL CHECK - press [Space]",
-		TextSize = 18,
+		Text = "SKILL CHECK // [SPACE]",
+		TextSize = 16,
+		Font = UI.FontMono,
 		Parent = frame,
 	})
 
@@ -228,8 +227,12 @@ function AltarQTEClient.Start()
 		local position = needlePosition(prompt)
 		local hint = hintLabel
 		if hint ~= nil then
-			hint.Text = if position < 0 then "SKILL CHECK!" else "Press [Space]"
-			hint.TextColor3 = if position < 0 then UI.Colors.Gold else UI.Colors.Text
+			hint.Text = if position < 0 then "⚠ SKILL CHECK INCOMING!" else "HIT [SPACE] IN THE ZONE"
+			hint.TextColor3 = if position < 0 then UI.Colors.Gold else UI.Colors.AccentCyan
+		end
+		local stroke = if container ~= nil then container:FindFirstChildOfClass("UIStroke") else nil
+		if stroke ~= nil then
+			stroke.Color = if position < 0 then UI.Colors.Gold else UI.Colors.AccentCyan
 		end
 		if not prompt.Answered then
 			needleFrame.Position = UDim2.fromScale(math.clamp(position, 0, 1), 0.5)

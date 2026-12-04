@@ -30,10 +30,18 @@ local gui: ScreenGui
 local panel: Frame
 local titleLabel: TextLabel
 local timerLabel: TextLabel
+local timerBarFill: Frame
 local infoLabel: TextLabel
 local eventLabel: TextLabel
 local heroGrid: Frame
 local killerGrid: Frame
+
+local CLASS_COLORS: { [string]: Color3 } = {
+	Runner = Color3.fromRGB(55, 165, 255),
+	Stunner = Color3.fromRGB(255, 165, 55),
+	Scanner = Color3.fromRGB(45, 225, 130),
+	Controller = Color3.fromRGB(70, 240, 235),
+}
 
 local function heroName(heroId: string): string
 	local hero = GameConfigs.SurvivorHeroes[heroId]
@@ -78,7 +86,16 @@ local function makeGrid(title: string, position: UDim2): Frame
 	return grid
 end
 
-local function addOption(grid: Frame, order: number, text: string, subtext: string, color: Color3, enabled: boolean, onClick: () -> ())
+local function addOption(
+	grid: Frame,
+	order: number,
+	text: string,
+	subtext: string,
+	color: Color3,
+	accentColor: Color3,
+	enabled: boolean,
+	onClick: () -> ()
+)
 	local button = UI.button({
 		LayoutOrder = order,
 		Text = "",
@@ -86,21 +103,24 @@ local function addOption(grid: Frame, order: number, text: string, subtext: stri
 		AutoButtonColor = enabled,
 		Parent = grid,
 	})
+	UI.stroke(button, accentColor, if enabled then 1.5 else 1, if enabled then 0.25 else 0.7)
 	UI.label({
-		Position = UDim2.fromOffset(0, 6),
-		Size = UDim2.new(1, 0, 0, 22),
+		Position = UDim2.fromOffset(8, 6),
+		Size = UDim2.new(1, -16, 0, 22),
 		Text = text,
-		TextSize = 17,
+		TextSize = 16,
+		TextXAlignment = Enum.TextXAlignment.Left,
 		TextColor3 = if enabled then Colors.Text else Colors.TextDim,
 		Parent = button,
 	})
 	UI.label({
-		Position = UDim2.fromOffset(0, 28),
-		Size = UDim2.new(1, 0, 0, 18),
+		Position = UDim2.fromOffset(8, 29),
+		Size = UDim2.new(1, -16, 0, 18),
 		Text = subtext,
-		TextSize = 13,
-		TextColor3 = Colors.TextDim,
-		Font = UI.FontRegular,
+		TextSize = 12,
+		Font = UI.FontMono,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextColor3 = if enabled then accentColor else Colors.TextDim,
 		Parent = button,
 	})
 	if enabled then
@@ -169,8 +189,10 @@ local function render(payload: Payload)
 			color = Color3.fromRGB(35, 55, 80)
 		end
 		local hero = GameConfigs.SurvivorHeroes[heroId]
-		local subtext = if banned then "BANNED" elseif takenBy then takenBy else (if hero then hero.Class else "")
-		addOption(heroGrid, index, heroName(heroId), subtext, color, enabled, function()
+		local className = if hero then hero.Class else ""
+		local accent = if banned then Colors.Bad else (CLASS_COLORS[className] or Colors.Survivor)
+		local subtext = if banned then "BANNED" elseif takenBy then `PICKED: {takenBy}` else className
+		addOption(heroGrid, index, heroName(heroId), subtext, color, accent, enabled, function()
 			Remotes.Events.DraftAction:FireServer(action, heroId)
 		end)
 	end
@@ -193,15 +215,17 @@ local function render(payload: Payload)
 		elseif killerId == myVote then
 			color = Color3.fromRGB(110, 60, 30)
 		end
-		local subtext = ""
+		local kCfg = GameConfigs.Killers[killerId]
+		local arch = if kCfg then `{kCfg.PrimaryClass}/{kCfg.SecondaryClass}` else ""
+		local subtext = arch
 		if banned then
 			subtext = "BANNED"
 		elseif killerId == killerPick then
 			subtext = "PICKED"
 		elseif not isKiller and phase == "Ban" then
-			subtext = `{voteCounts[killerId] or 0} vote(s)`
+			subtext = `{voteCounts[killerId] or 0} vote(s) • {arch}`
 		end
-		addOption(killerGrid, index, killerName(killerId), subtext, color, enabled, function()
+		addOption(killerGrid, index, killerName(killerId), subtext, color, Colors.Killer, enabled, function()
 			Remotes.Events.DraftAction:FireServer(action, killerId)
 		end)
 	end
@@ -214,43 +238,52 @@ function DraftUIController.Start()
 	started = true
 
 	gui = UI.screen("DraftGui", 30)
-	panel = UI.panel({
+	panel = UI.glitchPanel({
 		AnchorPoint = Vector2.new(0.5, 0.5),
 		Position = UDim2.fromScale(0.5, 0.5),
 		Size = UDim2.new(0.9, 0, 0.85, 0),
 		BackgroundColor3 = Colors.Background,
-		BackgroundTransparency = 0.05,
+		BackgroundTransparency = 0.04,
 		Visible = false,
 		Parent = gui,
-	})
+	}, Colors.Gold)
 	titleLabel = UI.label({
 		Position = UDim2.fromOffset(24, 16),
-		Size = UDim2.new(1, -220, 0, 40),
-		TextSize = 32,
+		Size = UDim2.new(1, -220, 0, 36),
+		TextSize = 28,
+		Font = UI.FontMono,
 		TextXAlignment = Enum.TextXAlignment.Left,
 		Parent = panel,
 	})
 	timerLabel = UI.label({
 		AnchorPoint = Vector2.new(1, 0),
-		Position = UDim2.new(1, -24, 0, 16),
-		Size = UDim2.fromOffset(180, 40),
-		TextSize = 32,
+		Position = UDim2.new(1, -24, 0, 14),
+		Size = UDim2.fromOffset(180, 36),
+		TextSize = 30,
+		Font = UI.FontMono,
 		TextXAlignment = Enum.TextXAlignment.Right,
 		TextColor3 = Colors.Gold,
 		Parent = panel,
 	})
+	local _, tFill = UI.bar({
+		Position = UDim2.fromOffset(24, 54),
+		Size = UDim2.new(1, -48, 0, 6),
+		Parent = panel,
+	}, Colors.Gold)
+	timerBarFill = tFill
 	infoLabel = UI.label({
-		Position = UDim2.fromOffset(24, 58),
-		Size = UDim2.new(1, -48, 0, 24),
-		TextSize = 18,
+		Position = UDim2.fromOffset(24, 66),
+		Size = UDim2.new(1, -48, 0, 22),
+		TextSize = 16,
 		TextXAlignment = Enum.TextXAlignment.Left,
 		Font = UI.FontRegular,
 		Parent = panel,
 	})
 	eventLabel = UI.label({
-		Position = UDim2.fromOffset(24, 84),
+		Position = UDim2.fromOffset(24, 90),
 		Size = UDim2.new(1, -48, 0, 22),
-		TextSize = 16,
+		TextSize = 15,
+		Font = UI.FontMono,
 		TextXAlignment = Enum.TextXAlignment.Left,
 		TextColor3 = Colors.Gold,
 		Parent = panel,
@@ -285,7 +318,14 @@ function DraftUIController.Start()
 		local payload = current
 		if payload ~= nil then
 			local endsAt = tonumber(payload.EndsAt) or 0
-			timerLabel.Text = `{math.max(0, math.ceil(endsAt - workspace:GetServerTimeNow()))}s`
+			local left = math.max(0, endsAt - workspace:GetServerTimeNow())
+			timerLabel.Text = `{math.ceil(left)}s`
+			local phase = tostring(payload.Phase)
+			local total = if phase == "Ban"
+				then GameConfigs.Draft.BanSeconds
+				elseif phase == "Pick" then GameConfigs.Draft.PickSeconds
+				else GameConfigs.Draft.RevealSeconds
+			timerBarFill.Size = UDim2.fromScale(math.clamp(if total > 0 then left / total else 0, 0, 1), 1)
 		end
 	end)
 end

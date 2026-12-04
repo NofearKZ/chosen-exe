@@ -1,13 +1,19 @@
 --!strict
 --[[
 	LobbyController (client)
-	Full tabbed lobby hub UI (Play | Gacha | Wardrobe | Mastery).
-	Also responds to Remotes.Events.OpenLobbyModal from 3D LobbyHub ProximityPrompts.
+	Glitch-Retro Hub UI:
+	  - Compact bottom Dock Bar (Play | Gacha | Wardrobe | Mastery) + top-right currency strip,
+	    keeping the 3D Lobby Hub unobstructed.
+	  - Centered animated modal triggered by the Dock or 3D LobbyHub ProximityPrompts.
+	  - Gacha Roulette reveal animation with rarity flash & Mythic Pity meter.
+	  - Wardrobe with live rotating 3D ViewportFrame preview (using ReplicatedStorage.StylePreviews).
+	  - Mastery overview across Survivor & Killer archetypes.
 	Hidden automatically while player:GetAttribute("InMatch") == true.
 ]]
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
 
 local GameConfigs = require(ReplicatedStorage.Shared.Configs.GameConfigs)
 local Remotes = require(ReplicatedStorage.Shared.Remotes)
@@ -18,26 +24,24 @@ type LobbyTab = GameConfigs.LobbyTab
 
 local player = Players.LocalPlayer
 local Colors = UI.Colors
+local RarityColors = UI.RarityColors
 
-local TABS: { LobbyTab } = { "Play", "Gacha", "Wardrobe", "Mastery" }
-
-local RARITY_COLORS: { [string]: Color3 } = {
-	Common = Color3.fromRGB(170, 180, 195),
-	Rare = Color3.fromRGB(65, 185, 255),
-	Epic = Color3.fromRGB(185, 80, 255),
-	Legendary = Color3.fromRGB(255, 200, 50),
-	Mythic = Color3.fromRGB(255, 60, 120),
+local TABS: { { Id: LobbyTab, Label: string, Accent: Color3 } } = {
+	{ Id = "Play", Label = "PLAY", Accent = Colors.AccentCyan },
+	{ Id = "Gacha", Label = "GACHA", Accent = Colors.Gold },
+	{ Id = "Wardrobe", Label = "WARDROBE", Accent = Color3.fromRGB(180, 90, 255) },
+	{ Id = "Mastery", Label = "MASTERY", Accent = Colors.Emerald },
 }
 
 local ERROR_TEXT: { [string]: string } = {
 	LeaveQueueFirst = "Leave the queue first.",
 	NotLobby = "Queues are only available in the lobby.",
 	AlreadyQueued = "Already in a queue.",
-	DataNotLoaded = "Your profile is still loading.",
+	DataNotLoaded = "Profile still loading...",
 	TooFast = "Slow down.",
 	NoSpins = "No spins left.",
 	NotEnoughCoins = "Not enough coins.",
-	NotLoaded = "Your profile is still loading.",
+	NotLoaded = "Profile still loading...",
 	NotOwned = "You do not own this style.",
 	InvalidSlot = "Invalid style slot.",
 }
@@ -46,159 +50,260 @@ local LobbyController = {}
 
 local started = false
 local selectedRole: Role = "Survivor"
-local activeTab: LobbyTab = "Play"
-local panelExpanded = true
+local activeTab: LobbyTab? = "Play"
+local selectedPreviewStyle: string = "Speedster_Default"
+local spinning = false
+local cachedProfile: { [string]: any }? = nil
 
+-- Root UI
 local gui: ScreenGui
-local panel: Frame
-local reopenButton: TextButton
-local headerSummary: TextLabel
-local tabButtons: { [LobbyTab]: TextButton } = {}
+local dockFrame: Frame
+local topStrip: Frame
+local topCoinsLabel: TextLabel
+local topSpinsLabel: TextLabel
+local queueBanner: TextLabel
+local modalFrame: Frame
+local modalTitle: TextLabel
+local modalStroke: UIStroke
+local dockButtons: { [LobbyTab]: TextButton } = {}
 local tabPages: { [LobbyTab]: Frame } = {}
 
 -- Play page
 local roleButtons: { [Role]: TextButton } = {}
 local statusLabel: TextLabel
-local playProfileLabel: TextLabel
+local playStatsLabel: TextLabel
 
 -- Gacha page
 local gachaBalanceLabel: TextLabel
 local pityFill: Frame
 local pityLabel: TextLabel
-local spinResultCard: Frame
-local spinResultTitle: TextLabel
-local spinResultSub: TextLabel
+local rouletteBox: Frame
+local rouletteStroke: UIStroke
+local rouletteTitle: TextLabel
+local rouletteSub: TextLabel
 
 -- Wardrobe page
 local slotButtons: { TextButton } = {}
 local wardrobeInfoLabel: TextLabel
 local styleScroll: ScrollingFrame
+local previewViewport: ViewportFrame
+local previewWorld: WorldModel
+local previewRig: Model? = nil
+local previewNameLabel: TextLabel
+local previewMetaLabel: TextLabel
+local previewDescLabel: TextLabel
+local previewEquipBtn: TextButton
+local previewAngle = 0
 
 -- Mastery page
 local masteryScroll: ScrollingFrame
 
-local cachedProfile: { [string]: any }? = nil
+-- Cached list of all style IDs for roulette animation
+local allStyleIds: { string } = {}
+for id in GameConfigs.Styles do
+	table.insert(allStyleIds, id)
+end
+table.sort(allStyleIds)
 
-local function attributeText(name: string, fallback: string?): string
-	local value = player:GetAttribute(name)
-	return if value == nil then (fallback or "-") else tostring(value)
+--------------------------------------------------------------------------------
+-- Helpers
+--------------------------------------------------------------------------------
+
+local function attrText(name: string, fallback: string): string
+	local v = player:GetAttribute(name)
+	return if v == nil then fallback else tostring(v)
 end
 
-local function styleDisplayName(styleId: string): string
+local function styleName(styleId: string): string
 	if styleId == "" then
 		return "(Empty)"
 	end
-	local style = GameConfigs.Styles[styleId]
-	return if style then style.DisplayName else styleId
+	local s = GameConfigs.Styles[styleId]
+	return if s then s.DisplayName else styleId
 end
 
-local function refreshHeader()
-	headerSummary.Text =
-		`Coins: {attributeText("Coins", "0")}   |   Spins: {attributeText("NormalSpins", "0")} / Lucky: {attributeText("LuckySpins", "0")}`
+local function refreshTopStrip()
+	topCoinsLabel.Text = `COINS  {attrText("Coins", "0")}`
+	topSpinsLabel.Text = `SPINS  {attrText("NormalSpins", "0")}   •   LUCKY  {attrText("LuckySpins", "0")}`
 end
 
 local function refreshRoleButtons()
-	for role, button in roleButtons do
+	for role, btn in roleButtons do
 		local active = role == selectedRole
-		button.BackgroundColor3 = if not active
+		btn.BackgroundColor3 = if not active
 			then Colors.PanelLight
 			elseif role == "Killer" then Colors.Killer
 			else Colors.Survivor
 	end
 end
 
-local function refreshPlayTab()
-	local equipped = attributeText("EquippedStyle", "")
-	playProfileLabel.Text = table.concat({
-		`Survivor Rank: {attributeText("SurvivorRank", "D")} ({attributeText("SurvivorMMR", "500")} MMR)`,
-		`Killer Rank: {attributeText("KillerRank", "D")} ({attributeText("KillerMMR", "500")} MMR)`,
-		`Equipped Style: {styleDisplayName(equipped)}`,
+local function refreshPlayPage()
+	local eq = attrText("EquippedStyle", "")
+	playStatsLabel.Text = table.concat({
+		`SURVIVOR RANK:  {attrText("SurvivorRank", "D")}  ({attrText("SurvivorMMR", "500")} MMR)`,
+		`KILLER RANK:    {attrText("KillerRank", "D")}  ({attrText("KillerMMR", "500")} MMR)`,
+		`ACTIVE STYLE:   {styleName(eq)}`,
 	}, "\n")
 end
 
-local function refreshGachaTab()
-	local normalSpins = tonumber(player:GetAttribute("NormalSpins")) or 0
-	local luckySpins = tonumber(player:GetAttribute("LuckySpins")) or 0
+local function refreshGachaPage()
 	local coins = tonumber(player:GetAttribute("Coins")) or 0
+	local nSpins = tonumber(player:GetAttribute("NormalSpins")) or 0
+	local lSpins = tonumber(player:GetAttribute("LuckySpins")) or 0
 	local pity = tonumber(player:GetAttribute("MythicPityCounter")) or 0
 	local maxPity = GameConfigs.Gacha.MythicPity
 
-	gachaBalanceLabel.Text = `Coins: {coins}  |  Normal: {normalSpins}  |  Lucky: {luckySpins}`
+	gachaBalanceLabel.Text = `Coins: {coins}   |   Normal Spins: {nSpins}   |   Lucky Spins: {lSpins}`
 	pityFill.Size = UDim2.fromScale(math.clamp(pity / maxPity, 0, 1), 1)
-	pityLabel.Text = `Mythic Pity: {pity} / {maxPity} ({maxPity - pity} left)`
+	pityLabel.Text = `MYTHIC PITY  {pity} / {maxPity}   ({maxPity - pity} until guaranteed Mythic)`
 end
 
-local function refreshMasteryTab()
-	for _, child in masteryScroll:GetChildren() do
-		if child:IsA("Frame") or child:IsA("TextLabel") then
-			child:Destroy()
-		end
+--------------------------------------------------------------------------------
+-- 3D Wardrobe ViewportFrame Preview
+--------------------------------------------------------------------------------
+
+local function buildPreviewRig(): Model
+	local rig = Instance.new("Model")
+	rig.Name = "PreviewMannequin"
+
+	local function part(name: string, size: Vector3, cf: CFrame, col: Color3): Part
+		local p = Instance.new("Part")
+		p.Name = name
+		p.Size = size
+		p.CFrame = cf
+		p.Color = col
+		p.Material = Enum.Material.SmoothPlastic
+		p.Anchored = true
+		p.TopSurface = Enum.SurfaceType.Smooth
+		p.BottomSurface = Enum.SurfaceType.Smooth
+		p.Parent = rig
+		return p
 	end
 
-	local order = 0
-	local function addSection(title: string, color: Color3, roleKey: "Survivor" | "Killer", classes: { string })
-		order += 1
-		UI.label({
-			LayoutOrder = order,
-			Size = UDim2.new(1, -8, 0, 22),
-			Text = title,
-			TextSize = 15,
-			TextColor3 = color,
-			TextXAlignment = Enum.TextXAlignment.Left,
-			Parent = masteryScroll,
-		})
-		for _, className in classes do
-			order += 1
-			local pts = tonumber(player:GetAttribute(`Mastery_{roleKey}_{className}`)) or 0
-			local tierId = tostring(player:GetAttribute(`MasteryTier_{roleKey}_{className}`) or "I")
-			local nextMin = GameConfigs.ClassMastery.Tiers[#GameConfigs.ClassMastery.Tiers].MinPoints
-			for _, tier in GameConfigs.ClassMastery.Tiers do
-				if pts < tier.MinPoints then
-					nextMin = tier.MinPoints
-					break
-				end
+	local torsoCol = Color3.fromRGB(42, 48, 66)
+	local limbCol = Color3.fromRGB(62, 72, 96)
+	local root = part("HumanoidRootPart", Vector3.new(2, 2, 1), CFrame.new(0, 3, 0), torsoCol)
+	root.Transparency = 1
+	local head = part("Head", Vector3.new(1.2, 1.2, 1.2), CFrame.new(0, 4.6, 0), limbCol)
+	local torso = part("UpperTorso", Vector3.new(2, 2, 1), CFrame.new(0, 3, 0), torsoCol)
+	local rArm = part("RightHand", Vector3.new(0.95, 2, 0.95), CFrame.new(1.5, 3, 0), limbCol)
+	part("LeftHand", Vector3.new(0.95, 2, 0.95), CFrame.new(-1.5, 3, 0), limbCol)
+	local rLeg = part("RightFoot", Vector3.new(0.95, 2, 0.95), CFrame.new(0.5, 1, 0), torsoCol)
+	part("LeftFoot", Vector3.new(0.95, 2, 0.95), CFrame.new(-0.5, 1, 0), torsoCol)
+
+	local function att(parent: BasePart, name: string, pos: Vector3)
+		local a = Instance.new("Attachment")
+		a.Name = name
+		a.Position = pos
+		a.Parent = parent
+	end
+	att(head, "HatAttachment", Vector3.new(0, 0.6, 0))
+	att(head, "HairAttachment", Vector3.new(0, 0.6, 0))
+	att(torso, "BodyBackAttachment", Vector3.new(0, 0.1, 0.5))
+	att(torso, "WaistBackAttachment", Vector3.new(0, -0.75, 0.5))
+	att(rArm, "RightGripAttachment", Vector3.new(0, -0.95, 0))
+	att(rLeg, "RightFootAttachment", Vector3.new(0, -0.8, 0))
+
+	rig.PrimaryPart = root
+	return rig
+end
+
+local function attachPreviewAccessory(rig: Model, template: Instance)
+	if not template:IsA("Accessory") then
+		return
+	end
+	local clone = template:Clone()
+	local handle = clone:FindFirstChild("Handle")
+	if handle == nil or not handle:IsA("BasePart") then
+		clone:Destroy()
+		return
+	end
+	local handleAtt = handle:FindFirstChildOfClass("Attachment")
+	local rigAtt: Attachment? = nil
+	if handleAtt ~= nil then
+		for _, desc in rig:GetDescendants() do
+			if desc:IsA("Attachment") and desc.Name == handleAtt.Name then
+				rigAtt = desc
+				break
 			end
-
-			local card = UI.panel({
-				LayoutOrder = order,
-				Size = UDim2.new(1, -8, 0, 44),
-				BackgroundColor3 = Colors.PanelLight,
-				Parent = masteryScroll,
-			})
-			UI.label({
-				Position = UDim2.fromOffset(10, 4),
-				Size = UDim2.new(1, -20, 0, 18),
-				Text = `{className}  —  Tier {tierId} ({pts} / {nextMin})`,
-				TextSize = 13,
-				TextXAlignment = Enum.TextXAlignment.Left,
-				Parent = card,
-			})
-			local _, fill = UI.bar({
-				Position = UDim2.fromOffset(10, 26),
-				Size = UDim2.new(1, -20, 0, 10),
-				Parent = card,
-			}, color)
-			fill.Size = UDim2.fromScale(math.clamp(if nextMin > 0 then pts / nextMin else 1, 0, 1), 1)
 		end
 	end
+	if rigAtt ~= nil and handleAtt ~= nil then
+		local targetCF = rigAtt.WorldCFrame * handleAtt.CFrame:Inverse()
+		local delta = targetCF * handle.CFrame:Inverse()
+		for _, desc in clone:GetDescendants() do
+			if desc:IsA("BasePart") then
+				desc.Anchored = true
+				desc.CFrame = delta * desc.CFrame
+			elseif desc:IsA("WeldConstraint") or desc:IsA("ParticleEmitter") then
+				desc:Destroy()
+			end
+		end
+	else
+		for _, desc in clone:GetDescendants() do
+			if desc:IsA("BasePart") then
+				desc.Anchored = true
+			end
+		end
+	end
+	clone.Parent = rig
+end
 
-	addSection("SURVIVOR MASTERY", Colors.Survivor, "Survivor", GameConfigs.SurvivorClasses)
-	addSection("KILLER MASTERY", Colors.Killer, "Killer", GameConfigs.KillerClasses)
+local function updateWardrobePreview(styleId: string)
+	selectedPreviewStyle = styleId
+	local style = GameConfigs.Styles[styleId]
+	if style == nil then
+		return
+	end
+
+	local rCol = RarityColors[style.Rarity] or Colors.Text
+	previewNameLabel.Text = style.DisplayName
+	previewNameLabel.TextColor3 = rCol
+	previewMetaLabel.Text = `{string.upper(style.Rarity)}  •  {style.Class}  ({style.Hero})`
+	local classInfo = GameConfigs.SurvivorClassInfo[style.Class]
+	previewDescLabel.Text = if classInfo then classInfo.Description else ""
+
+	local activeSlot = tonumber(player:GetAttribute("ActiveStyleSlot")) or 1
+	local equippedInSlot = tostring(player:GetAttribute(`StyleSlot{activeSlot}`) or "")
+	if equippedInSlot == styleId then
+		previewEquipBtn.Text = `EQUIPPED IN SLOT {activeSlot}`
+		previewEquipBtn.BackgroundColor3 = Color3.fromRGB(36, 120, 72)
+	else
+		previewEquipBtn.Text = `EQUIP TO SLOT {activeSlot}`
+		previewEquipBtn.BackgroundColor3 = Colors.Survivor
+	end
+
+	-- Rebuild 3D rig inside ViewportFrame
+	if previewRig ~= nil then
+		previewRig:Destroy()
+		previewRig = nil
+	end
+	local rig = buildPreviewRig()
+	local previews = ReplicatedStorage:FindFirstChild("StylePreviews")
+	if previews ~= nil then
+		for _, accName in style.Accessories do
+			local tmpl = previews:FindFirstChild(accName)
+			if tmpl ~= nil then
+				attachPreviewAccessory(rig, tmpl)
+			end
+		end
+	end
+	rig.Parent = previewWorld
+	previewRig = rig
 end
 
 local function refreshSlotButtons()
 	local activeSlot = tonumber(player:GetAttribute("ActiveStyleSlot")) or 1
 	for index, button in slotButtons do
 		local slotStyle = tostring(player:GetAttribute(`StyleSlot{index}`) or "")
-		local isSelected = index == activeSlot
-		button.BackgroundColor3 = if isSelected then Colors.Survivor else Colors.PanelLight
-		button.Text = `Slot {index}: {styleDisplayName(slotStyle)}`
+		button.BackgroundColor3 = if index == activeSlot then Colors.Survivor else Colors.PanelLight
+		button.Text = `SLOT {index}: {styleName(slotStyle)}`
 	end
 end
 
 local function rebuildWardrobeList()
 	for _, child in styleScroll:GetChildren() do
-		if child:IsA("Frame") or child:IsA("TextLabel") then
+		if child:IsA("Frame") or child:IsA("TextLabel") or child:IsA("TextButton") then
 			child:Destroy()
 		end
 	end
@@ -209,7 +314,7 @@ local function rebuildWardrobeList()
 		else {}
 
 	local activeSlot = tonumber(player:GetAttribute("ActiveStyleSlot")) or 1
-	local equippedInActive = tostring(player:GetAttribute(`StyleSlot{activeSlot}`) or "")
+	local equippedInSlot = tostring(player:GetAttribute(`StyleSlot{activeSlot}`) or "")
 
 	local ownedIds: { string } = {}
 	for styleId, hasStyle in owned do
@@ -218,13 +323,7 @@ local function rebuildWardrobeList()
 		end
 	end
 
-	local rarityRank: { [string]: number } = {
-		Mythic = 5,
-		Legendary = 4,
-		Epic = 3,
-		Rare = 2,
-		Common = 1,
-	}
+	local rarityRank: { [string]: number } = { Mythic = 5, Legendary = 4, Epic = 3, Rare = 2, Common = 1 }
 	table.sort(ownedIds, function(a: string, b: string): boolean
 		local sa, sb = GameConfigs.Styles[a], GameConfigs.Styles[b]
 		local ra, rb = rarityRank[sa.Rarity] or 0, rarityRank[sb.Rarity] or 0
@@ -237,7 +336,7 @@ local function rebuildWardrobeList()
 	if #ownedIds == 0 then
 		UI.label({
 			Size = UDim2.new(1, -8, 0, 30),
-			Text = "Loading owned styles...",
+			Text = "Loading styles...",
 			TextSize = 14,
 			TextColor3 = Colors.TextDim,
 			Parent = styleScroll,
@@ -245,62 +344,145 @@ local function rebuildWardrobeList()
 		return
 	end
 
+	local previewOwned = false
+	for _, id in ownedIds do
+		if id == selectedPreviewStyle then
+			previewOwned = true
+			break
+		end
+	end
+	if not previewOwned then
+		selectedPreviewStyle = if equippedInSlot ~= "" and GameConfigs.Styles[equippedInSlot] ~= nil
+			then equippedInSlot
+			else ownedIds[1]
+	end
+
 	for order, styleId in ownedIds do
 		local style = GameConfigs.Styles[styleId]
-		local rarityColor = RARITY_COLORS[style.Rarity] or Colors.Text
-		local isEquipped = styleId == equippedInActive
+		local rCol = RarityColors[style.Rarity] or Colors.Text
+		local isEquipped = styleId == equippedInSlot
+		local isSelected = styleId == selectedPreviewStyle
 
-		local card = UI.panel({
+		local card = UI.button({
 			LayoutOrder = order,
-			Size = UDim2.new(1, -8, 0, 50),
-			BackgroundColor3 = Colors.PanelLight,
+			Size = UDim2.new(1, -8, 0, 52),
+			BackgroundColor3 = if isSelected then Color3.fromRGB(36, 44, 68) else Colors.PanelLight,
+			Text = "",
 			Parent = styleScroll,
 		})
-		UI.stroke(card, if isEquipped then Colors.Good else rarityColor, if isEquipped then 2 else 1)
+		UI.stroke(card, if isEquipped then Colors.Good elseif isSelected then Colors.AccentCyan else rCol, if isSelected or isEquipped then 2 else 1)
 
 		UI.label({
 			Position = UDim2.fromOffset(10, 5),
-			Size = UDim2.new(1, -96, 0, 20),
+			Size = UDim2.new(1, -78, 0, 20),
 			Text = style.DisplayName,
-			TextSize = 15,
-			TextColor3 = rarityColor,
+			TextSize = 14,
+			TextColor3 = rCol,
 			TextXAlignment = Enum.TextXAlignment.Left,
 			Parent = card,
 		})
 		UI.label({
-			Position = UDim2.fromOffset(10, 26),
-			Size = UDim2.new(1, -96, 0, 18),
-			Text = `{style.Rarity}  •  {style.Class} ({style.Hero})`,
+			Position = UDim2.fromOffset(10, 27),
+			Size = UDim2.new(1, -78, 0, 18),
+			Text = `{style.Rarity}  •  {style.Class}`,
 			TextSize = 12,
 			TextColor3 = Colors.TextDim,
 			Font = UI.FontRegular,
 			TextXAlignment = Enum.TextXAlignment.Left,
 			Parent = card,
 		})
+		if isEquipped then
+			UI.badge({
+				AnchorPoint = Vector2.new(1, 0.5),
+				Position = UDim2.new(1, -8, 0.5, 0),
+				Size = UDim2.fromOffset(60, 22),
+				Text = "ACTIVE",
+				TextColor3 = Colors.Background,
+				Parent = card,
+			}, Colors.Good)
+		end
 
-		local btn = UI.button({
-			AnchorPoint = Vector2.new(1, 0.5),
-			Position = UDim2.new(1, -8, 0.5, 0),
-			Size = UDim2.fromOffset(76, 32),
-			Text = if isEquipped then "ACTIVE" else "EQUIP",
-			TextSize = 13,
-			BackgroundColor3 = if isEquipped then Color3.fromRGB(40, 120, 70) else Colors.Panel,
-			Parent = card,
-		})
-		btn.Activated:Connect(function()
-			local slot = tonumber(player:GetAttribute("ActiveStyleSlot")) or 1
-			local ok, err = Remotes.Functions.EquipStyle:InvokeServer(slot, styleId)
-			if ok == true then
-				wardrobeInfoLabel.Text = `Equipped {style.DisplayName} in Slot {slot}`
-				wardrobeInfoLabel.TextColor3 = Colors.Good
-				refreshSlotButtons()
-				rebuildWardrobeList()
-			else
-				wardrobeInfoLabel.Text = ERROR_TEXT[tostring(err)] or tostring(err or "Failed")
-				wardrobeInfoLabel.TextColor3 = Colors.Bad
-			end
+		card.Activated:Connect(function()
+			updateWardrobePreview(styleId)
+			rebuildWardrobeList()
 		end)
 	end
+
+	updateWardrobePreview(selectedPreviewStyle)
+end
+
+local function refreshMasteryPage()
+	for _, child in masteryScroll:GetChildren() do
+		if child:IsA("Frame") or child:IsA("TextLabel") then
+			child:Destroy()
+		end
+	end
+
+	local order = 0
+	local function addSection(title: string, color: Color3, roleKey: "Survivor" | "Killer", classes: { string })
+		order += 1
+		UI.label({
+			LayoutOrder = order,
+			Size = UDim2.new(1, -8, 0, 24),
+			Text = title,
+			TextSize = 14,
+			Font = UI.FontMono,
+			TextColor3 = color,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			Parent = masteryScroll,
+		})
+		for _, className in classes do
+			order += 1
+			local pts = tonumber(player:GetAttribute(`Mastery_{roleKey}_{className}`)) or 0
+			local tierId = tostring(player:GetAttribute(`MasteryTier_{roleKey}_{className}`) or "I")
+			local nextMin = GameConfigs.ClassMastery.Tiers[#GameConfigs.ClassMastery.Tiers].MinPoints
+			local nextReward = 0
+			for _, tier in GameConfigs.ClassMastery.Tiers do
+				if pts < tier.MinPoints then
+					nextMin = tier.MinPoints
+					nextReward = ((GameConfigs.Economy.MasteryTierLuckySpins :: any)[tier.Id] :: number?) or 0
+					break
+				end
+			end
+
+			local card = UI.panel({
+				LayoutOrder = order,
+				Size = UDim2.new(1, -8, 0, 48),
+				BackgroundColor3 = Colors.PanelLight,
+				Parent = masteryScroll,
+			})
+			UI.stroke(card, color, 1, 0.65)
+			local rewardText = if nextReward > 0 then `Next: +{nextReward} Lucky Spin` else "MAX GRANDMASTER"
+			UI.label({
+				Position = UDim2.fromOffset(10, 5),
+				Size = UDim2.new(0.6, 0, 0, 18),
+				Text = `{className}  —  Tier {tierId} ({pts}/{nextMin})`,
+				TextSize = 13,
+				TextXAlignment = Enum.TextXAlignment.Left,
+				Parent = card,
+			})
+			UI.label({
+				AnchorPoint = Vector2.new(1, 0),
+				Position = UDim2.new(1, -10, 0, 5),
+				Size = UDim2.new(0.38, 0, 0, 18),
+				Text = rewardText,
+				TextSize = 11,
+				Font = UI.FontMono,
+				TextColor3 = Colors.Gold,
+				TextXAlignment = Enum.TextXAlignment.Right,
+				Parent = card,
+			})
+			local _, fill = UI.bar({
+				Position = UDim2.fromOffset(10, 29),
+				Size = UDim2.new(1, -20, 0, 10),
+				Parent = card,
+			}, color)
+			fill.Size = UDim2.fromScale(math.clamp(if nextMin > 0 then pts / nextMin else 1, 0, 1), 1)
+		end
+	end
+
+	addSection("// SURVIVOR CLASSES", Colors.Survivor, "Survivor", GameConfigs.SurvivorClasses)
+	addSection("// KILLER ARCHETYPES", Colors.Killer, "Killer", GameConfigs.KillerClasses)
 end
 
 local function fetchProfileAsync()
@@ -311,105 +493,171 @@ local function fetchProfileAsync()
 		if ok and type(snapshot) == "table" then
 			cachedProfile = snapshot :: { [string]: any }
 			refreshSlotButtons()
-			rebuildWardrobeList()
+			if activeTab == "Wardrobe" then
+				rebuildWardrobeList()
+			end
 		end
 	end)
 end
 
-local function selectTab(tab: LobbyTab)
-	activeTab = tab
-	for _, name in TABS do
-		local page = tabPages[name]
-		local btn = tabButtons[name]
-		if page ~= nil then
-			page.Visible = name == tab
-		end
-		if btn ~= nil then
-			btn.BackgroundColor3 = if name == tab then Colors.Survivor else Colors.PanelLight
-		end
-	end
-	if tab == "Wardrobe" then
-		fetchProfileAsync()
-		refreshSlotButtons()
-	elseif tab == "Mastery" then
-		refreshMasteryTab()
-	elseif tab == "Gacha" then
-		refreshGachaTab()
-	else
-		refreshPlayTab()
-	end
+--------------------------------------------------------------------------------
+-- Navigation & Modal Control
+--------------------------------------------------------------------------------
+
+local function syncLobbyVisibility()
+	local inMatch = player:GetAttribute("InMatch") == true
+	dockFrame.Visible = not inMatch
+	topStrip.Visible = not inMatch
+	modalFrame.Visible = not inMatch and activeTab ~= nil
 end
 
-local function setVisibleInLobby()
-	local inMatch = player:GetAttribute("InMatch") == true
-	panel.Visible = not inMatch and panelExpanded
-	reopenButton.Visible = not inMatch and not panelExpanded
+local function openTab(tab: LobbyTab?)
+	activeTab = tab
+	local accent = Colors.AccentCyan
+	for _, spec in TABS do
+		local btn = dockButtons[spec.Id]
+		local page = tabPages[spec.Id]
+		local isSelected = spec.Id == tab
+		if btn ~= nil then
+			btn.BackgroundColor3 = if isSelected then spec.Accent else Colors.Panel
+			btn.TextColor3 = if isSelected then Colors.Background else Colors.Text
+		end
+		if page ~= nil then
+			page.Visible = isSelected
+		end
+		if isSelected then
+			accent = spec.Accent
+		end
+	end
+
+	if tab ~= nil then
+		modalTitle.Text = `CHOSEN.EXE  //  {string.upper(tab)}`
+		modalStroke.Color = accent
+		modalFrame.Position = UDim2.new(0.5, 0, 0.51, 0)
+		UI.tween(modalFrame, 0.16, { Position = UDim2.new(0.5, 0, 0.48, 0) })
+
+		if tab == "Wardrobe" then
+			refreshSlotButtons()
+			rebuildWardrobeList()
+			fetchProfileAsync()
+		elseif tab == "Mastery" then
+			refreshMasteryPage()
+		elseif tab == "Gacha" then
+			refreshGachaPage()
+		else
+			refreshPlayPage()
+		end
+	end
+
+	syncLobbyVisibility()
 end
+
+--------------------------------------------------------------------------------
+-- Queue & Gacha Actions
+--------------------------------------------------------------------------------
 
 local function onQueueStatus(status: { [string]: any })
 	local state = tostring(status.State or "Idle")
 	local text = state
 	if state == "Queued" then
-		text = `Queued: {tostring(status.Mode)} as {tostring(status.Role)}`
+		text = `QUEUED: {tostring(status.Mode)} ({tostring(status.Role)})`
 		local waited = tonumber(status.WaitSeconds)
 		if waited ~= nil then
-			text ..= ` ({math.floor(waited)}s)`
+			text ..= `  •  {math.floor(waited)}s`
 		end
 		local killers, survivors = tonumber(status.QueuedKillers), tonumber(status.QueuedSurvivors)
 		if killers ~= nil and survivors ~= nil then
-			text ..= `\nIn queue: {killers} killer(s), {survivors} survivor(s)`
+			text ..= `\nPlayers in queue: {killers} Killer / {survivors} Survivor(s)`
 		end
+		queueBanner.Visible = true
+		queueBanner.Text = text
 	elseif state == "MatchFound" or state == "Teleporting" then
-		text = "Match found! Preparing arena..."
+		text = "MATCH FOUND — LOADING ARENA..."
+		queueBanner.Visible = true
+		queueBanner.Text = text
+	else
+		queueBanner.Visible = false
 	end
-	local errorCode = status.Error
-	if type(errorCode) == "string" then
-		text ..= `\n{ERROR_TEXT[errorCode] or errorCode}`
+	local errCode = status.Error
+	if type(errCode) == "string" then
+		text ..= `\n{ERROR_TEXT[errCode] or errCode}`
 	end
 	statusLabel.Text = text
 end
 
 local function doSpin(lucky: boolean)
-	spinResultTitle.Text = "ROLLING..."
-	spinResultTitle.TextColor3 = Colors.Gold
-	spinResultSub.Text = ""
+	if spinning then
+		return
+	end
+	spinning = true
+	rouletteTitle.Text = "CONNECTING..."
+	rouletteTitle.TextColor3 = Colors.Gold
+	rouletteSub.Text = "Rolling style matrix..."
+
 	local ok, result = Remotes.Functions.RequestSpin:InvokeServer(lucky)
 	if ok == true and type(result) == "table" then
 		local spinResult = result :: { [string]: any }
+		-- Animated glitch roulette reveal
+		for step = 1, 12 do
+			local fakeId = allStyleIds[math.random(1, #allStyleIds)]
+			local fakeStyle = GameConfigs.Styles[fakeId]
+			local fakeCol = RarityColors[fakeStyle.Rarity] or Colors.Text
+			rouletteTitle.Text = string.upper(fakeStyle.DisplayName)
+			rouletteTitle.TextColor3 = fakeCol
+			rouletteStroke.Color = fakeCol
+			task.wait(0.04 + step * 0.008)
+		end
+
 		local rarity = tostring(spinResult.Rarity)
 		local styleId = tostring(spinResult.StyleId)
-		local color = RARITY_COLORS[rarity] or Colors.Gold
+		local color = RarityColors[rarity] or Colors.Gold
 		local pityTag = if spinResult.WasPity then " [MYTHIC PITY!]" else ""
-		spinResultTitle.Text = `{string.upper(rarity)}{pityTag}: {styleDisplayName(styleId)}`
-		spinResultTitle.TextColor3 = color
-		spinResultSub.Text = if spinResult.IsNew
-			then "NEW STYLE UNLOCKED! Check Wardrobe to equip."
+		rouletteTitle.Text = `{string.upper(rarity)}{pityTag}: {styleName(styleId)}`
+		rouletteTitle.TextColor3 = color
+		rouletteStroke.Color = color
+		rouletteStroke.Thickness = if rarity == "Mythic" or rarity == "Legendary" then 3 else 2
+		rouletteSub.Text = if spinResult.IsNew
+			then "NEW STYLE UNLOCKED! Open Wardrobe to preview in 3D & equip."
 			else `Duplicate — refunded +{tostring(spinResult.RefundCoins)} Coins`
-		UI.stroke(spinResultCard, color, 2)
+		if rarity == "Mythic" or rarity == "Legendary" then
+			UI.flash(gui, `{string.upper(rarity)} UNLOCKED: {styleName(styleId)}!`, color, 2.5, 0.2)
+		end
 		fetchProfileAsync()
 	else
-		spinResultTitle.Text = "SPIN FAILED"
-		spinResultTitle.TextColor3 = Colors.Bad
-		spinResultSub.Text = if type(result) == "string" then ERROR_TEXT[result] or result else "Try again"
+		rouletteTitle.Text = "SPIN UNAVAILABLE"
+		rouletteTitle.TextColor3 = Colors.Bad
+		rouletteStroke.Color = Colors.Bad
+		rouletteSub.Text = if type(result) == "string" then ERROR_TEXT[result] or result else "Try again"
 	end
-	refreshHeader()
-	refreshGachaTab()
+
+	spinning = false
+	refreshTopStrip()
+	refreshGachaPage()
 end
 
 local function doBuySpin(lucky: boolean)
+	if spinning then
+		return
+	end
 	local ok, result = Remotes.Functions.BuySpin:InvokeServer(lucky)
 	if ok == true then
-		spinResultTitle.Text = if lucky then "PURCHASED 1 LUCKY SPIN" else "PURCHASED 1 NORMAL SPIN"
-		spinResultTitle.TextColor3 = Colors.Good
-		spinResultSub.Text = "Ready to roll!"
+		rouletteTitle.Text = if lucky then "+1 LUCKY SPIN PURCHASED" else "+1 NORMAL SPIN PURCHASED"
+		rouletteTitle.TextColor3 = Colors.Good
+		rouletteStroke.Color = Colors.Good
+		rouletteSub.Text = "Ready to roll!"
 	else
-		spinResultTitle.Text = "PURCHASE FAILED"
-		spinResultTitle.TextColor3 = Colors.Bad
-		spinResultSub.Text = if type(result) == "string" then ERROR_TEXT[result] or result else "Insufficient coins"
+		rouletteTitle.Text = "PURCHASE FAILED"
+		rouletteTitle.TextColor3 = Colors.Bad
+		rouletteStroke.Color = Colors.Bad
+		rouletteSub.Text = if type(result) == "string" then ERROR_TEXT[result] or result else "Not enough coins"
 	end
-	refreshHeader()
-	refreshGachaTab()
+	refreshTopStrip()
+	refreshGachaPage()
 end
+
+--------------------------------------------------------------------------------
+-- Build UI & Lifecycle
+--------------------------------------------------------------------------------
 
 function LobbyController.Start()
 	if started then
@@ -419,105 +667,139 @@ function LobbyController.Start()
 
 	gui = UI.screen("LobbyGui", 5)
 
-	reopenButton = UI.button({
-		AnchorPoint = Vector2.new(1, 1),
-		Position = UDim2.new(1, -16, 1, -16),
-		Size = UDim2.fromOffset(150, 38),
-		Text = "OPEN MENU",
-		BackgroundColor3 = Colors.Survivor,
+	-- Top-right sleek currency strip
+	topStrip = UI.glitchPanel({
+		AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.new(1, -16, 0, 14),
+		Size = UDim2.fromOffset(330, 44),
+		Parent = gui,
+	}, Colors.Gold)
+	topCoinsLabel = UI.label({
+		Position = UDim2.fromOffset(12, 4),
+		Size = UDim2.new(1, -24, 0, 18),
+		TextSize = 13,
+		Font = UI.FontMono,
+		TextColor3 = Colors.Gold,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Parent = topStrip,
+	})
+	topSpinsLabel = UI.label({
+		Position = UDim2.fromOffset(12, 22),
+		Size = UDim2.new(1, -24, 0, 18),
+		TextSize = 12,
+		Font = UI.FontMono,
+		TextColor3 = Colors.Text,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Parent = topStrip,
+	})
+
+	-- Floating queue banner when queued & modal minimized
+	queueBanner = UI.badge({
+		AnchorPoint = Vector2.new(0.5, 0),
+		Position = UDim2.new(0.5, 0, 0, 14),
+		Size = UDim2.fromOffset(380, 38),
+		Text = "",
+		TextSize = 13,
+		TextColor3 = Colors.AccentCyan,
 		Visible = false,
 		Parent = gui,
-	})
-	reopenButton.Activated:Connect(function()
-		panelExpanded = true
-		setVisibleInLobby()
-	end)
+	}, Colors.Panel)
+	UI.stroke(queueBanner, Colors.AccentCyan, 1.5)
 
-	panel = UI.panel({
-		AnchorPoint = Vector2.new(1, 1),
-		Position = UDim2.new(1, -16, 1, -16),
-		Size = UDim2.fromOffset(370, 470),
+	-- Bottom-center Dock Bar (layout-safe & responsive)
+	dockFrame = UI.glitchPanel({
+		AnchorPoint = Vector2.new(0.5, 1),
+		Position = UDim2.new(0.5, 0, 1, -14),
+		Size = UDim2.new(0.88, 0, 0, 50),
 		Parent = gui,
+	}, Colors.AccentCyan)
+	UI.apply(Instance.new("UISizeConstraint"), {
+		MinSize = Vector2.new(320, 48),
+		MaxSize = Vector2.new(470, 52),
+		Parent = dockFrame,
 	})
-	UI.stroke(panel, Color3.fromRGB(0, 200, 180), 1.5)
-	UI.padding(panel, 10)
+	UI.padding(dockFrame, 6)
+	UI.list(dockFrame, 8, Enum.FillDirection.Horizontal)
 
-	-- Title & minimize button
-	local titleBar = UI.apply(Instance.new("Frame"), {
-		Size = UDim2.new(1, 0, 0, 28),
-		BackgroundTransparency = 1,
-		Parent = panel,
+	for index, spec in TABS do
+		local btn = UI.button({
+			LayoutOrder = index,
+			Size = UDim2.new(0.25, -6, 1, 0),
+			Text = spec.Label,
+			TextSize = 14,
+			Font = UI.FontMono,
+			Parent = dockFrame,
+		})
+		btn.Activated:Connect(function()
+			if activeTab == spec.Id then
+				openTab(nil)
+			else
+				openTab(spec.Id)
+			end
+		end)
+		dockButtons[spec.Id] = btn
+	end
+
+	-- Centered Responsive Modal (scaled neatly with size constraint for mobile/tablet/desktop)
+	modalFrame = UI.glitchPanel({
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.new(0.5, 0, 0.48, 0),
+		Size = UDim2.new(0.86, 0, 0.72, 0),
+		BackgroundTransparency = 0.06,
+		Parent = gui,
+	}, Colors.AccentCyan)
+	UI.apply(Instance.new("UISizeConstraint"), {
+		MinSize = Vector2.new(340, 320),
+		MaxSize = Vector2.new(660, 470),
+		Parent = modalFrame,
 	})
-	UI.label({
-		Size = UDim2.new(1, -34, 1, 0),
-		Text = "CHOSEN.EXE // HUB",
+	modalStroke = modalFrame:FindFirstChildOfClass("UIStroke") :: UIStroke
+	UI.padding(modalFrame, 14)
+
+	-- Modal Header
+	local header = UI.apply(Instance.new("Frame"), {
+		Size = UDim2.new(1, 0, 0, 32),
+		BackgroundTransparency = 1,
+		Parent = modalFrame,
+	})
+	modalTitle = UI.label({
+		Size = UDim2.new(1, -40, 1, 0),
+		Text = "CHOSEN.EXE  //  PLAY",
 		TextSize = 20,
+		Font = UI.FontMono,
 		TextXAlignment = Enum.TextXAlignment.Left,
-		TextColor3 = Colors.Chosen,
-		Parent = titleBar,
+		TextColor3 = Colors.Text,
+		Parent = header,
 	})
 	local closeBtn = UI.button({
 		AnchorPoint = Vector2.new(1, 0),
 		Position = UDim2.fromScale(1, 0),
-		Size = UDim2.fromOffset(28, 26),
-		Text = "—",
-		TextSize = 16,
-		Parent = titleBar,
+		Size = UDim2.fromOffset(32, 30),
+		Text = "X",
+		TextSize = 15,
+		BackgroundColor3 = Color3.fromRGB(70, 28, 38),
+		Parent = header,
 	})
 	closeBtn.Activated:Connect(function()
-		panelExpanded = false
-		setVisibleInLobby()
+		openTab(nil)
 	end)
 
-	headerSummary = UI.label({
-		Position = UDim2.fromOffset(0, 30),
-		Size = UDim2.new(1, 0, 0, 18),
-		TextSize = 13,
-		TextColor3 = Colors.Gold,
-		TextXAlignment = Enum.TextXAlignment.Left,
-		Font = UI.FontRegular,
-		Parent = panel,
-	})
-
-	-- Tab bar
-	local tabBar = UI.apply(Instance.new("Frame"), {
-		Position = UDim2.fromOffset(0, 52),
-		Size = UDim2.new(1, 0, 0, 30),
+	local body = UI.apply(Instance.new("Frame"), {
+		Position = UDim2.fromOffset(0, 40),
+		Size = UDim2.new(1, 0, 1, -40),
 		BackgroundTransparency = 1,
-		Parent = panel,
-	})
-	UI.list(tabBar, 6, Enum.FillDirection.Horizontal)
-	for index, tabName in TABS do
-		local btn = UI.button({
-			LayoutOrder = index,
-			Size = UDim2.new(0.25, -5, 1, 0),
-			Text = tabName,
-			TextSize = 13,
-			Parent = tabBar,
-		})
-		btn.Activated:Connect(function()
-			selectTab(tabName)
-		end)
-		tabButtons[tabName] = btn
-	end
-
-	-- Content container
-	local content = UI.apply(Instance.new("Frame"), {
-		Position = UDim2.fromOffset(0, 90),
-		Size = UDim2.new(1, 0, 1, -90),
-		BackgroundTransparency = 1,
-		Parent = panel,
+		Parent = modalFrame,
 	})
 
-	local function makePage(name: LobbyTab): Frame
+	local function makePage(id: LobbyTab): Frame
 		local page = UI.apply(Instance.new("Frame"), {
-			Name = name,
+			Name = id,
 			Size = UDim2.fromScale(1, 1),
 			BackgroundTransparency = 1,
 			Visible = false,
-			Parent = content,
+			Parent = body,
 		})
-		tabPages[name] = page
+		tabPages[id] = page
 		return page
 	end
 
@@ -525,87 +807,96 @@ function LobbyController.Start()
 	-- PLAY PAGE
 	----------------------------------------------------------------------------
 	local playPage = makePage("Play")
-	UI.list(playPage, 8)
+	UI.list(playPage, 10)
 
 	local roleRow = UI.apply(Instance.new("Frame"), {
 		LayoutOrder = 1,
-		Size = UDim2.new(1, 0, 0, 36),
+		Size = UDim2.new(1, 0, 0, 44),
 		BackgroundTransparency = 1,
 		Parent = playPage,
 	})
-	UI.list(roleRow, 8, Enum.FillDirection.Horizontal)
+	UI.list(roleRow, 10, Enum.FillDirection.Horizontal)
 	local roles: { Role } = { "Survivor", "Killer" }
-	for index, role in roles do
-		local button = UI.button({
-			LayoutOrder = index,
-			Size = UDim2.new(0.5, -4, 1, 0),
-			Text = role,
+	for idx, role in roles do
+		local btn = UI.button({
+			LayoutOrder = idx,
+			Size = UDim2.new(0.5, -5, 1, 0),
+			Text = if role == "Survivor" then "SURVIVOR" else "KILLER (EXE)",
+			TextSize = 16,
 			Parent = roleRow,
 		})
-		button.Activated:Connect(function()
+		btn.Activated:Connect(function()
 			selectedRole = role
 			refreshRoleButtons()
 			Remotes.Events.SelectRole:FireServer(role)
 		end)
-		roleButtons[role] = button
+		roleButtons[role] = btn
 	end
 	refreshRoleButtons()
 
-	local queueRow = UI.apply(Instance.new("Frame"), {
+	local modeRow = UI.apply(Instance.new("Frame"), {
 		LayoutOrder = 2,
-		Size = UDim2.new(1, 0, 0, 38),
+		Size = UDim2.new(1, 0, 0, 48),
 		BackgroundTransparency = 1,
 		Parent = playPage,
 	})
-	UI.list(queueRow, 8, Enum.FillDirection.Horizontal)
-	for index, mode in GameConfigs.Matchmaking.Modes do
-		local button = UI.button({
-			LayoutOrder = index,
-			Size = UDim2.new(0.5, -4, 1, 0),
-			Text = `Play {mode}`,
-			BackgroundColor3 = if mode == "Ranked" then Color3.fromRGB(145, 70, 30) else Color3.fromRGB(45, 120, 75),
-			Parent = queueRow,
+	UI.list(modeRow, 10, Enum.FillDirection.Horizontal)
+	for idx, mode in GameConfigs.Matchmaking.Modes do
+		local btn = UI.button({
+			LayoutOrder = idx,
+			Size = UDim2.new(0.5, -5, 1, 0),
+			Text = if mode == "Casual" then "PLAY CASUAL\n(Gacha Styles)" else "PLAY RANKED\n(30s Draft + MMR)",
+			TextSize = 14,
+			BackgroundColor3 = if mode == "Ranked" then Color3.fromRGB(165, 68, 28) else Color3.fromRGB(32, 130, 82),
+			Parent = modeRow,
 		})
-		button.Activated:Connect(function()
+		btn.Activated:Connect(function()
 			Remotes.Events.SelectRole:FireServer(selectedRole)
 			Remotes.Events.JoinQueue:FireServer(mode)
 		end)
 	end
 
-	local leave = UI.button({
+	local leaveBtn = UI.button({
 		LayoutOrder = 3,
-		Size = UDim2.new(1, 0, 0, 30),
-		Text = "Leave Queue",
+		Size = UDim2.new(1, 0, 0, 32),
+		Text = "LEAVE QUEUE",
+		TextSize = 13,
 		Parent = playPage,
 	})
-	leave.Activated:Connect(function()
+	leaveBtn.Activated:Connect(function()
 		Remotes.Events.LeaveQueue:FireServer()
 	end)
 
 	statusLabel = UI.label({
 		LayoutOrder = 4,
-		Size = UDim2.new(1, 0, 0, 54),
-		Text = "Idle — select role & join a queue.",
+		Size = UDim2.new(1, 0, 0, 46),
+		Text = "Select your role and enter Casual or Ranked matchmaking.",
 		TextSize = 14,
 		TextWrapped = true,
-		TextColor3 = Colors.TextDim,
+		TextColor3 = Colors.AccentCyan,
 		Parent = playPage,
 	})
 
-	playProfileLabel = UI.label({
+	local statsCard = UI.panel({
 		LayoutOrder = 5,
 		Size = UDim2.new(1, 0, 0, 84),
+		BackgroundColor3 = Colors.Background,
+		Parent = playPage,
+	})
+	UI.padding(statsCard, 10)
+	playStatsLabel = UI.label({
+		Size = UDim2.fromScale(1, 1),
 		TextSize = 14,
+		Font = UI.FontMono,
 		TextXAlignment = Enum.TextXAlignment.Left,
 		TextYAlignment = Enum.TextYAlignment.Top,
-		Font = UI.FontRegular,
-		Parent = playPage,
+		Parent = statsCard,
 	})
 
 	UI.label({
 		LayoutOrder = 6,
-		Size = UDim2.new(1, 0, 0, 72),
-		Text = "Controls: [Shift] Sprint  •  [Space] Vault / QTE\n[E] Altar / Rescue  •  [F] Class Skill  •  [G] Ping\nKiller: [LMB] Attack  •  [Q] / [R] Abilities",
+		Size = UDim2.new(1, 0, 0, 52),
+		Text = "SURVIVOR: [Shift] Sprint • [Space] Vault/QTE • [E] Altar/Rescue • [F] Class Skill • [G] Ping\nKILLER: [LMB] Attack • [E] Kick Altar • [Q] / [R] Archetype Abilities",
 		TextSize = 12,
 		TextWrapped = true,
 		TextColor3 = Colors.TextDim,
@@ -617,116 +908,121 @@ function LobbyController.Start()
 	-- GACHA PAGE
 	----------------------------------------------------------------------------
 	local gachaPage = makePage("Gacha")
-	UI.list(gachaPage, 8)
+	UI.list(gachaPage, 10)
 
 	gachaBalanceLabel = UI.label({
 		LayoutOrder = 1,
 		Size = UDim2.new(1, 0, 0, 22),
 		TextSize = 14,
+		Font = UI.FontMono,
 		TextColor3 = Colors.Gold,
 		Parent = gachaPage,
 	})
 
-	local pityContainer = UI.apply(Instance.new("Frame"), {
+	local pityBox = UI.apply(Instance.new("Frame"), {
 		LayoutOrder = 2,
-		Size = UDim2.new(1, 0, 0, 34),
+		Size = UDim2.new(1, 0, 0, 36),
 		BackgroundTransparency = 1,
 		Parent = gachaPage,
 	})
-	local _, pFill = UI.bar({ Size = UDim2.new(1, 0, 0, 12), Parent = pityContainer }, RARITY_COLORS.Mythic)
+	local _, pFill = UI.bar({ Size = UDim2.new(1, 0, 0, 12), Parent = pityBox }, RarityColors.Mythic)
 	pityFill = pFill
 	pityLabel = UI.label({
-		Position = UDim2.fromOffset(0, 14),
+		Position = UDim2.fromOffset(0, 15),
 		Size = UDim2.new(1, 0, 0, 18),
 		TextSize = 12,
+		Font = UI.FontMono,
 		TextColor3 = Colors.TextDim,
-		Parent = pityContainer,
+		Parent = pityBox,
+	})
+
+	rouletteBox = UI.panel({
+		LayoutOrder = 3,
+		Size = UDim2.new(1, 0, 0, 118),
+		BackgroundColor3 = Colors.Background,
+		Parent = gachaPage,
+	})
+	rouletteStroke = UI.stroke(rouletteBox, Colors.Gold, 2)
+	UI.padding(rouletteBox, 12)
+	rouletteTitle = UI.label({
+		Size = UDim2.new(1, 0, 0, 44),
+		Text = "READY TO SPIN",
+		TextSize = 24,
+		Font = UI.FontMono,
+		TextColor3 = Colors.Gold,
+		Parent = rouletteBox,
+	})
+	rouletteSub = UI.label({
+		Position = UDim2.fromOffset(0, 48),
+		Size = UDim2.new(1, 0, 0, 44),
+		Text = "Common 60% • Rare 25% • Epic 11% • Legendary 3.5% • Mythic 0.5%",
+		TextSize = 13,
+		TextWrapped = true,
+		TextColor3 = Colors.TextDim,
+		Font = UI.FontRegular,
+		Parent = rouletteBox,
 	})
 
 	local spinRow = UI.apply(Instance.new("Frame"), {
-		LayoutOrder = 3,
-		Size = UDim2.new(1, 0, 0, 38),
+		LayoutOrder = 4,
+		Size = UDim2.new(1, 0, 0, 44),
 		BackgroundTransparency = 1,
 		Parent = gachaPage,
 	})
-	UI.list(spinRow, 8, Enum.FillDirection.Horizontal)
-	local normalSpinBtn = UI.button({
+	UI.list(spinRow, 10, Enum.FillDirection.Horizontal)
+	local nSpinBtn = UI.button({
 		LayoutOrder = 1,
-		Size = UDim2.new(0.5, -4, 1, 0),
-		Text = "Normal Spin",
-		BackgroundColor3 = Color3.fromRGB(50, 95, 165),
+		Size = UDim2.new(0.5, -5, 1, 0),
+		Text = "NORMAL SPIN",
+		TextSize = 15,
+		BackgroundColor3 = Color3.fromRGB(48, 95, 175),
 		Parent = spinRow,
 	})
-	local luckySpinBtn = UI.button({
+	local lSpinBtn = UI.button({
 		LayoutOrder = 2,
-		Size = UDim2.new(0.5, -4, 1, 0),
-		Text = "Lucky Spin (No Common)",
-		TextSize = 13,
-		BackgroundColor3 = Color3.fromRGB(160, 110, 20),
+		Size = UDim2.new(0.5, -5, 1, 0),
+		Text = "LUCKY SPIN (NO COMMON)",
+		TextSize = 14,
+		BackgroundColor3 = Color3.fromRGB(170, 115, 18),
 		Parent = spinRow,
 	})
-	normalSpinBtn.Activated:Connect(function()
+	nSpinBtn.Activated:Connect(function()
 		doSpin(false)
 	end)
-	luckySpinBtn.Activated:Connect(function()
+	lSpinBtn.Activated:Connect(function()
 		doSpin(true)
 	end)
 
 	local buyRow = UI.apply(Instance.new("Frame"), {
-		LayoutOrder = 4,
-		Size = UDim2.new(1, 0, 0, 32),
+		LayoutOrder = 5,
+		Size = UDim2.new(1, 0, 0, 36),
 		BackgroundTransparency = 1,
 		Parent = gachaPage,
 	})
-	UI.list(buyRow, 8, Enum.FillDirection.Horizontal)
-	local buyNormalBtn = UI.button({
+	UI.list(buyRow, 10, Enum.FillDirection.Horizontal)
+	local buyN = UI.button({
 		LayoutOrder = 1,
-		Size = UDim2.new(0.5, -4, 1, 0),
-		Text = `Buy Spin ({GameConfigs.Economy.NormalSpinCostCoins}c)`,
+		Size = UDim2.new(0.5, -5, 1, 0),
+		Text = `BUY NORMAL SPIN ({GameConfigs.Economy.NormalSpinCostCoins} COINS)`,
 		TextSize = 13,
 		Parent = buyRow,
 	})
-	local buyLuckyBtn = UI.button({
+	local buyL = UI.button({
 		LayoutOrder = 2,
-		Size = UDim2.new(0.5, -4, 1, 0),
-		Text = `Buy Lucky ({GameConfigs.Economy.LuckySpinCostCoins}c)`,
+		Size = UDim2.new(0.5, -5, 1, 0),
+		Text = `BUY LUCKY SPIN ({GameConfigs.Economy.LuckySpinCostCoins} COINS)`,
 		TextSize = 13,
 		Parent = buyRow,
 	})
-	buyNormalBtn.Activated:Connect(function()
+	buyN.Activated:Connect(function()
 		doBuySpin(false)
 	end)
-	buyLuckyBtn.Activated:Connect(function()
+	buyL.Activated:Connect(function()
 		doBuySpin(true)
 	end)
 
-	spinResultCard = UI.panel({
-		LayoutOrder = 5,
-		Size = UDim2.new(1, 0, 0, 96),
-		BackgroundColor3 = Colors.Background,
-		Parent = gachaPage,
-	})
-	UI.padding(spinResultCard, 10)
-	spinResultTitle = UI.label({
-		Size = UDim2.new(1, 0, 0, 28),
-		Text = "READY TO SPIN",
-		TextSize = 17,
-		TextColor3 = Colors.Text,
-		Parent = spinResultCard,
-	})
-	spinResultSub = UI.label({
-		Position = UDim2.fromOffset(0, 32),
-		Size = UDim2.new(1, 0, 0, 44),
-		Text = "Rates: Common 60% • Rare 25% • Epic 11% • Leg 3.5% • Mythic 0.5%",
-		TextSize = 12,
-		TextWrapped = true,
-		TextColor3 = Colors.TextDim,
-		Font = UI.FontRegular,
-		Parent = spinResultCard,
-	})
-
 	----------------------------------------------------------------------------
-	-- WARDROBE PAGE
+	-- WARDROBE PAGE (Left: slots + owned styles | Right: live 3D ViewportFrame)
 	----------------------------------------------------------------------------
 	local wardrobePage = makePage("Wardrobe")
 
@@ -740,16 +1036,16 @@ function LobbyController.Start()
 		local slotBtn = UI.button({
 			LayoutOrder = slot,
 			Size = UDim2.new(1 / GameConfigs.Data.StyleSlotCount, -4, 1, 0),
-			Text = `Slot {slot}`,
-			TextSize = 11,
+			Text = `SLOT {slot}`,
+			TextSize = 12,
 			TextTruncate = Enum.TextTruncate.AtEnd,
 			Parent = slotRow,
 		})
 		slotBtn.Activated:Connect(function()
 			local ok, err = Remotes.Functions.SetActiveStyleSlot:InvokeServer(slot)
 			if ok == true then
-				wardrobeInfoLabel.Text = `Selected Style Slot {slot}`
-				wardrobeInfoLabel.TextColor3 = Colors.Text
+				wardrobeInfoLabel.Text = `Active load slot set to Slot {slot}`
+				wardrobeInfoLabel.TextColor3 = Colors.AccentCyan
 				refreshSlotButtons()
 				rebuildWardrobeList()
 			else
@@ -762,16 +1058,17 @@ function LobbyController.Start()
 
 	wardrobeInfoLabel = UI.label({
 		Position = UDim2.fromOffset(0, 36),
-		Size = UDim2.new(1, 0, 0, 20),
-		Text = "Select a slot above, then equip any owned style below.",
+		Size = UDim2.new(1, 0, 0, 18),
+		Text = "Pick a style to preview its 3D Cyber-Retro accessories.",
 		TextSize = 12,
 		TextColor3 = Colors.TextDim,
 		Parent = wardrobePage,
 	})
 
+	-- Left column: owned styles list
 	styleScroll = UI.apply(Instance.new("ScrollingFrame"), {
-		Position = UDim2.fromOffset(0, 60),
-		Size = UDim2.new(1, 0, 1, -60),
+		Position = UDim2.fromOffset(0, 58),
+		Size = UDim2.new(0.52, -6, 1, -58),
 		BackgroundTransparency = 1,
 		BorderSizePixel = 0,
 		CanvasSize = UDim2.new(0, 0, 0, 0),
@@ -780,6 +1077,83 @@ function LobbyController.Start()
 		Parent = wardrobePage,
 	})
 	UI.list(styleScroll, 6)
+
+	-- Right column: 3D ViewportFrame preview + Equip CTA
+	local previewCol = UI.panel({
+		Position = UDim2.new(0.52, 6, 0, 58),
+		Size = UDim2.new(0.48, -6, 1, -58),
+		BackgroundColor3 = Colors.Background,
+		Parent = wardrobePage,
+	})
+	UI.stroke(previewCol, Color3.fromRGB(165, 85, 255), 1.5, 0.35)
+	UI.padding(previewCol, 8)
+
+	previewViewport = UI.apply(Instance.new("ViewportFrame"), {
+		Size = UDim2.new(1, 0, 0.56, 0),
+		BackgroundColor3 = Color3.fromRGB(16, 18, 28),
+		BackgroundTransparency = 0.1,
+		LightDirection = Vector3.new(-1, -1, -1),
+		Ambient = Color3.fromRGB(165, 175, 200),
+		LightColor = Color3.fromRGB(255, 250, 245),
+		Parent = previewCol,
+	})
+	UI.corner(previewViewport, 6)
+	previewWorld = Instance.new("WorldModel")
+	previewWorld.Parent = previewViewport
+	local vpCam = Instance.new("Camera")
+	vpCam.FieldOfView = 42
+	vpCam.CFrame = CFrame.lookAt(Vector3.new(0, 3.6, -6.5), Vector3.new(0, 3.2, 0))
+	vpCam.Parent = previewViewport
+	previewViewport.CurrentCamera = vpCam
+
+	previewNameLabel = UI.label({
+		Position = UDim2.new(0, 0, 0.58, 0),
+		Size = UDim2.new(1, 0, 0, 22),
+		Text = "Speedster",
+		TextSize = 17,
+		Parent = previewCol,
+	})
+	previewMetaLabel = UI.label({
+		Position = UDim2.new(0, 0, 0.58, 22),
+		Size = UDim2.new(1, 0, 0, 16),
+		Text = "COMMON • Runner",
+		TextSize = 11,
+		Font = UI.FontMono,
+		TextColor3 = Colors.TextDim,
+		Parent = previewCol,
+	})
+	previewDescLabel = UI.label({
+		Position = UDim2.new(0, 0, 0.58, 40),
+		Size = UDim2.new(1, 0, 0, 36),
+		Text = "",
+		TextSize = 11,
+		TextWrapped = true,
+		Font = UI.FontRegular,
+		TextColor3 = Colors.TextDim,
+		Parent = previewCol,
+	})
+	previewEquipBtn = UI.button({
+		AnchorPoint = Vector2.new(0, 1),
+		Position = UDim2.fromScale(0, 1),
+		Size = UDim2.new(1, 0, 0, 36),
+		Text = "EQUIP TO SLOT 1",
+		TextSize = 13,
+		BackgroundColor3 = Colors.Survivor,
+		Parent = previewCol,
+	})
+	previewEquipBtn.Activated:Connect(function()
+		local slot = tonumber(player:GetAttribute("ActiveStyleSlot")) or 1
+		local ok, err = Remotes.Functions.EquipStyle:InvokeServer(slot, selectedPreviewStyle)
+		if ok == true then
+			wardrobeInfoLabel.Text = `Equipped {styleName(selectedPreviewStyle)} into Slot {slot}!`
+			wardrobeInfoLabel.TextColor3 = Colors.Good
+			refreshSlotButtons()
+			rebuildWardrobeList()
+		else
+			wardrobeInfoLabel.Text = ERROR_TEXT[tostring(err)] or tostring(err or "Failed")
+			wardrobeInfoLabel.TextColor3 = Colors.Bad
+		end
+	end)
 
 	----------------------------------------------------------------------------
 	-- MASTERY PAGE
@@ -797,7 +1171,7 @@ function LobbyController.Start()
 	UI.list(masteryScroll, 6)
 
 	----------------------------------------------------------------------------
-	-- Remotes & Attributes
+	-- Events, Attributes & 3D Preview Spin
 	----------------------------------------------------------------------------
 	Remotes.Events.QueueStatus.OnClientEvent:Connect(function(status: unknown)
 		if type(status) == "table" then
@@ -807,9 +1181,7 @@ function LobbyController.Start()
 
 	Remotes.Events.OpenLobbyModal.OnClientEvent:Connect(function(tab: unknown)
 		if tab == "Play" or tab == "Gacha" or tab == "Wardrobe" or tab == "Mastery" then
-			panelExpanded = true
-			setVisibleInLobby()
-			selectTab(tab :: LobbyTab)
+			openTab(tab :: LobbyTab)
 		end
 	end)
 
@@ -821,22 +1193,29 @@ function LobbyController.Start()
 
 	player.AttributeChanged:Connect(function(name: string)
 		if name == "InMatch" then
-			setVisibleInLobby()
+			syncLobbyVisibility()
 			return
 		end
-		refreshHeader()
-		refreshPlayTab()
-		refreshGachaTab()
+		refreshTopStrip()
+		refreshPlayPage()
+		refreshGachaPage()
 		if activeTab == "Wardrobe" then
 			refreshSlotButtons()
+			updateWardrobePreview(selectedPreviewStyle)
 		elseif activeTab == "Mastery" then
-			refreshMasteryTab()
+			refreshMasteryPage()
 		end
 	end)
 
-	setVisibleInLobby()
-	refreshHeader()
-	selectTab("Play")
+	RunService.RenderStepped:Connect(function(dt: number)
+		if activeTab == "Wardrobe" and modalFrame.Visible and previewRig ~= nil then
+			previewAngle += dt * 0.9
+			previewRig:PivotTo(CFrame.new(0, 3, 0) * CFrame.Angles(0, previewAngle, 0))
+		end
+	end)
+
+	refreshTopStrip()
+	openTab("Play")
 	fetchProfileAsync()
 end
 

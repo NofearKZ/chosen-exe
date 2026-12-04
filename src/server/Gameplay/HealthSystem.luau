@@ -173,6 +173,20 @@ end
 function HealthSystem._enterCocoonStage(self: HealthSystem, record: SurvivorRecord, stage: number)
 	record.CocoonStage = stage
 	record.CocoonEndsAt = os.clock() + HealthConfig.CocoonStageSeconds
+	-- Visual escalation on Stage 2: shift Void Crystal Prison from deep violet to danger crimson.
+	local crystal = record.CocoonPart
+	if crystal ~= nil and stage >= 2 then
+		local dangerColor = Color3.fromRGB(215, 25, 65)
+		crystal.Color = dangerColor
+		for _, desc in crystal:GetDescendants() do
+			if desc:IsA("BasePart") then
+				desc.Color = dangerColor
+			elseif desc:IsA("PointLight") then
+				desc.Color = dangerColor
+				desc.Brightness = 3
+			end
+		end
+	end
 	self:_publish(record)
 	Remotes.Events.CocoonStateChanged:FireAllClients(
 		record.Player.UserId,
@@ -191,18 +205,55 @@ function HealthSystem._cocoon(self: HealthSystem, record: SurvivorRecord)
 	local root = getRoot(record.Player)
 	if root ~= nil then
 		root.Anchored = true
+		local stageColor = if nextStage >= 2 then Color3.fromRGB(215, 25, 65) else Color3.fromRGB(130, 35, 220)
 		local crystal = Instance.new("Part")
 		crystal.Name = "VoidCocoon"
-		crystal.Shape = Enum.PartType.Ball
-		crystal.Size = Vector3.new(7, 7, 7)
-		crystal.CFrame = root.CFrame
+		crystal.Size = Vector3.new(4.4, 7.6, 4.4)
+		crystal.CFrame = CFrame.new(root.Position) * CFrame.Angles(0, math.rad(45), 0)
 		crystal.Material = Enum.Material.Glass
-		crystal.Color = Color3.fromRGB(70, 0, 110)
-		crystal.Transparency = 0.35
+		crystal.Color = stageColor
+		crystal.Transparency = 0.32
 		crystal.Anchored = true
 		crystal.CanCollide = false
 		crystal.CanQuery = false
 		crystal:SetAttribute("CocoonUserId", record.Player.UserId)
+
+		-- Faceted outer crystal shards + glitch sparks + beacon light
+		for shardIdx = 1, 6 do
+			local angle = (shardIdx / 6) * math.pi * 2
+			local shard = Instance.new("WedgePart")
+			shard.Name = `Shard_{shardIdx}`
+			shard.Size = Vector3.new(1.2, 6.2, 1.5)
+			shard.CFrame = CFrame.new(root.Position + Vector3.new(math.cos(angle) * 2.1, -0.3, math.sin(angle) * 2.1))
+				* CFrame.Angles(math.rad(12), -angle, 0)
+			shard.Material = Enum.Material.Neon
+			shard.Color = stageColor
+			shard.Transparency = 0.35
+			shard.Anchored = true
+			shard.CanCollide = false
+			shard.CanQuery = false
+			shard.Parent = crystal
+		end
+
+		local light = Instance.new("PointLight")
+		light.Color = stageColor
+		light.Brightness = 2.2
+		light.Range = 22
+		light.Parent = crystal
+
+		local emitter = Instance.new("ParticleEmitter")
+		emitter.Color = ColorSequence.new(stageColor, Color3.fromRGB(15, 10, 22))
+		emitter.LightEmission = 0.8
+		emitter.Rate = 18
+		emitter.Lifetime = NumberRange.new(0.5, 1.0)
+		emitter.Speed = NumberRange.new(2, 5)
+		emitter.Size = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 0.55),
+			NumberSequenceKeypoint.new(1, 0),
+		})
+		emitter.SpreadAngle = Vector2.new(180, 180)
+		emitter.Parent = crystal
+
 		crystal.Parent = workspace
 		record.CocoonPart = crystal
 	end
