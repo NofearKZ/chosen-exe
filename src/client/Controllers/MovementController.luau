@@ -48,9 +48,11 @@ local stamina = MovementConfig.StaminaMax
 local exhaustedUntil = 0 -- os.clock()
 local regenBlockedUntil = 0
 local sprintHeld = false
+local touchSprintHeld = false
 local sprinting = false
 local vaulting = false
 local hoverHeld = false
+local touchHoverHeld = false
 local lastSpringAt = 0
 local knockbackVelocity: Vector3? = nil
 local knockbackUntil = 0
@@ -165,7 +167,7 @@ local function updateSpeed(humanoid: Humanoid, dt: number)
 	local canSprint = isSurvivorRole() and not isSuper()
 	local moving = humanoid.MoveDirection.Magnitude > 0.1
 
-	if sprintHeld and canSprint and moving and clock >= exhaustedUntil and stamina > 0 then
+	if (sprintHeld or touchSprintHeld) and canSprint and moving and clock >= exhaustedUntil and stamina > 0 then
 		sprinting = true
 		stamina = math.max(0, stamina - MovementConfig.StaminaDrainPerSecond * dt)
 		regenBlockedUntil = clock + MovementConfig.StaminaRegenDelaySeconds
@@ -339,7 +341,7 @@ local function updateForcedVelocity(root: BasePart)
 end
 
 local function updateHover(humanoid: Humanoid, root: BasePart)
-	local wantHover = isSuper() and hoverHeld and humanoid.FloorMaterial == Enum.Material.Air
+	local wantHover = isSuper() and (hoverHeld or touchHoverHeld) and humanoid.FloorMaterial == Enum.Material.Air
 	if wantHover then
 		local attachment = hoverAttachment
 		local force = hoverForce
@@ -457,6 +459,69 @@ function MovementController.IsSprinting(): boolean
 	return sprinting
 end
 
+function MovementController.IsVaulting(): boolean
+	return vaulting
+end
+
+function MovementController.IsHovering(): boolean
+	if not isSuper() or not (hoverHeld or touchHoverHeld) then
+		return false
+	end
+	local _, humanoid = getCharacterParts()
+	return humanoid ~= nil and humanoid.FloorMaterial == Enum.Material.Air
+end
+
+function MovementController.SetTouchSprint(held: boolean)
+	touchSprintHeld = held
+end
+
+function MovementController.SetTouchHover(held: boolean)
+	touchHoverHeld = held
+end
+
+function MovementController.TriggerVault(): boolean
+	if vaulting or isSuper() or not isSurvivorRole() or not canAct() then
+		return false
+	end
+	local _, humanoid, root = getCharacterParts()
+	if humanoid == nil or root == nil or humanoid.FloorMaterial == Enum.Material.Air then
+		return false
+	end
+	local barrier, closest = findVaultTarget(root)
+	if barrier == nil or closest == nil then
+		return false
+	end
+	vault(root, barrier, closest)
+	return true
+end
+
+function MovementController.TriggerClassAbility()
+	if player:GetAttribute("InMatch") ~= true or not isSurvivorRole() or isSuper() or not canAct() then
+		return
+	end
+	if MovementController.GetAbilityCooldownRemaining("Class") > 0 then
+		return
+	end
+	local class = player:GetAttribute("SurvivorClass")
+	if class == "Stunner" or class == "Controller" then
+		Remotes.Events.ClassAbility:FireServer()
+	end
+end
+
+function MovementController.TriggerKillerAbility(slot: "Primary" | "Secondary")
+	if player:GetAttribute("InMatch") ~= true or isSurvivorRole() then
+		return
+	end
+	if MovementController.GetAbilityCooldownRemaining(slot) > 0 then
+		return
+	end
+	Remotes.Events.KillerAbility:FireServer(slot)
+end
+
+function MovementController.TriggerSuperAbility(ability: SuperAbility)
+	tryAbility(ability)
+end
+
 function MovementController.GetSuperCooldownRemaining(ability: SuperAbility): number
 	return math.max(0, (superCooldowns[ability] or 0) - os.clock())
 end
@@ -492,17 +557,14 @@ function MovementController.Start()
 			return
 		end
 		if isSurvivorRole() then
-			if input.KeyCode == Enum.KeyCode.F and canAct() and MovementController.GetAbilityCooldownRemaining("Class") <= 0 then
-				local class = player:GetAttribute("SurvivorClass")
-				if class == "Stunner" or class == "Controller" then
-					Remotes.Events.ClassAbility:FireServer()
-				end
+			if input.KeyCode == Enum.KeyCode.F then
+				MovementController.TriggerClassAbility()
 			end
 		else
-			if input.KeyCode == Enum.KeyCode.Q and MovementController.GetAbilityCooldownRemaining("Primary") <= 0 then
-				Remotes.Events.KillerAbility:FireServer("Primary")
-			elseif input.KeyCode == Enum.KeyCode.R and MovementController.GetAbilityCooldownRemaining("Secondary") <= 0 then
-				Remotes.Events.KillerAbility:FireServer("Secondary")
+			if input.KeyCode == Enum.KeyCode.Q then
+				MovementController.TriggerKillerAbility("Primary")
+			elseif input.KeyCode == Enum.KeyCode.R then
+				MovementController.TriggerKillerAbility("Secondary")
 			end
 		end
 	end)

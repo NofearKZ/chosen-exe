@@ -9,13 +9,20 @@
 local Controllers = script.Controllers
 
 local ORDER = {
+	"SettingsController",
 	"MovementController",
 	"InteractionController",
 	"AltarQTEClient",
 	"HUDController",
 	"DraftUIController",
+	"MainMenuController",
 	"LobbyController",
 	"AudioVFXController",
+	"WorldAnimator",
+	"CameraFeelController",
+	"SpectatorController",
+	"AnimationController",
+	"TouchControlsController",
 }
 
 for _, name in ORDER do

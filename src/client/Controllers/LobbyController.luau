@@ -31,6 +31,7 @@ local TABS: { { Id: LobbyTab, Label: string, Accent: Color3 } } = {
 	{ Id = "Gacha", Label = "GACHA", Accent = Colors.Gold },
 	{ Id = "Wardrobe", Label = "WARDROBE", Accent = Color3.fromRGB(180, 90, 255) },
 	{ Id = "Mastery", Label = "MASTERY", Accent = Colors.Emerald },
+	{ Id = "Quests", Label = "QUESTS", Accent = Color3.fromRGB(255, 140, 55) },
 }
 
 local ERROR_TEXT: { [string]: string } = {
@@ -50,10 +51,11 @@ local LobbyController = {}
 
 local started = false
 local selectedRole: Role = "Survivor"
-local activeTab: LobbyTab? = "Play"
+local activeTab: LobbyTab? = nil
 local selectedPreviewStyle: string = "Speedster_Default"
 local spinning = false
 local cachedProfile: { [string]: any }? = nil
+local cachedDailyQuests: { [string]: any }? = nil
 
 -- Root UI
 local gui: ScreenGui
@@ -97,6 +99,16 @@ local previewAngle = 0
 
 -- Mastery page
 local masteryScroll: ScrollingFrame
+
+-- Quests page
+local questsScroll: ScrollingFrame
+local questsHeaderLabel: TextLabel
+
+-- Lookup map for DailyQuest definitions
+local questDefById: { [string]: GameConfigs.DailyQuestDef } = {}
+for _, def in GameConfigs.DailyQuests.Pool do
+	questDefById[def.Id] = def
+end
 
 -- Cached list of all style IDs for roulette animation
 local allStyleIds: { string } = {}
@@ -485,6 +497,133 @@ local function refreshMasteryPage()
 	addSection("// KILLER ARCHETYPES", Colors.Killer, "Killer", GameConfigs.KillerClasses)
 end
 
+local function refreshQuestsPage()
+	for _, child in questsScroll:GetChildren() do
+		if child:IsA("Frame") or child:IsA("TextLabel") then
+			child:Destroy()
+		end
+	end
+
+	local dq = cachedDailyQuests
+	if dq == nil and cachedProfile ~= nil and type(cachedProfile.DailyQuests) == "table" then
+		dq = cachedProfile.DailyQuests :: { [string]: any }
+	end
+
+	local dayKey = if dq and type(dq.DayKey) == "string" and dq.DayKey ~= "" then dq.DayKey else "TODAY"
+	questsHeaderLabel.Text = `DAILY MISSIONS  //  UTC {dayKey}  (Resets 00:00 UTC)`
+
+	local list = if dq and type(dq.Quests) == "table" then (dq.Quests :: { { [string]: any } }) else nil
+	if list == nil or #list == 0 then
+		UI.label({
+			Size = UDim2.new(1, -8, 0, 36),
+			Text = "Loading daily quests...",
+			TextSize = 14,
+			TextColor3 = Colors.TextDim,
+			Parent = questsScroll,
+		})
+		return
+	end
+
+	for order, entry in list do
+		local qId = tostring(entry.Id or "")
+		local def = questDefById[qId]
+		if def ~= nil then
+			local progress = math.min(def.Goal, tonumber(entry.Progress) or 0)
+			local claimed = entry.Claimed == true
+			local ready = progress >= def.Goal and not claimed
+
+			local rewardParts: { string } = {}
+			if def.RewardCoins > 0 then
+				table.insert(rewardParts, `+{def.RewardCoins} Coins`)
+			end
+			if def.RewardNormalSpins > 0 then
+				table.insert(rewardParts, `+{def.RewardNormalSpins} Spin`)
+			end
+			if def.RewardLuckySpins > 0 then
+				table.insert(rewardParts, `+{def.RewardLuckySpins} Lucky Spin`)
+			end
+
+			local card = UI.panel({
+				LayoutOrder = order,
+				Size = UDim2.new(1, -8, 0, 82),
+				BackgroundColor3 = Colors.PanelLight,
+				Parent = questsScroll,
+			})
+			UI.stroke(
+				card,
+				if claimed then Colors.BorderDim elseif ready then Colors.Gold else Color3.fromRGB(255, 140, 55),
+				if ready then 2 else 1.2,
+				if claimed then 0.55 else 0.2
+			)
+
+			UI.label({
+				Position = UDim2.fromOffset(12, 8),
+				Size = UDim2.new(1, -124, 0, 20),
+				Text = def.Title,
+				TextSize = 14,
+				TextColor3 = if claimed then Colors.TextDim else Colors.Text,
+				TextXAlignment = Enum.TextXAlignment.Left,
+				Parent = card,
+			})
+			UI.label({
+				Position = UDim2.fromOffset(12, 30),
+				Size = UDim2.new(1, -124, 0, 16),
+				Text = `REWARD: {table.concat(rewardParts, "  •  ")}`,
+				TextSize = 11,
+				Font = UI.FontMono,
+				TextColor3 = Colors.Gold,
+				TextXAlignment = Enum.TextXAlignment.Left,
+				Parent = card,
+			})
+
+			local _, fill = UI.bar({
+				Position = UDim2.fromOffset(12, 54),
+				Size = UDim2.new(1, -134, 0, 14),
+				Parent = card,
+			}, if claimed then Colors.TextDim elseif ready then Colors.Good else Color3.fromRGB(255, 140, 55))
+			fill.Size = UDim2.fromScale(math.clamp(progress / def.Goal, 0, 1), 1)
+
+			UI.label({
+				Position = UDim2.fromOffset(12, 54),
+				Size = UDim2.new(1, -134, 0, 14),
+				Text = `{math.floor(progress)} / {def.Goal}`,
+				TextSize = 11,
+				Font = UI.FontMono,
+				TextColor3 = Colors.Text,
+				Parent = card,
+			})
+
+			local actionBtn = UI.button({
+				AnchorPoint = Vector2.new(1, 0.5),
+				Position = UDim2.new(1, -12, 0.5, 0),
+				Size = UDim2.fromOffset(96, 36),
+				Text = if claimed then "CLAIMED" elseif ready then "CLAIM" else `{math.floor((progress / def.Goal) * 100)}%`,
+				TextSize = 13,
+				Font = UI.FontMono,
+				BackgroundColor3 = if claimed
+					then Colors.Panel
+					elseif ready then Colors.Gold
+					else Colors.Background,
+				TextColor3 = if ready then Colors.Background else Colors.TextDim,
+				Parent = card,
+			})
+			if ready then
+				actionBtn.Activated:Connect(function()
+					actionBtn.Text = "..."
+					local ok, result = Remotes.Functions.ClaimQuest:InvokeServer(def.Id)
+					if ok == true then
+						UI.flash(gui, `QUEST CLAIMED: {table.concat(rewardParts, " + ")}!`, Colors.Gold, 2.5, 0.2)
+						refreshTopStrip()
+						refreshQuestsPage()
+					else
+						actionBtn.Text = tostring(result or "ERR")
+					end
+				end)
+			end
+		end
+	end
+end
+
 local function fetchProfileAsync()
 	task.spawn(function()
 		local ok, snapshot = pcall(function()
@@ -492,9 +631,14 @@ local function fetchProfileAsync()
 		end)
 		if ok and type(snapshot) == "table" then
 			cachedProfile = snapshot :: { [string]: any }
+			if type((snapshot :: any).DailyQuests) == "table" then
+				cachedDailyQuests = (snapshot :: any).DailyQuests
+			end
 			refreshSlotButtons()
 			if activeTab == "Wardrobe" then
 				rebuildWardrobeList()
+			elseif activeTab == "Quests" then
+				refreshQuestsPage()
 			end
 		end
 	end)
@@ -505,10 +649,13 @@ end
 --------------------------------------------------------------------------------
 
 local function syncLobbyVisibility()
-	local inMatch = player:GetAttribute("InMatch") == true
-	dockFrame.Visible = not inMatch
-	topStrip.Visible = not inMatch
-	modalFrame.Visible = not inMatch and activeTab ~= nil
+	local hidden = player:GetAttribute("InMatch") == true or player:GetAttribute("InMainMenu") == true
+	dockFrame.Visible = not hidden
+	topStrip.Visible = not hidden
+	modalFrame.Visible = not hidden and activeTab ~= nil
+	if hidden then
+		queueBanner.Visible = false
+	end
 end
 
 local function openTab(tab: LobbyTab?)
@@ -542,6 +689,9 @@ local function openTab(tab: LobbyTab?)
 			fetchProfileAsync()
 		elseif tab == "Mastery" then
 			refreshMasteryPage()
+		elseif tab == "Quests" then
+			refreshQuestsPage()
+			fetchProfileAsync()
 		elseif tab == "Gacha" then
 			refreshGachaPage()
 		else
@@ -710,23 +860,23 @@ function LobbyController.Start()
 	dockFrame = UI.glitchPanel({
 		AnchorPoint = Vector2.new(0.5, 1),
 		Position = UDim2.new(0.5, 0, 1, -14),
-		Size = UDim2.new(0.88, 0, 0, 50),
+		Size = UDim2.new(0.92, 0, 0, 50),
 		Parent = gui,
 	}, Colors.AccentCyan)
 	UI.apply(Instance.new("UISizeConstraint"), {
-		MinSize = Vector2.new(320, 48),
-		MaxSize = Vector2.new(470, 52),
+		MinSize = Vector2.new(330, 48),
+		MaxSize = Vector2.new(575, 52),
 		Parent = dockFrame,
 	})
 	UI.padding(dockFrame, 6)
-	UI.list(dockFrame, 8, Enum.FillDirection.Horizontal)
+	UI.list(dockFrame, 6, Enum.FillDirection.Horizontal)
 
 	for index, spec in TABS do
 		local btn = UI.button({
 			LayoutOrder = index,
-			Size = UDim2.new(0.25, -6, 1, 0),
+			Size = UDim2.new(1 / #TABS, -5, 1, 0),
 			Text = spec.Label,
-			TextSize = 14,
+			TextSize = 13,
 			Font = UI.FontMono,
 			Parent = dockFrame,
 		})
@@ -1171,6 +1321,31 @@ function LobbyController.Start()
 	UI.list(masteryScroll, 6)
 
 	----------------------------------------------------------------------------
+	-- QUESTS PAGE
+	----------------------------------------------------------------------------
+	local questsPage = makePage("Quests")
+	questsHeaderLabel = UI.label({
+		Size = UDim2.new(1, 0, 0, 22),
+		Text = "DAILY MISSIONS  //  RESETS 00:00 UTC",
+		TextSize = 13,
+		Font = UI.FontMono,
+		TextColor3 = Color3.fromRGB(255, 160, 75),
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Parent = questsPage,
+	})
+	questsScroll = UI.apply(Instance.new("ScrollingFrame"), {
+		Position = UDim2.fromOffset(0, 28),
+		Size = UDim2.new(1, 0, 1, -28),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		CanvasSize = UDim2.new(0, 0, 0, 0),
+		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		ScrollBarThickness = 5,
+		Parent = questsPage,
+	})
+	UI.list(questsScroll, 8)
+
+	----------------------------------------------------------------------------
 	-- Events, Attributes & 3D Preview Spin
 	----------------------------------------------------------------------------
 	Remotes.Events.QueueStatus.OnClientEvent:Connect(function(status: unknown)
@@ -1180,8 +1355,17 @@ function LobbyController.Start()
 	end)
 
 	Remotes.Events.OpenLobbyModal.OnClientEvent:Connect(function(tab: unknown)
-		if tab == "Play" or tab == "Gacha" or tab == "Wardrobe" or tab == "Mastery" then
+		if tab == "Play" or tab == "Gacha" or tab == "Wardrobe" or tab == "Mastery" or tab == "Quests" then
 			openTab(tab :: LobbyTab)
+		end
+	end)
+
+	Remotes.Events.QuestProgressUpdated.OnClientEvent:Connect(function(dailyQuests: unknown)
+		if type(dailyQuests) == "table" then
+			cachedDailyQuests = dailyQuests :: { [string]: any }
+			if activeTab == "Quests" then
+				refreshQuestsPage()
+			end
 		end
 	end)
 
@@ -1192,7 +1376,7 @@ function LobbyController.Start()
 	end
 
 	player.AttributeChanged:Connect(function(name: string)
-		if name == "InMatch" then
+		if name == "InMatch" or name == "InMainMenu" then
 			syncLobbyVisibility()
 			return
 		end
@@ -1204,6 +1388,8 @@ function LobbyController.Start()
 			updateWardrobePreview(selectedPreviewStyle)
 		elseif activeTab == "Mastery" then
 			refreshMasteryPage()
+		elseif activeTab == "Quests" then
+			refreshQuestsPage()
 		end
 	end)
 
@@ -1215,7 +1401,7 @@ function LobbyController.Start()
 	end)
 
 	refreshTopStrip()
-	openTab("Play")
+	openTab(nil)
 	fetchProfileAsync()
 end
 

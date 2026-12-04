@@ -23,6 +23,7 @@ local GameConfigs = require(ReplicatedStorage.Shared.Configs.GameConfigs)
 local Remotes = require(ReplicatedStorage.Shared.Remotes)
 local UI = require(script.Parent.Parent.Util.UI)
 local MovementController = require(script.Parent.MovementController)
+local SettingsController = require(script.Parent.SettingsController)
 
 type PingType = GameConfigs.PingType
 type CooldownSlotHandle = UI.CooldownSlotHandle
@@ -137,11 +138,12 @@ local pingWheel: Frame
 local pingOptionLabels: { [string]: TextLabel } = {}
 local resultsPanel: Frame? = nil
 
--- World indicators & class auras
+-- World indicators & class/rescue auras
 local chosenBillboard: BillboardGui? = nil
 local chosenCharacterConnection: RBXScriptConnection? = nil
 local scannerHighlights: { [Instance]: Highlight } = {}
 local controllerLinkHighlight: Highlight? = nil
+local cocoonAuras: { [Instance]: { Highlight: Highlight, Billboard: BillboardGui, Label: TextLabel } } = {}
 
 -- Ping wheel state
 local pingWheelOpen = false
@@ -868,6 +870,14 @@ local function showLoudNoise(position: Vector3)
 	end)
 end
 
+local function clearCocoonAuras()
+	for inst, entry in cocoonAuras do
+		entry.Highlight:Destroy()
+		entry.Billboard:Destroy()
+		cocoonAuras[inst] = nil
+	end
+end
+
 local function clearClassAuras()
 	for instance, hl in scannerHighlights do
 		hl:Destroy()
@@ -876,6 +886,77 @@ local function clearClassAuras()
 	if controllerLinkHighlight ~= nil then
 		controllerLinkHighlight:Destroy()
 		controllerLinkHighlight = nil
+	end
+	clearCocoonAuras()
+end
+
+-- DBD-style Void Cocoon aura through walls (Survivors ONLY; suppressed during Signal Jam)
+local function updateCocoonAuras()
+	if not inMatch() or isKiller() or matchState == "Ended" then
+		clearCocoonAuras()
+		return
+	end
+	if workspace:GetAttribute("MatchEvent_AuraRevealEnabled") == 0 then
+		clearCocoonAuras()
+		return
+	end
+
+	local keep: { [Instance]: boolean } = {}
+	for _, child in workspace:GetChildren() do
+		local userId = child:GetAttribute("CocoonUserId")
+		if child:IsA("BasePart") and type(userId) == "number" and userId ~= player.UserId then
+			keep[child] = true
+			local owner = Players:GetPlayerByUserId(userId)
+			local stage = if owner then tonumber(owner:GetAttribute("CocoonStage")) or 1 else 1
+			local endsAt = if owner then tonumber(owner:GetAttribute("CocoonEndsAt")) or 0 else 0
+			local left = math.max(0, math.ceil(endsAt - serverNow()))
+			local auraColor = if stage >= 2 then Color3.fromRGB(235, 35, 70) else Color3.fromRGB(185, 85, 255)
+
+			local entry = cocoonAuras[child]
+			if entry == nil then
+				local hl = UI.apply(Instance.new("Highlight"), {
+					Name = "CocoonRescueAura",
+					Adornee = child,
+					FillColor = auraColor,
+					FillTransparency = 0.55,
+					OutlineColor = auraColor,
+					DepthMode = Enum.HighlightDepthMode.AlwaysOnTop,
+					Parent = child,
+				})
+				local bb = UI.apply(Instance.new("BillboardGui"), {
+					Name = "CocoonRescueMarker",
+					Adornee = child,
+					AlwaysOnTop = true,
+					Size = UDim2.fromOffset(148, 36),
+					StudsOffset = Vector3.new(0, 4.8, 0),
+					LightInfluence = 0,
+					Parent = child,
+				})
+				local lbl = UI.label({
+					Size = UDim2.fromScale(1, 1),
+					Text = "◈ RESCUE",
+					TextColor3 = auraColor,
+					TextSize = 15,
+					Font = UI.FontMono,
+					TextStrokeTransparency = 0.05,
+					Parent = bb,
+				})
+				entry = { Highlight = hl, Billboard = bb, Label = lbl }
+				cocoonAuras[child] = entry
+			end
+			entry.Highlight.FillColor = auraColor
+			entry.Highlight.OutlineColor = auraColor
+			entry.Label.TextColor3 = auraColor
+			entry.Label.Text = if left > 0 then `◈ RESCUE ({left}s)` else "◈ RESCUE"
+		end
+	end
+
+	for inst, entry in cocoonAuras do
+		if not keep[inst] or inst.Parent == nil then
+			entry.Highlight:Destroy()
+			entry.Billboard:Destroy()
+			cocoonAuras[inst] = nil
+		end
 	end
 end
 
@@ -1257,13 +1338,14 @@ local function updateFrame()
 		duelPanel.Visible = false
 	end
 
-	-- Class Auras (Scanner altars & Controller Chosen link)
+	-- Class Auras (Scanner altars & Controller Chosen link) & DBD Void Cocoon rescue auras
 	updateClassAuras()
+	updateCocoonAuras()
 
-	-- Signal Jam HUD jitter
+	-- Signal Jam HUD jitter (honors Settings ReduceGlitch)
 	local noise = workspace:GetAttribute("MatchEvent_HUDNoiseIntensity")
 	local intensity = if type(noise) == "number" then noise else 0
-	if intensity > 0 then
+	if intensity > 0 and not SettingsController.GetBool("ReduceGlitch", false) then
 		local jitter = math.max(1, math.floor(4 * intensity))
 		hudRoot.Position = UDim2.fromOffset(math.random(-jitter, jitter), math.random(-jitter, jitter))
 		noiseOverlay.BackgroundTransparency = 0.9 + math.random() * 0.1

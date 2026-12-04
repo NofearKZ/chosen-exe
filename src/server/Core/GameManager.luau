@@ -24,6 +24,7 @@ local Remotes = require(ReplicatedStorage.Shared.Remotes)
 local ImpactTracker = require(script.Parent.ImpactTracker)
 local Matchmaker = require(script.Parent.Matchmaker)
 local PlayerDataManager = require(script.Parent.PlayerDataManager)
+local DailyQuestsManager = require(script.Parent.Parent.Systems.DailyQuestsManager)
 
 local Gameplay = script.Parent.Parent.Gameplay
 local AbilityManager = require(Gameplay.AbilityManager)
@@ -354,6 +355,18 @@ local function runMatch(info: MatchInfo)
 	end
 
 	local function prepareCharacter(player: Player, cframe: CFrame?)
+		if player == killer then
+			local killerCfg = GameConfigs.Killers[killerId]
+			local morphName = if killerCfg then killerCfg.Morph else ""
+			if morphName ~= "" then
+				expectRespawn[player] = true
+				local morphed = StyleApplier.SwapToKillerMorph(player, morphName, cframe)
+				if morphed ~= nil then
+					return
+				end
+				expectRespawn[player] = nil
+			end
+		end
 		local character = player.Character
 		if character == nil then
 			return
@@ -590,6 +603,11 @@ local function runMatch(info: MatchInfo)
 					PlayerDataManager.AddSpins(player, spinsEarned, false)
 				end
 
+				DailyQuestsManager.RecordMetric(player, "MatchPlayed", 1)
+				if outcome == "Win" then
+					DailyQuestsManager.RecordMetric(player, "MatchWin", 1)
+				end
+
 				Remotes.Events.MatchResults:FireClient(player, {
 					Reason = reason,
 					Verdict = verdict,
@@ -617,10 +635,13 @@ local function runMatch(info: MatchInfo)
 	-- Wiring
 	----------------------------------------------------------------------------
 
-	health.Hit:Connect(function(victim: Player, _attacker: Player?, result: HealthSystem.HitResult)
+	health.Hit:Connect(function(victim: Player, attacker: Player?, result: HealthSystem.HitResult)
 		local hitRoot = getRoot(victim)
 		if hitRoot ~= nil then
 			broadcastVFX(result, hitRoot.Position)
+		end
+		if attacker ~= nil and attacker == killer then
+			DailyQuestsManager.RecordMetric(attacker, "KillerHit", 1)
 		end
 		if result == "RingHit" then
 			impact:RecordKiller("RingHit")
@@ -660,6 +681,7 @@ local function runMatch(info: MatchInfo)
 
 	health.Rescued:Connect(function(target: Player, rescuer: Player)
 		impact:RecordRescue(rescuer)
+		DailyQuestsManager.RecordMetric(rescuer, "CocoonRescue", 1)
 		local targetRoot = getRoot(target)
 		if targetRoot ~= nil then
 			broadcastVFX("CocoonRescue", targetRoot.Position)
@@ -687,10 +709,12 @@ local function runMatch(info: MatchInfo)
 
 	altars.ProgressAdded:Connect(function(player: Player, percent: number)
 		impact:RecordAltarProgress(player, percent)
+		DailyQuestsManager.RecordMetric(player, "AltarPercent", percent)
 	end)
 	altars.QTEResolved:Connect(function(player: Player, result: GameConfigs.QTEResult)
 		if result == "Great" then
 			impact:RecordGreatQTE(player)
+			DailyQuestsManager.RecordMetric(player, "GreatQTE", 1)
 		end
 	end)
 	altars.AltarKicked:Connect(function(kicker: Player, _altarId: string, removed: number)

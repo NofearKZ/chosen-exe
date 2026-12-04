@@ -57,6 +57,17 @@ export type GachaData = {
 	TotalSpins: number,
 }
 
+export type DailyQuestProgress = {
+	Id: string,
+	Progress: number,
+	Claimed: boolean,
+}
+
+export type DailyQuestsData = {
+	DayKey: string,
+	Quests: { DailyQuestProgress },
+}
+
 export type PlayerData = {
 	SchemaVersion: number,
 	Coins: number,
@@ -73,6 +84,7 @@ export type PlayerData = {
 		Survivor: { [string]: number },
 		Killer: { [string]: number },
 	},
+	DailyQuests: DailyQuestsData,
 	Stats: {
 		FirstJoin: number,
 		LastJoin: number,
@@ -219,6 +231,10 @@ local function createTemplate(): PlayerData
 		ClassMastery = {
 			Survivor = survivorMastery,
 			Killer = killerMastery,
+		},
+		DailyQuests = {
+			DayKey = "",
+			Quests = {},
 		},
 		Stats = {
 			FirstJoin = 0,

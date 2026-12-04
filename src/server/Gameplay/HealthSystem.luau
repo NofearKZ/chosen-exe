@@ -23,6 +23,7 @@
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local ServerStorage = game:GetService("ServerStorage")
 
 local GameConfigs = require(ReplicatedStorage.Shared.Configs.GameConfigs)
 local Remotes = require(ReplicatedStorage.Shared.Remotes)
@@ -206,39 +207,55 @@ function HealthSystem._cocoon(self: HealthSystem, record: SurvivorRecord)
 	if root ~= nil then
 		root.Anchored = true
 		local stageColor = if nextStage >= 2 then Color3.fromRGB(215, 25, 65) else Color3.fromRGB(130, 35, 220)
-		local crystal = Instance.new("Part")
-		crystal.Name = "VoidCocoon"
-		crystal.Size = Vector3.new(4.4, 7.6, 4.4)
-		crystal.CFrame = CFrame.new(root.Position) * CFrame.Angles(0, math.rad(45), 0)
-		crystal.Material = Enum.Material.Glass
-		crystal.Color = stageColor
-		crystal.Transparency = 0.32
-		crystal.Anchored = true
-		crystal.CanCollide = false
-		crystal.CanQuery = false
-		crystal:SetAttribute("CocoonUserId", record.Player.UserId)
+		local propsFolder = ServerStorage:FindFirstChild(GameConfigs.World.WorldProps)
+		local meshTemplate = if propsFolder then propsFolder:FindFirstChild("VoidCocoonMesh") else nil
 
-		-- Faceted outer crystal shards + glitch sparks + beacon light
-		for shardIdx = 1, 6 do
-			local angle = (shardIdx / 6) * math.pi * 2
-			local shard = Instance.new("WedgePart")
-			shard.Name = `Shard_{shardIdx}`
-			shard.Size = Vector3.new(1.2, 6.2, 1.5)
-			shard.CFrame = CFrame.new(root.Position + Vector3.new(math.cos(angle) * 2.1, -0.3, math.sin(angle) * 2.1))
-				* CFrame.Angles(math.rad(12), -angle, 0)
-			shard.Material = Enum.Material.Neon
-			shard.Color = stageColor
-			shard.Transparency = 0.35
-			shard.Anchored = true
-			shard.CanCollide = false
-			shard.CanQuery = false
-			shard.Parent = crystal
+		local crystal: BasePart
+		if meshTemplate ~= nil and meshTemplate:IsA("BasePart") then
+			crystal = meshTemplate:Clone()
+			crystal.Name = "VoidCocoon"
+			crystal.CFrame = CFrame.new(root.Position)
+			crystal.Anchored = true
+			crystal.CanCollide = false
+			crystal.CanQuery = false
+			crystal.Transparency = 0.25
+			crystal.Color = stageColor
+		else
+			local part = Instance.new("Part")
+			part.Name = "VoidCocoon"
+			part.Size = Vector3.new(4.4, 7.6, 4.4)
+			part.CFrame = CFrame.new(root.Position) * CFrame.Angles(0, math.rad(45), 0)
+			part.Material = Enum.Material.Glass
+			part.Color = stageColor
+			part.Transparency = 0.32
+			part.Anchored = true
+			part.CanCollide = false
+			part.CanQuery = false
+
+			for shardIdx = 1, 6 do
+				local angle = (shardIdx / 6) * math.pi * 2
+				local shard = Instance.new("WedgePart")
+				shard.Name = `Shard_{shardIdx}`
+				shard.Size = Vector3.new(1.2, 6.2, 1.5)
+				shard.CFrame = CFrame.new(root.Position + Vector3.new(math.cos(angle) * 2.1, -0.3, math.sin(angle) * 2.1))
+					* CFrame.Angles(math.rad(12), -angle, 0)
+				shard.Material = Enum.Material.Neon
+				shard.Color = stageColor
+				shard.Transparency = 0.35
+				shard.Anchored = true
+				shard.CanCollide = false
+				shard.CanQuery = false
+				shard.Parent = part
+			end
+			crystal = part
 		end
+
+		crystal:SetAttribute("CocoonUserId", record.Player.UserId)
 
 		local light = Instance.new("PointLight")
 		light.Color = stageColor
-		light.Brightness = 2.2
-		light.Range = 22
+		light.Brightness = 2.4
+		light.Range = 24
 		light.Parent = crystal
 
 		local emitter = Instance.new("ParticleEmitter")

@@ -90,17 +90,11 @@ function StyleApplier.RemoveMatchAccessories(character: Model)
 	end
 end
 
---[[
-	Replaces player.Character with a clone of ServerStorage.SuperMorphs[morphName] at the
-	current position. Copies the default Animate script so the morph animates.
-	Returns the new character, or nil (old character untouched) if the morph is missing/invalid.
-]]
-function StyleApplier.SwapToMorph(player: Player, morphName: string): Model?
-	local folderName = GameConfigs.World.SuperMorphs
+local function swapCharacterToFolderModel(player: Player, folderName: string, morphName: string, targetCFrame: CFrame?): Model?
 	local folder = getStorageFolder(folderName)
 	local template = if folder then folder:FindFirstChild(morphName) else nil
 	if template == nil or not template:IsA("Model") then
-		warnOnce(`morph:{morphName}`, `[StyleApplier] Super Morph "{morphName}" not found in ServerStorage.{folderName}`)
+		warnOnce(`morph:{folderName}:{morphName}`, `[StyleApplier] Morph "{morphName}" not found in ServerStorage.{folderName}`)
 		return nil
 	end
 
@@ -108,7 +102,7 @@ function StyleApplier.SwapToMorph(player: Player, morphName: string): Model?
 	local humanoid = morph:FindFirstChildOfClass("Humanoid")
 	local root = morph:FindFirstChild("HumanoidRootPart")
 	if humanoid == nil or root == nil or not root:IsA("BasePart") then
-		warnOnce(`morphinvalid:{morphName}`, `[StyleApplier] Super Morph "{morphName}" needs a Humanoid and a HumanoidRootPart`)
+		warnOnce(`morphinvalid:{morphName}`, `[StyleApplier] Morph "{morphName}" needs a Humanoid and a HumanoidRootPart`)
 		morph:Destroy()
 		return nil
 	end
@@ -122,15 +116,21 @@ function StyleApplier.SwapToMorph(player: Player, morphName: string): Model?
 	end
 
 	local oldCharacter = player.Character
+	local spawnCFrame = targetCFrame
 	if oldCharacter ~= nil then
 		local animate = oldCharacter:FindFirstChild("Animate")
 		if animate ~= nil and morph:FindFirstChild("Animate") == nil then
 			animate:Clone().Parent = morph
 		end
-		local oldRoot = oldCharacter:FindFirstChild("HumanoidRootPart")
-		if oldRoot ~= nil and oldRoot:IsA("BasePart") then
-			morph:PivotTo(oldRoot.CFrame)
+		if spawnCFrame == nil then
+			local oldRoot = oldCharacter:FindFirstChild("HumanoidRootPart")
+			if oldRoot ~= nil and oldRoot:IsA("BasePart") then
+				spawnCFrame = oldRoot.CFrame
+			end
 		end
+	end
+	if spawnCFrame ~= nil then
+		morph:PivotTo(spawnCFrame)
 	end
 
 	morph.Name = player.Name
@@ -140,6 +140,22 @@ function StyleApplier.SwapToMorph(player: Player, morphName: string): Model?
 		oldCharacter:Destroy()
 	end
 	return morph
+end
+
+--[[
+	Replaces player.Character with a clone of ServerStorage.SuperMorphs[morphName] at the
+	current position. Copies the default Animate script so the morph animates.
+]]
+function StyleApplier.SwapToMorph(player: Player, morphName: string): Model?
+	return swapCharacterToFolderModel(player, GameConfigs.World.SuperMorphs, morphName, nil)
+end
+
+--[[
+	Replaces a Killer's character with their full custom R15 model from ServerStorage.KillerMorphs.
+	Falls back cleanly (returns nil) if the model is missing so accessories can be used instead.
+]]
+function StyleApplier.SwapToKillerMorph(player: Player, morphName: string, targetCFrame: CFrame?): Model?
+	return swapCharacterToFolderModel(player, GameConfigs.World.KillerMorphs, morphName, targetCFrame)
 end
 
 -- Respawns the player's normal avatar and moves it to `cframe`. Yields.

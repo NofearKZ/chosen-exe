@@ -36,7 +36,9 @@ local InteractionController = {}
 
 local started = false
 local holdingE = false
+local touchHoldingE = false
 local activeHold: Target? = nil -- what the server currently thinks we are holding
+local lastTarget: Target? = nil
 local lastAttackAt = 0
 local promptLabel: TextLabel? = nil
 
@@ -169,6 +171,48 @@ local function promptText(target: Target): string
 	return if activeHold ~= nil then `Charging altar... {percent}%` else `Hold [E] to charge altar - {percent}%`
 end
 
+local function triggerAttack()
+	if not inMatch() or not isKiller() then
+		return
+	end
+	local now = os.clock()
+	if now - lastAttackAt >= HealthConfig.KillerAttackCooldownSeconds then
+		lastAttackAt = now
+		Remotes.Events.KillerAttack:FireServer()
+	end
+end
+
+local function triggerKickIfReady()
+	if not inMatch() then
+		return
+	end
+	local target = findTarget()
+	if target ~= nil and target.Kind == "Kick" then
+		Remotes.Events.AltarKick:FireServer(target.Id)
+	end
+end
+
+function InteractionController.SetTouchInteract(held: boolean)
+	touchHoldingE = held
+	if held then
+		triggerKickIfReady()
+	elseif not holdingE then
+		releaseHold()
+	end
+end
+
+function InteractionController.TriggerKillerAttack()
+	triggerAttack()
+end
+
+function InteractionController.GetActiveHoldKind(): TargetKind?
+	return if activeHold then activeHold.Kind else nil
+end
+
+function InteractionController.GetTargetKind(): TargetKind?
+	return if lastTarget then lastTarget.Kind else nil
+end
+
 --------------------------------------------------------------------------------
 -- Lifecycle
 --------------------------------------------------------------------------------
@@ -195,31 +239,27 @@ function InteractionController.Start()
 		end
 		if input.KeyCode == Enum.KeyCode.E then
 			holdingE = true
-			local target = findTarget()
-			if target ~= nil and target.Kind == "Kick" then
-				Remotes.Events.AltarKick:FireServer(target.Id)
-			end
+			triggerKickIfReady()
 		elseif input.UserInputType == Enum.UserInputType.MouseButton1 and isKiller() then
-			local now = os.clock()
-			if now - lastAttackAt >= HealthConfig.KillerAttackCooldownSeconds then
-				lastAttackAt = now
-				Remotes.Events.KillerAttack:FireServer()
-			end
+			triggerAttack()
 		end
 	end)
 
 	UserInputService.InputEnded:Connect(function(input: InputObject)
 		if input.KeyCode == Enum.KeyCode.E then
 			holdingE = false
-			releaseHold()
+			if not touchHoldingE then
+				releaseHold()
+			end
 		end
 	end)
 
 	RunService.Heartbeat:Connect(function()
 		local target = findTarget()
+		lastTarget = target
 
 		-- Keep the server's view of our hold in sync with what we are looking at.
-		local wanted: Target? = if holdingE and target ~= nil and target.Kind ~= "Kick" then target else nil
+		local wanted: Target? = if (holdingE or touchHoldingE) and target ~= nil and target.Kind ~= "Kick" then target else nil
 		if not sameTarget(wanted, activeHold) then
 			releaseHold()
 			if wanted ~= nil then

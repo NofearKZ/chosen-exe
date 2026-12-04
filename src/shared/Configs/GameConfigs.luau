@@ -28,7 +28,17 @@ export type SuperAbility = "HomingStrike" | "ChaosBurst" | "AuraDash"
 export type PingType = "Help" | "KillerHere" | "Altar" | "OnMyWay" | "Danger"
 export type HandicapRule = "AltarQTEChance" | "RingSpawnInterval" | "AmbientNoiseHints"
 export type KillerAbilitySlot = "Primary" | "Secondary"
-export type LobbyTab = "Play" | "Gacha" | "Wardrobe" | "Mastery"
+export type LobbyTab = "Play" | "Gacha" | "Wardrobe" | "Mastery" | "Quests"
+
+export type DailyQuestDef = {
+	Id: string,
+	Title: string,
+	Metric: "AltarPercent" | "GreatQTE" | "CocoonRescue" | "KillerHit" | "MatchPlayed" | "MatchWin",
+	Goal: number,
+	RewardCoins: number,
+	RewardNormalSpins: number,
+	RewardLuckySpins: number,
+}
 
 export type KillerAbilitySpec = {
 	Id: string,
@@ -79,7 +89,8 @@ export type KillerConfig = {
 	SecondaryClass: KillerClass,
 	DuelMaxHP: number, -- HP bar in the 1v1 Last Man Standing duel
 	BaseWalkSpeed: number, -- studs/s (Roblox default Humanoid.WalkSpeed is 16)
-	Accessories: { string }, -- names in ServerStorage.StyleAccessories
+	Morph: string, -- Full rigged R15 model name in ServerStorage.KillerMorphs
+	Accessories: { string }, -- fallback accessory names in ServerStorage.StyleAccessories
 }
 
 export type RankTier = {
@@ -388,6 +399,7 @@ local Killers: { [string]: KillerConfig } = {
 		SecondaryClass = "Stealth",
 		DuelMaxHP = 300,
 		BaseWalkSpeed = 18,
+		Morph = "Morph_Killer_OriginalX",
 		Accessories = { "Acc_Killer_OriginalX_Head" },
 	},
 	AncientX = {
@@ -396,6 +408,7 @@ local Killers: { [string]: KillerConfig } = {
 		SecondaryClass = "Juggernaut",
 		DuelMaxHP = 360,
 		BaseWalkSpeed = 16.5,
+		Morph = "Morph_Killer_AncientX",
 		Accessories = { "Acc_Killer_AncientX_Head" },
 	},
 	CursedPlush = {
@@ -404,6 +417,7 @@ local Killers: { [string]: KillerConfig } = {
 		SecondaryClass = "Controller",
 		DuelMaxHP = 280,
 		BaseWalkSpeed = 17.5,
+		Morph = "Morph_Killer_CursedPlush",
 		Accessories = { "Acc_Killer_CursedPlush_Head" },
 	},
 	Mimic = {
@@ -412,6 +426,7 @@ local Killers: { [string]: KillerConfig } = {
 		SecondaryClass = "Chaser",
 		DuelMaxHP = 290,
 		BaseWalkSpeed = 17.5,
+		Morph = "Morph_Killer_Mimic",
 		Accessories = { "Acc_Killer_Mimic_Head" },
 	},
 }
@@ -864,6 +879,91 @@ local Audio = {
 	BaseTerrorRadius = 56, -- studs, scaled by MatchEvent_TerrorRadiusMultiplier (BloodFog)
 	AmbientNoiseIntervalSeconds = 11,
 	AmbientNoiseRange = 95,
+	-- Paste your own uploaded Roblox Audio rbxassetid:// strings here;
+	-- AudioVFXController automatically crossfades between states and honors Settings Music Volume.
+	Music = {
+		Menu = "",
+		Lobby = "",
+		MatchAmbient = "",
+		Chase = "",
+		Showdown = "",
+		Duel = "",
+		Victory = "",
+		Defeat = "",
+	},
+}
+
+-- Published R15 animation AssetIds (empty string = automatically uses ReplicatedStorage.Animations clip in Studio).
+local Animations = {
+	KillerSwing = "",
+	AltarKick = "",
+	AltarCharge = "",
+	InjuredRun = "",
+	DownedCrawl = "",
+	Vault = "",
+	SuperHover = "",
+}
+
+local DailyQuestPool: { DailyQuestDef } = {
+	{
+		Id = "AltarCharge150",
+		Title = "Charge 150% total Altar progress",
+		Metric = "AltarPercent",
+		Goal = 150,
+		RewardCoins = 120,
+		RewardNormalSpins = 1,
+		RewardLuckySpins = 0,
+	},
+	{
+		Id = "GreatQTE3",
+		Title = "Land 3 Great Skill-Checks",
+		Metric = "GreatQTE",
+		Goal = 3,
+		RewardCoins = 100,
+		RewardNormalSpins = 1,
+		RewardLuckySpins = 0,
+	},
+	{
+		Id = "Rescue1",
+		Title = "Rescue 1 teammate from a Void Cocoon",
+		Metric = "CocoonRescue",
+		Goal = 1,
+		RewardCoins = 150,
+		RewardNormalSpins = 0,
+		RewardLuckySpins = 1,
+	},
+	{
+		Id = "KillerHits5",
+		Title = "Land 5 hits as a Killer",
+		Metric = "KillerHit",
+		Goal = 5,
+		RewardCoins = 140,
+		RewardNormalSpins = 1,
+		RewardLuckySpins = 0,
+	},
+	{
+		Id = "PlayMatches2",
+		Title = "Complete 2 matches",
+		Metric = "MatchPlayed",
+		Goal = 2,
+		RewardCoins = 100,
+		RewardNormalSpins = 1,
+		RewardLuckySpins = 0,
+	},
+	{
+		Id = "WinMatch1",
+		Title = "Win 1 match (any role)",
+		Metric = "MatchWin",
+		Goal = 1,
+		RewardCoins = 180,
+		RewardNormalSpins = 0,
+		RewardLuckySpins = 1,
+	},
+}
+
+local DailyQuests = {
+	ActiveCount = 3,
+	Pool = DailyQuestPool,
 }
 
 -- Instance names the server and client look for.
@@ -880,6 +980,8 @@ local World = {
 	-- ServerStorage folders
 	StyleAccessories = "StyleAccessories",
 	SuperMorphs = "SuperMorphs",
+	KillerMorphs = "KillerMorphs",
+	WorldProps = "WorldProps",
 }
 
 --------------------------------------------------------------------------------
@@ -948,6 +1050,8 @@ local GameConfigs = {
 	KillerAbilities = KillerAbilities,
 	Economy = Economy,
 	Audio = Audio,
+	Animations = Animations,
+	DailyQuests = DailyQuests,
 	World = World,
 
 	Data = Data,

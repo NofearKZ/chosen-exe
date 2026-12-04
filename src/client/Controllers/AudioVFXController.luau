@@ -16,10 +16,12 @@ local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 local SoundService = game:GetService("SoundService")
+local TweenService = game:GetService("TweenService")
 
 local GameConfigs = require(ReplicatedStorage.Shared.Configs.GameConfigs)
 local Remotes = require(ReplicatedStorage.Shared.Remotes)
 local UI = require(script.Parent.Parent.Util.UI)
+local SettingsController = require(script.Parent.SettingsController)
 
 local player = Players.LocalPlayer
 local AudioConfig = GameConfigs.Audio
@@ -45,14 +47,42 @@ local vignetteFrame: Frame? = nil
 local lastAmbientRollAt = 0
 local injuredEffects: { [Player]: { Instance } } = {}
 
+-- Adaptive Music Crossfader (uses user-supplied rbxassetid:// slots in GameConfigs.Audio.Music)
+local musicChannelA: Sound? = nil
+local musicChannelB: Sound? = nil
+local activeMusicSlot = "A"
+local currentMusicState = ""
+local currentMusicId = ""
+local matchMusicPhase = "None"
+local matchMusicScenario = ""
+local resultMusicTrack: string? = nil
+local resultMusicUntil = 0
+local inChase = false
+
 --------------------------------------------------------------------------------
 -- Sound helpers
 --------------------------------------------------------------------------------
 
+local function sfxScale(): number
+	return SettingsController.GetNumber("SFXVolume", 0.85)
+end
+
+local function terrorScale(): number
+	return SettingsController.GetNumber("TerrorVolume", 0.85)
+end
+
+local function musicScale(): number
+	return SettingsController.GetNumber("MusicVolume", 0.7)
+end
+
 local function play2D(soundId: string, volume: number, speed: number?)
+	local finalVol = volume * sfxScale()
+	if finalVol <= 0.005 then
+		return
+	end
 	local sound = Instance.new("Sound")
 	sound.SoundId = soundId
-	sound.Volume = volume
+	sound.Volume = finalVol
 	sound.PlaybackSpeed = speed or 1
 	sound.Parent = SoundService
 	sound:Play()
@@ -60,6 +90,10 @@ local function play2D(soundId: string, volume: number, speed: number?)
 end
 
 local function play3D(soundId: string, position: Vector3, volume: number, speed: number?, maxDist: number?)
+	local finalVol = volume * sfxScale()
+	if finalVol <= 0.005 then
+		return
+	end
 	local anchor = Instance.new("Part")
 	anchor.Name = "SFXAnchor"
 	anchor.Anchored = true
@@ -73,7 +107,7 @@ local function play3D(soundId: string, position: Vector3, volume: number, speed:
 
 	local sound = Instance.new("Sound")
 	sound.SoundId = soundId
-	sound.Volume = volume
+	sound.Volume = finalVol
 	sound.PlaybackSpeed = speed or 1
 	sound.RollOffMode = Enum.RollOffMode.InverseTapered
 	sound.RollOffMinDistance = 8
@@ -83,11 +117,83 @@ local function play3D(soundId: string, position: Vector3, volume: number, speed:
 	Debris:AddItem(anchor, 4)
 end
 
+local function resolveDesiredMusicState(): string
+	if resultMusicTrack ~= nil and os.clock() < resultMusicUntil then
+		return resultMusicTrack
+	end
+	if player:GetAttribute("InMainMenu") == true then
+		return "Menu"
+	end
+	if player:GetAttribute("InMatch") ~= true then
+		return "Lobby"
+	end
+	if matchMusicPhase == "Showdown" then
+		return if matchMusicScenario == "Duel" then "Duel" else "Showdown"
+	end
+	if inChase then
+		return "Chase"
+	end
+	return "MatchAmbient"
+end
+
+local function updateAdaptiveMusic()
+	local chA = musicChannelA
+	local chB = musicChannelB
+	if chA == nil or chB == nil then
+		return
+	end
+
+	local desiredState = resolveDesiredMusicState()
+	local musicTable = AudioConfig.Music :: { [string]: string }
+	local desiredId = musicTable[desiredState] or ""
+	local targetVol = 0.55 * musicScale()
+
+	if desiredState ~= currentMusicState or desiredId ~= currentMusicId then
+		currentMusicState = desiredState
+		currentMusicId = desiredId
+
+		local outgoing = if activeMusicSlot == "A" then chA else chB
+		local incoming = if activeMusicSlot == "A" then chB else chA
+		activeMusicSlot = if activeMusicSlot == "A" then "B" else "A"
+
+		TweenService:Create(outgoing, TweenInfo.new(0.85, Enum.EasingStyle.Sine, Enum.EasingDirection.Out), {
+			Volume = 0,
+		}):Play()
+		task.delay(0.9, function()
+			if outgoing.Volume <= 0.01 then
+				outgoing:Stop()
+			end
+		end)
+
+		if desiredId ~= "" then
+			incoming.SoundId = desiredId
+			incoming.Looped = desiredState ~= "Victory" and desiredState ~= "Defeat"
+			incoming.Volume = 0
+			incoming:Play()
+			TweenService:Create(incoming, TweenInfo.new(0.85, Enum.EasingStyle.Sine, Enum.EasingDirection.In), {
+				Volume = targetVol,
+			}):Play()
+		else
+			incoming:Stop()
+			incoming.Volume = 0
+		end
+	else
+		-- Keep active channel synced when user adjusts Music Volume slider in Settings
+		local currentChannel = if activeMusicSlot == "A" then chA else chB
+		if currentChannel.IsPlaying and math.abs(currentChannel.Volume - targetVol) > 0.02 then
+			currentChannel.Volume = targetVol
+		end
+	end
+end
+
 --------------------------------------------------------------------------------
 -- VFX helpers
 --------------------------------------------------------------------------------
 
 local function spawnShockwave(position: Vector3, color: Color3, maxRadius: number, duration: number)
+	if SettingsController.GetBool("LowVFX", false) then
+		return
+	end
 	local part = Instance.new("Part")
 	part.Name = "ShockwaveVFX"
 	part.Shape = Enum.PartType.Ball
@@ -120,6 +226,9 @@ local function spawnShockwave(position: Vector3, color: Color3, maxRadius: numbe
 end
 
 local function spawnBurst(position: Vector3, color: Color3, count: number, speed: number?, lifetime: number?)
+	if SettingsController.GetBool("LowVFX", false) then
+		return
+	end
 	local anchor = Instance.new("Part")
 	anchor.Name = "BurstVFX"
 	anchor.Anchored = true
@@ -315,6 +424,8 @@ local function updateTerrorAndAmbient()
 	if not inMatch or not isSurvivor or not alive or myRoot == nil or not myRoot:IsA("BasePart") then
 		sound.Volume = 0
 		frame.Visible = false
+		inChase = false
+		updateAdaptiveMusic()
 		return
 	end
 
@@ -322,6 +433,8 @@ local function updateTerrorAndAmbient()
 	if killer == nil or killerRoot == nil then
 		sound.Volume = 0
 		frame.Visible = false
+		inChase = false
+		updateAdaptiveMusic()
 		return
 	end
 
@@ -334,18 +447,23 @@ local function updateTerrorAndAmbient()
 	if stealthed or distance >= radius then
 		sound.Volume = 0
 		frame.Visible = false
+		inChase = false
 	else
 		local closeness = math.clamp(1 - (distance / radius), 0, 1)
-		sound.Volume = 0.08 + closeness * 0.62
+		inChase = closeness >= 0.35
+		sound.Volume = (0.08 + closeness * 0.62) * terrorScale()
 		sound.PlaybackSpeed = 0.85 + closeness * 0.65
-		if not sound.IsPlaying then
+		if not sound.IsPlaying and sound.Volume > 0.005 then
 			sound:Play()
 		end
 		frame.Visible = true
-		local pulse = 0.5 + 0.5 * math.sin(os.clock() * (4 + closeness * 7))
-		stroke.Transparency = math.clamp(0.95 - closeness * 0.65 * (0.6 + 0.4 * pulse), 0.15, 0.96)
-		stroke.Thickness = 6 + closeness * 24
+		local reduceGlitch = SettingsController.GetBool("ReduceGlitch", false)
+		local pulse = if reduceGlitch then 0.5 else (0.5 + 0.5 * math.sin(os.clock() * (4 + closeness * 7)))
+		stroke.Transparency = math.clamp(0.95 - closeness * (if reduceGlitch then 0.4 else 0.65) * (0.6 + 0.4 * pulse), 0.15, 0.96)
+		stroke.Thickness = 6 + closeness * (if reduceGlitch then 14 else 24)
 	end
+
+	updateAdaptiveMusic()
 
 	-- AmbientNoiseHints from HandicapManager (spatial glitch whisper near Killer)
 	local now = os.clock()
@@ -461,6 +579,21 @@ function AudioVFXController.Start()
 	hb.Parent = SoundService
 	heartbeatSound = hb
 
+	-- Dual adaptive soundtrack channels (ready for user tracks in GameConfigs.Audio.Music)
+	local chA = Instance.new("Sound")
+	chA.Name = "MusicChannelA"
+	chA.Looped = true
+	chA.Volume = 0
+	chA.Parent = SoundService
+	musicChannelA = chA
+
+	local chB = Instance.new("Sound")
+	chB.Name = "MusicChannelB"
+	chB.Looped = true
+	chB.Volume = 0
+	chB.Parent = SoundService
+	musicChannelB = chB
+
 	-- Crimson edge vignette for Terror Radius
 	local gui = UI.screen("AtmosphereGui", 2)
 	local frame = UI.apply(Instance.new("Frame"), {
@@ -513,6 +646,22 @@ function AudioVFXController.Start()
 		if typeof(position) == "Vector3" then
 			play3D(SOUNDS.GlitchStatic, position, 0.65, 1.0, 250)
 			spawnShockwave(position, Color3.fromRGB(235, 40, 50), 12, 0.45)
+		end
+	end)
+
+	Remotes.Events.MatchStateChanged.OnClientEvent:Connect(function(payload: unknown)
+		if type(payload) == "table" then
+			local data = payload :: { [string]: any }
+			matchMusicPhase = tostring(data.State or "None")
+			matchMusicScenario = tostring(data.Scenario or "")
+		end
+	end)
+
+	Remotes.Events.MatchResults.OnClientEvent:Connect(function(results: unknown)
+		if type(results) == "table" then
+			local outcome = (results :: { [string]: any }).Outcome
+			resultMusicTrack = if outcome == "Win" then "Victory" else "Defeat"
+			resultMusicUntil = os.clock() + 10
 		end
 	end)
 

@@ -79,7 +79,8 @@ local Remotes = {
 		JoinQueue = event("JoinQueue"), -- C->S (mode: "Casual" | "Ranked")
 		LeaveQueue = event("LeaveQueue"), -- C->S ()
 		QueueStatus = event("QueueStatus"), -- S->C (status table)
-		OpenLobbyModal = event("OpenLobbyModal"), -- S->C (tab: "Play" | "Gacha" | "Wardrobe" | "Mastery")
+		OpenLobbyModal = event("OpenLobbyModal"), -- S->C (tab: "Play" | "Gacha" | "Wardrobe" | "Mastery" | "Quests")
+		QuestProgressUpdated = event("QuestProgressUpdated"), -- S->C (dailyQuests table)
 
 		-- Ranked draft (30s ban & pick)
 		DraftStateChanged = event("DraftStateChanged"), -- S->C (draft state; Killer pick hidden from survivors)
@@ -139,6 +140,9 @@ local Remotes = {
 		-- Gacha & Shop (GachaManager)
 		RequestSpin = func("RequestSpin"), -- C->S (lucky: boolean) -> spin result | (false, errorCode)
 		BuySpin = func("BuySpin"), -- C->S (lucky: boolean) -> (true, {Coins, NormalSpins, LuckySpins}) | (false, errorCode)
+
+		-- Daily Quests (DailyQuestsManager)
+		ClaimQuest = func("ClaimQuest"), -- C->S (questId: string) -> (true, rewardTable) | (false, errorCode)
 	},
 }
 

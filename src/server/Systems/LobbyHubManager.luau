@@ -120,7 +120,7 @@ local function bindHubPrompts()
 	for _, descendant in hub:GetDescendants() do
 		if descendant:IsA("ProximityPrompt") then
 			local tab = descendant:GetAttribute("LobbyTab")
-			if tab == "Play" or tab == "Gacha" or tab == "Wardrobe" or tab == "Mastery" then
+			if tab == "Play" or tab == "Gacha" or tab == "Wardrobe" or tab == "Mastery" or tab == "Quests" then
 				descendant.Triggered:Connect(function(player: Player)
 					if player:GetAttribute("InMatch") ~= true then
 						Remotes.Events.OpenLobbyModal:FireClient(player, tab)
