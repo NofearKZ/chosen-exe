@@ -1,0 +1,1029 @@
+--!strict
+--[[
+	PlayerDataManager (server only)
+	Owner of all persistent player data. Lobby and match places share one DataStore,
+	so profiles are always loaded by UserId here (never trusted from TeleportData).
+
+	- Session lock (UpdateAsync): a second server waits for the first to release the
+	  profile during lobby <-> match teleports and takes over a stale lock after retries.
+	  A server that loses its lock stops saving and kicks the player.
+	- reconcileData: fills fields added in newer versions, keeps unknown fields.
+	- Session cache: everything works on the in-memory copy; saved by autosave,
+	  on leave and on shutdown (BindToClose).
+	- Public values are mirrored into Player attributes for UI / leaderboards.
+	- Studio without API access: falls back to an in-memory store (nothing is saved).
+
+	Mutating functions must not yield. Use Update() for anything without a dedicated helper.
+
+	Usage:
+		local PlayerDataManager = require(ServerScriptService.Server.Core.PlayerDataManager)
+		PlayerDataManager.Start() -- once, from the server bootstrap
+		local data = PlayerDataManager.WaitForProfile(player)
+		PlayerDataManager.AddCoins(player, 50)
+]]
+
+local DataStoreService = game:GetService("DataStoreService")
+local HttpService = game:GetService("HttpService")
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+
+local GameConfigs = require(ReplicatedStorage.Shared.Configs.GameConfigs)
+local Remotes = require(ReplicatedStorage.Shared.Remotes)
+
+type Role = GameConfigs.Role
+type Rarity = GameConfigs.Rarity
+type SurvivorClass = GameConfigs.SurvivorClass
+type RankTier = GameConfigs.RankTier
+type MasteryTier = GameConfigs.MasteryTier
+
+--------------------------------------------------------------------------------
+-- Types
+--------------------------------------------------------------------------------
+
+export type MatchOutcome = "Win" | "Loss" | "Draw"
+
+export type RoleStats = {
+	MMR: number,
+	Wins: number,
+	Losses: number,
+	Draws: number,
+}
+
+export type GachaData = {
+	NormalSpins: number,
+	LuckySpins: number,
+	PityCounter: number, -- spins since the last Mythic
+	TotalSpins: number,
+}
+
+export type PlayerData = {
+	SchemaVersion: number,
+	Coins: number,
+	Gacha: GachaData,
+	OwnedStyles: { [string]: boolean },
+	StyleSlots: { string }, -- style id per slot, "" = empty
+	ActiveStyleSlot: number,
+	Ranked: {
+		Survivor: RoleStats,
+		Killer: RoleStats,
+	},
+	-- Points per class. Survivor and Killer are separate (both have a "Controller" class).
+	ClassMastery: {
+		Survivor: { [string]: number },
+		Killer: { [string]: number },
+	},
+	Stats: {
+		FirstJoin: number,
+		LastJoin: number,
+	},
+}
+
+export type RankedResult = {
+	OldMMR: number,
+	NewMMR: number,
+	OldRank: RankTier,
+	NewRank: RankTier,
+}
+
+type SessionLock = {
+	SessionId: string,
+	JobId: string,
+	PlaceId: number,
+	Timestamp: number,
+}
+
+-- What is actually stored under the DataStore key.
+type StoredRecord = {
+	Data: PlayerData,
+	Lock: SessionLock?,
+}
+
+type Session = {
+	Player: Player,
+	Key: string,
+	Data: PlayerData,
+	Saving: boolean,
+	Releasing: boolean,
+}
+
+type Backend = {
+	Name: string,
+	Persistent: boolean,
+	-- transform(old) returns the new value, or nil to cancel the write. Must not yield.
+	Update: (key: string, transform: (old: any) -> any) -> (),
+}
+
+--------------------------------------------------------------------------------
+-- State
+--------------------------------------------------------------------------------
+
+local DataConfig = GameConfigs.Data
+local SESSION_ID = HttpService:GenerateGUID(false)
+local REMOTE_COOLDOWN_SECONDS = 0.2
+local SHUTDOWN_TIMEOUT_SECONDS = 25
+local ROLES: { Role } = { "Survivor", "Killer" }
+
+local backend: Backend? = nil
+local started = false
+local sessions: { [Player]: Session } = {}
+local loadingPlayers: { [Player]: boolean } = {}
+local activeReleases = 0
+local lastRemoteCall: { [Player]: number } = {}
+
+local profileLoadedEvent = Instance.new("BindableEvent")
+
+local PlayerDataManager = {}
+
+-- Fires (player) once the profile is loaded and attributes are set.
+PlayerDataManager.ProfileLoaded = profileLoadedEvent.Event
+
+--------------------------------------------------------------------------------
+-- Pure helpers
+--------------------------------------------------------------------------------
+
+local function deepCopy<T>(value: T): T
+	if type(value) ~= "table" then
+		return value
+	end
+	local copy = {}
+	for key, child in value :: any do
+		copy[key] = deepCopy(child)
+	end
+	return (copy :: any) :: T
+end
+
+--[[
+	Fills keys missing in `target` with copies from `template` (recursively) and
+	replaces values whose type differs from the template. Keys that only exist in
+	`target` are kept, so data written by a newer server version is never lost.
+]]
+local function reconcileData(target: { [any]: any }, template: { [any]: any }, path: string?)
+	for key, templateValue in template do
+		local current = target[key]
+		if current == nil then
+			target[key] = deepCopy(templateValue)
+		elseif type(current) ~= type(templateValue) then
+			warn(`[PlayerDataManager] {path or "data"}.{tostring(key)}: expected {type(templateValue)}, got {type(current)}; reset to default`)
+			target[key] = deepCopy(templateValue)
+		elseif type(templateValue) == "table" then
+			reconcileData(current, templateValue, `{path or "data"}.{tostring(key)}`)
+		end
+	end
+end
+
+local function newRoleStats(): RoleStats
+	return {
+		MMR = GameConfigs.Ranked.StartingMMR,
+		Wins = 0,
+		Losses = 0,
+		Draws = 0,
+	}
+end
+
+local function createTemplate(): PlayerData
+	local survivorMastery: { [string]: number } = {}
+	for _, class in GameConfigs.SurvivorClasses do
+		survivorMastery[class] = 0
+	end
+
+	local killerMastery: { [string]: number } = {}
+	for _, class in GameConfigs.KillerClasses do
+		killerMastery[class] = 0
+	end
+
+	local ownedStyles: { [string]: boolean } = {}
+	for _, styleId in DataConfig.StarterStyles do
+		ownedStyles[styleId] = true
+	end
+
+	local styleSlots = table.create(DataConfig.StyleSlotCount, "")
+	styleSlots[1] = DataConfig.StarterStyles[1] or ""
+
+	return {
+		SchemaVersion = DataConfig.SchemaVersion,
+		Coins = DataConfig.StartingCoins,
+		Gacha = {
+			NormalSpins = DataConfig.StartingNormalSpins,
+			LuckySpins = 0,
+			PityCounter = 0,
+			TotalSpins = 0,
+		},
+		OwnedStyles = ownedStyles,
+		StyleSlots = styleSlots,
+		ActiveStyleSlot = 1,
+		Ranked = {
+			Survivor = newRoleStats(),
+			Killer = newRoleStats(),
+		},
+		ClassMastery = {
+			Survivor = survivorMastery,
+			Killer = killerMastery,
+		},
+		Stats = {
+			FirstJoin = 0,
+			LastJoin = 0,
+		},
+	}
+end
+
+local function isValidNumber(value: number): boolean
+	return value == value and value ~= math.huge and value ~= -math.huge
+end
+
+-- Repairs values that reconcileData cannot (ranges, references to removed styles).
+local function sanitizeData(data: PlayerData)
+	-- Future schema migrations go here, keyed on data.SchemaVersion.
+	data.SchemaVersion = DataConfig.SchemaVersion
+
+	local slots = data.StyleSlots
+	while #slots > DataConfig.StyleSlotCount do
+		table.remove(slots)
+	end
+	for index = 1, DataConfig.StyleSlotCount do
+		local styleId = slots[index]
+		if styleId ~= "" and (GameConfigs.Styles[styleId] == nil or not data.OwnedStyles[styleId]) then
+			slots[index] = ""
+		end
+	end
+	if not isValidNumber(data.ActiveStyleSlot) then
+		data.ActiveStyleSlot = 1
+	end
+	data.ActiveStyleSlot = math.clamp(math.floor(data.ActiveStyleSlot), 1, DataConfig.StyleSlotCount)
+
+	for _, stats in { data.Ranked.Survivor, data.Ranked.Killer } do
+		if not isValidNumber(stats.MMR) then
+			stats.MMR = GameConfigs.Ranked.StartingMMR
+		end
+		stats.MMR = math.max(GameConfigs.Ranked.MinMMR, stats.MMR)
+	end
+
+	local gacha = data.Gacha
+	gacha.NormalSpins = math.max(0, gacha.NormalSpins)
+	gacha.LuckySpins = math.max(0, gacha.LuckySpins)
+	gacha.PityCounter = math.clamp(gacha.PityCounter, 0, GameConfigs.Gacha.MythicPity - 1)
+end
+
+local function getRankForMMR(mmr: number): RankTier
+	local tiers = GameConfigs.Ranked.Tiers
+	local result = tiers[1]
+	for _, tier in tiers do
+		if mmr >= tier.MinMMR then
+			result = tier
+		else
+			break
+		end
+	end
+	return result
+end
+
+local function getMasteryTier(points: number): MasteryTier
+	local tiers = GameConfigs.ClassMastery.Tiers
+	local result = tiers[1]
+	for _, tier in tiers do
+		if points >= tier.MinPoints then
+			result = tier
+		else
+			break
+		end
+	end
+	return result
+end
+
+local function getRoleStats(data: PlayerData, role: Role): RoleStats
+	if role == "Survivor" then
+		return data.Ranked.Survivor
+	end
+	return data.Ranked.Killer
+end
+
+local function getEquippedStyleId(data: PlayerData): string?
+	local styleId = data.StyleSlots[data.ActiveStyleSlot]
+	if styleId == nil or styleId == "" then
+		return nil
+	end
+	return styleId
+end
+
+local function isValidSlot(slot: number): boolean
+	return isValidNumber(slot) and slot % 1 == 0 and slot >= 1 and slot <= DataConfig.StyleSlotCount
+end
+
+--------------------------------------------------------------------------------
+-- Player attributes (read-only mirror for UI / other scripts)
+--------------------------------------------------------------------------------
+
+local function syncAttributes(player: Player, data: PlayerData)
+	player:SetAttribute("Coins", data.Coins)
+	player:SetAttribute("NormalSpins", data.Gacha.NormalSpins)
+	player:SetAttribute("LuckySpins", data.Gacha.LuckySpins)
+	player:SetAttribute("MythicPityCounter", data.Gacha.PityCounter)
+	player:SetAttribute("SpinsUntilMythicPity", GameConfigs.Gacha.MythicPity - data.Gacha.PityCounter)
+
+	for _, role in ROLES do
+		local stats = getRoleStats(data, role)
+		player:SetAttribute(`{role}MMR`, stats.MMR)
+		player:SetAttribute(`{role}Rank`, getRankForMMR(stats.MMR).Id)
+	end
+
+	for index = 1, DataConfig.StyleSlotCount do
+		player:SetAttribute(`StyleSlot{index}`, data.StyleSlots[index] or "")
+	end
+	player:SetAttribute("ActiveStyleSlot", data.ActiveStyleSlot)
+	player:SetAttribute("EquippedStyle", getEquippedStyleId(data) or "")
+
+	for class, points in data.ClassMastery.Survivor do
+		player:SetAttribute(`Mastery_Survivor_{class}`, points)
+		player:SetAttribute(`MasteryTier_Survivor_{class}`, getMasteryTier(points).Id)
+	end
+	for class, points in data.ClassMastery.Killer do
+		player:SetAttribute(`Mastery_Killer_{class}`, points)
+		player:SetAttribute(`MasteryTier_Killer_{class}`, getMasteryTier(points).Id)
+	end
+end
+
+--------------------------------------------------------------------------------
+-- Storage backends
+--------------------------------------------------------------------------------
+
+local function createDataStoreBackend(): Backend
+	local store = DataStoreService:GetDataStore(DataConfig.StoreName)
+	return {
+		Name = `DataStore "{DataConfig.StoreName}"`,
+		Persistent = true,
+		Update = function(key: string, transform: (old: any) -> any)
+			store:UpdateAsync(key, function(old: any)
+				return transform(old)
+			end)
+		end,
+	}
+end
+
+local function createMemoryBackend(): Backend
+	local storage: { [string]: any } = {}
+	return {
+		Name = "in-memory (not saved)",
+		Persistent = false,
+		Update = function(key: string, transform: (old: any) -> any)
+			local result = transform(deepCopy(storage[key]))
+			if result ~= nil then
+				storage[key] = deepCopy(result)
+			end
+		end,
+	}
+end
+
+local function resolveBackend(): Backend
+	local ok, result = pcall(createDataStoreBackend)
+	if not RunService:IsStudio() then
+		-- Live servers must never silently run without persistence.
+		assert(ok, `[PlayerDataManager] DataStore unavailable: {tostring(result)}`)
+		return result
+	end
+
+	local reason: string = tostring(result)
+	if ok then
+		-- Probe: a transform returning nil reads without writing.
+		local probeOk, probeError = pcall(result.Update, "__studio_probe", function(_old: any)
+			return nil
+		end)
+		if probeOk then
+			return result
+		end
+		reason = tostring(probeError)
+	end
+
+	warn(
+		`[PlayerDataManager] DataStore is not available in Studio ({reason}). `
+			.. "Using an in-memory store: progress will NOT be saved. "
+			.. "To test real saving, publish the place and enable "
+			.. "Game Settings > Security > 'Enable Studio Access to API Services'."
+	)
+	return createMemoryBackend()
+end
+
+local function getBackend(): Backend
+	local current = backend
+	assert(current, "[PlayerDataManager] Start() has not been called")
+	return current
+end
+
+-- Runs fn with retries; returns success and the last error.
+local function withRetries(label: string, fn: () -> ()): (boolean, string?)
+	local lastError: string? = nil
+	for attempt = 1, DataConfig.RequestRetryAttempts do
+		local ok, err = pcall(fn)
+		if ok then
+			return true, nil
+		end
+		lastError = tostring(err)
+		warn(`[PlayerDataManager] {label} failed (attempt {attempt}/{DataConfig.RequestRetryAttempts}): {lastError}`)
+		if attempt < DataConfig.RequestRetryAttempts then
+			task.wait(DataConfig.RequestRetryDelaySeconds * attempt)
+		end
+	end
+	return false, lastError
+end
+
+local function newLock(): SessionLock
+	return {
+		SessionId = SESSION_ID,
+		JobId = game.JobId,
+		PlaceId = game.PlaceId,
+		Timestamp = os.time(),
+	}
+end
+
+--------------------------------------------------------------------------------
+-- Load / save / release
+--------------------------------------------------------------------------------
+
+local function loadData(player: Player, key: string): (PlayerData?, string?)
+	local store = getBackend()
+	-- In Studio there is no other server to wait for; take the lock immediately.
+	local attempts = if RunService:IsStudio() then 1 else DataConfig.SessionLockRetryAttempts
+
+	for attempt = 1, attempts do
+		local forceTakeover = attempt == attempts
+		local loaded: PlayerData? = nil
+		local lockedElsewhere = false
+		local corrupted = false
+
+		local ok, err = withRetries(`load {key}`, function()
+			store.Update(key, function(old: any): any
+				-- UpdateAsync may run the transform more than once: reset outputs each time.
+				loaded = nil
+				lockedElsewhere = false
+				corrupted = false
+
+				local record: StoredRecord
+				if old == nil then
+					record = { Data = createTemplate(), Lock = nil }
+				elseif type(old) == "table" and type(old.Data) == "table" then
+					record = old
+				else
+					corrupted = true
+					return nil -- never overwrite data we do not understand
+				end
+
+				local lock = record.Lock
+				if
+					not forceTakeover
+					and type(lock) == "table"
+					and lock.SessionId ~= SESSION_ID
+					and os.time() - (tonumber(lock.Timestamp) or 0) < DataConfig.SessionLockStaleSeconds
+				then
+					lockedElsewhere = true
+					return nil
+				end
+
+				local data = record.Data
+				reconcileData(data :: any, createTemplate() :: any)
+				sanitizeData(data)
+				local now = os.time()
+				if data.Stats.FirstJoin == 0 then
+					data.Stats.FirstJoin = now
+				end
+				data.Stats.LastJoin = now
+
+				record.Lock = newLock()
+				loaded = data
+				return record
+			end)
+		end)
+
+		if not ok then
+			return nil, err
+		end
+		if corrupted then
+			return nil, "corrupted record"
+		end
+		if loaded then
+			if forceTakeover and attempts > 1 then
+				warn(`[PlayerDataManager] {key}: took over a session lock still held by another server`)
+			end
+			return loaded, nil
+		end
+		if player.Parent == nil then
+			return nil, "player left during load"
+		end
+		if lockedElsewhere then
+			task.wait(DataConfig.SessionLockRetryDelaySeconds)
+		end
+	end
+
+	return nil, "session lock not acquired"
+end
+
+local function onSessionLost(session: Session)
+	warn(`[PlayerDataManager] {session.Key}: session lock lost to another server; this server stops saving it`)
+	session.Releasing = true
+	if sessions[session.Player] == session then
+		sessions[session.Player] = nil
+	end
+	if session.Player.Parent ~= nil then
+		session.Player:Kick("Your data was opened on another server. Please rejoin.")
+	end
+end
+
+-- Writes the cached data. release = true also frees the session lock (final save).
+local function saveSession(session: Session, release: boolean): boolean
+	local store = getBackend()
+	session.Saving = true
+
+	local snapshot = deepCopy(session.Data)
+	local lockLost = false
+
+	local ok = withRetries(`save {session.Key}`, function()
+		store.Update(session.Key, function(old: any): any
+			lockLost = false
+			if type(old) == "table" then
+				local lock = old.Lock
+				if type(lock) ~= "table" or lock.SessionId ~= SESSION_ID then
+					-- Another server took (or took and released) the profile: our copy is stale.
+					lockLost = true
+					return nil
+				end
+			end
+			local record: StoredRecord = {
+				Data = snapshot,
+				Lock = if release then nil else newLock(),
+			}
+			return record
+		end)
+	end)
+
+	session.Saving = false
+
+	if lockLost then
+		onSessionLost(session)
+		return false
+	end
+	if not ok then
+		warn(`[PlayerDataManager] {session.Key}: save failed, data kept in cache for the next attempt`)
+	end
+	return ok
+end
+
+-- Final save + lock release. Safe to call more than once.
+local function releaseSession(session: Session)
+	if session.Releasing then
+		return
+	end
+	session.Releasing = true
+	activeReleases += 1
+
+	while session.Saving do
+		task.wait()
+	end
+	saveSession(session, true)
+
+	activeReleases -= 1
+end
+
+local function onPlayerAdded(player: Player)
+	if sessions[player] or loadingPlayers[player] then
+		return
+	end
+	loadingPlayers[player] = true
+
+	local key = DataConfig.KeyPrefix .. tostring(player.UserId)
+	local data, err = loadData(player, key)
+	loadingPlayers[player] = nil
+
+	if not data then
+		warn(`[PlayerDataManager] {key}: load failed ({err})`)
+		if player.Parent ~= nil then
+			player:Kick("Could not load your data. Please rejoin in a moment.")
+		end
+		return
+	end
+
+	local session: Session = {
+		Player = player,
+		Key = key,
+		Data = data,
+		Saving = false,
+		Releasing = false,
+	}
+
+	if player.Parent == nil then
+		-- Left while loading: free the lock we just took.
+		releaseSession(session)
+		return
+	end
+
+	sessions[player] = session
+	syncAttributes(player, data)
+	player:SetAttribute("DataPersistent", getBackend().Persistent)
+	player:SetAttribute("DataLoaded", true)
+	profileLoadedEvent:Fire(player)
+end
+
+local function onPlayerRemoving(player: Player)
+	lastRemoteCall[player] = nil
+	local session = sessions[player]
+	if session then
+		sessions[player] = nil
+		releaseSession(session)
+	end
+end
+
+local function onServerClose()
+	for player, session in sessions do
+		sessions[player] = nil
+		task.spawn(releaseSession, session)
+	end
+
+	local deadline = os.clock() + SHUTDOWN_TIMEOUT_SECONDS
+	while (activeReleases > 0 or next(loadingPlayers) ~= nil) and os.clock() < deadline do
+		task.wait()
+	end
+	if activeReleases > 0 then
+		warn(`[PlayerDataManager] shutdown: {activeReleases} profile(s) may not have been saved`)
+	end
+end
+
+local function runAutosave()
+	while true do
+		task.wait(DataConfig.AutosaveIntervalSeconds)
+		for _, session in sessions do
+			if not session.Saving and not session.Releasing then
+				task.spawn(saveSession, session, false)
+			end
+		end
+	end
+end
+
+--------------------------------------------------------------------------------
+-- Internal mutation entry point
+--------------------------------------------------------------------------------
+
+local function getActiveSession(player: Player): Session?
+	local session = sessions[player]
+	if session == nil or session.Releasing then
+		return nil
+	end
+	return session
+end
+
+local function assertAmount(amount: number, name: string)
+	assert(isValidNumber(amount) and amount >= 0, `[PlayerDataManager] {name} must be a finite number >= 0, got {amount}`)
+end
+
+--------------------------------------------------------------------------------
+-- Public API: profile access
+--------------------------------------------------------------------------------
+
+function PlayerDataManager.IsLoaded(player: Player): boolean
+	return getActiveSession(player) ~= nil
+end
+
+-- Returns the live cached profile. Treat it as read-only; change it via Update() or helpers.
+function PlayerDataManager.GetProfile(player: Player): PlayerData?
+	local session = getActiveSession(player)
+	return if session then session.Data else nil
+end
+
+-- Yields until the profile is loaded, the player leaves, or the timeout passes.
+function PlayerDataManager.WaitForProfile(player: Player, timeoutSeconds: number?): PlayerData?
+	local deadline = os.clock() + (timeoutSeconds or 60)
+	while player.Parent ~= nil and os.clock() < deadline do
+		local session = getActiveSession(player)
+		if session then
+			return session.Data
+		end
+		task.wait(0.1)
+	end
+	return nil
+end
+
+-- Generic mutation. The mutator must not yield. Attributes are re-synced afterwards.
+function PlayerDataManager.Update(player: Player, mutator: (data: PlayerData) -> ()): boolean
+	local session = getActiveSession(player)
+	if session == nil then
+		return false
+	end
+	mutator(session.Data)
+	syncAttributes(player, session.Data)
+	return true
+end
+
+-- Forces an immediate save (e.g. right before a teleport). Yields.
+function PlayerDataManager.SaveNow(player: Player): boolean
+	local session = getActiveSession(player)
+	if session == nil then
+		return false
+	end
+	while session.Saving do
+		task.wait()
+	end
+	return saveSession(session, false)
+end
+
+--------------------------------------------------------------------------------
+-- Public API: currency & gacha
+--------------------------------------------------------------------------------
+
+function PlayerDataManager.AddCoins(player: Player, amount: number): boolean
+	assertAmount(amount, "amount")
+	return PlayerDataManager.Update(player, function(data)
+		data.Coins += math.floor(amount)
+	end)
+end
+
+function PlayerDataManager.TrySpendCoins(player: Player, amount: number): boolean
+	assertAmount(amount, "amount")
+	local profile = PlayerDataManager.GetProfile(player)
+	if profile == nil or profile.Coins < amount then
+		return false
+	end
+	return PlayerDataManager.Update(player, function(data)
+		data.Coins -= math.floor(amount)
+	end)
+end
+
+function PlayerDataManager.AddSpins(player: Player, amount: number, lucky: boolean?): boolean
+	assertAmount(amount, "amount")
+	return PlayerDataManager.Update(player, function(data)
+		if lucky then
+			data.Gacha.LuckySpins += math.floor(amount)
+		else
+			data.Gacha.NormalSpins += math.floor(amount)
+		end
+	end)
+end
+
+-- True if the next spin is the guaranteed Mythic (pity).
+function PlayerDataManager.IsMythicGuaranteed(player: Player): boolean
+	local profile = PlayerDataManager.GetProfile(player)
+	return profile ~= nil and profile.Gacha.PityCounter + 1 >= GameConfigs.Gacha.MythicPity
+end
+
+--[[
+	Commits one spin atomically: consumes a (lucky) spin, applies the Mythic pity
+	guarantee and updates the pity counter.
+	`rolledRarity` is the GachaManager's weighted roll; the returned rarity is final
+	(Mythic when pity triggers). Returns nil if the player has no spin of that kind.
+]]
+function PlayerDataManager.CommitSpin(player: Player, rolledRarity: Rarity, lucky: boolean): Rarity?
+	local profile = PlayerDataManager.GetProfile(player)
+	if profile == nil then
+		return nil
+	end
+	local available = if lucky then profile.Gacha.LuckySpins else profile.Gacha.NormalSpins
+	if available < 1 then
+		return nil
+	end
+
+	local finalRarity: Rarity = rolledRarity
+	PlayerDataManager.Update(player, function(data)
+		local gacha = data.Gacha
+		if lucky then
+			gacha.LuckySpins -= 1
+		else
+			gacha.NormalSpins -= 1
+		end
+		gacha.TotalSpins += 1
+
+		if gacha.PityCounter + 1 >= GameConfigs.Gacha.MythicPity then
+			finalRarity = "Mythic"
+		end
+		if finalRarity == "Mythic" then
+			gacha.PityCounter = 0
+		else
+			gacha.PityCounter += 1
+		end
+	end)
+	return finalRarity
+end
+
+--------------------------------------------------------------------------------
+-- Public API: styles & slots
+--------------------------------------------------------------------------------
+
+function PlayerDataManager.OwnsStyle(player: Player, styleId: string): boolean
+	local profile = PlayerDataManager.GetProfile(player)
+	return profile ~= nil and profile.OwnedStyles[styleId] == true
+end
+
+-- Returns (granted, isNew). Unknown style ids are rejected.
+function PlayerDataManager.GrantStyle(player: Player, styleId: string): (boolean, boolean)
+	if GameConfigs.Styles[styleId] == nil then
+		warn(`[PlayerDataManager] GrantStyle: unknown style {styleId}`)
+		return false, false
+	end
+	local isNew = not PlayerDataManager.OwnsStyle(player, styleId)
+	local ok = PlayerDataManager.Update(player, function(data)
+		data.OwnedStyles[styleId] = true
+	end)
+	return ok, ok and isNew
+end
+
+-- Puts an owned style into a slot; "" clears the slot.
+-- Error codes: NotLoaded, InvalidSlot, UnknownStyle, NotOwned.
+function PlayerDataManager.EquipStyle(player: Player, slot: number, styleId: string): (boolean, string?)
+	local profile = PlayerDataManager.GetProfile(player)
+	if profile == nil then
+		return false, "NotLoaded"
+	end
+	if not isValidSlot(slot) then
+		return false, "InvalidSlot"
+	end
+	if styleId ~= "" then
+		if GameConfigs.Styles[styleId] == nil then
+			return false, "UnknownStyle"
+		end
+		if not profile.OwnedStyles[styleId] then
+			return false, "NotOwned"
+		end
+	end
+	PlayerDataManager.Update(player, function(data)
+		data.StyleSlots[slot] = styleId
+	end)
+	return true, nil
+end
+
+-- Error codes: NotLoaded, InvalidSlot.
+function PlayerDataManager.SetActiveStyleSlot(player: Player, slot: number): (boolean, string?)
+	if not PlayerDataManager.IsLoaded(player) then
+		return false, "NotLoaded"
+	end
+	if not isValidSlot(slot) then
+		return false, "InvalidSlot"
+	end
+	PlayerDataManager.Update(player, function(data)
+		data.ActiveStyleSlot = slot
+	end)
+	return true, nil
+end
+
+-- Style id in the active slot, or nil if that slot is empty.
+function PlayerDataManager.GetEquippedStyle(player: Player): string?
+	local profile = PlayerDataManager.GetProfile(player)
+	return if profile then getEquippedStyleId(profile) else nil
+end
+
+--------------------------------------------------------------------------------
+-- Public API: ranked MMR (separate per role)
+--------------------------------------------------------------------------------
+
+function PlayerDataManager.GetRankForMMR(mmr: number): RankTier
+	return getRankForMMR(mmr)
+end
+
+function PlayerDataManager.GetMMR(player: Player, role: Role): number?
+	local profile = PlayerDataManager.GetProfile(player)
+	return if profile then getRoleStats(profile, role).MMR else nil
+end
+
+function PlayerDataManager.GetRank(player: Player, role: Role): RankTier?
+	local mmr = PlayerDataManager.GetMMR(player, role)
+	return if mmr then getRankForMMR(mmr) else nil
+end
+
+--[[
+	Applies a ranked match result to one role's MMR.
+	impactModifier comes from ImpactTracker and is clamped to the GDD range (-10..+12).
+]]
+function PlayerDataManager.ApplyRankedResult(
+	player: Player,
+	role: Role,
+	outcome: MatchOutcome,
+	baseDelta: number,
+	impactModifier: number?
+): RankedResult?
+	assert(isValidNumber(baseDelta), "[PlayerDataManager] baseDelta must be finite")
+	local profile = PlayerDataManager.GetProfile(player)
+	if profile == nil then
+		return nil
+	end
+
+	local ranked = GameConfigs.Ranked
+	local impact = math.clamp(impactModifier or 0, ranked.ImpactModifierMin, ranked.ImpactModifierMax)
+	local oldMMR = getRoleStats(profile, role).MMR
+	local newMMR = math.max(ranked.MinMMR, math.round(oldMMR + baseDelta + impact))
+
+	PlayerDataManager.Update(player, function(data)
+		local stats = getRoleStats(data, role)
+		stats.MMR = newMMR
+		if outcome == "Win" then
+			stats.Wins += 1
+		elseif outcome == "Loss" then
+			stats.Losses += 1
+		else
+			stats.Draws += 1
+		end
+	end)
+
+	return {
+		OldMMR = oldMMR,
+		NewMMR = newMMR,
+		OldRank = getRankForMMR(oldMMR),
+		NewRank = getRankForMMR(newMMR),
+	}
+end
+
+--------------------------------------------------------------------------------
+-- Public API: class mastery (does not affect MMR)
+--------------------------------------------------------------------------------
+
+function PlayerDataManager.GetMasteryTier(points: number): MasteryTier
+	return getMasteryTier(points)
+end
+
+function PlayerDataManager.AddSurvivorMastery(player: Player, class: SurvivorClass, points: number): boolean
+	assertAmount(points, "points")
+	return PlayerDataManager.Update(player, function(data)
+		local mastery = data.ClassMastery.Survivor
+		mastery[class] = (mastery[class] or 0) + math.floor(points)
+	end)
+end
+
+-- Splits points between the killer's two hybrid classes (50/50 by default; odd point goes to the secondary).
+function PlayerDataManager.AddKillerMastery(player: Player, killerId: string, points: number): boolean
+	assertAmount(points, "points")
+	local killer = GameConfigs.Killers[killerId]
+	if killer == nil then
+		warn(`[PlayerDataManager] AddKillerMastery: unknown killer {killerId}`)
+		return false
+	end
+
+	local total = math.floor(points)
+	local primaryPoints = math.floor(total * GameConfigs.ClassMastery.KillerPrimaryShare)
+	local secondaryPoints = total - primaryPoints
+
+	return PlayerDataManager.Update(player, function(data)
+		local mastery = data.ClassMastery.Killer
+		mastery[killer.PrimaryClass] = (mastery[killer.PrimaryClass] or 0) + primaryPoints
+		mastery[killer.SecondaryClass] = (mastery[killer.SecondaryClass] or 0) + secondaryPoints
+	end)
+end
+
+--------------------------------------------------------------------------------
+-- Remotes (client requests are untrusted)
+--------------------------------------------------------------------------------
+
+local function passesCooldown(player: Player): boolean
+	local now = os.clock()
+	local last = lastRemoteCall[player]
+	if last ~= nil and now - last < REMOTE_COOLDOWN_SECONDS then
+		return false
+	end
+	lastRemoteCall[player] = now
+	return true
+end
+
+local function bindRemotes()
+	Remotes.Functions.GetProfile.OnServerInvoke = function(player: Player)
+		local profile = PlayerDataManager.GetProfile(player)
+		return if profile then deepCopy(profile) else nil
+	end
+
+	Remotes.Functions.EquipStyle.OnServerInvoke = function(player: Player, slot: unknown, styleId: unknown)
+		if not passesCooldown(player) then
+			return false, "TooFast"
+		end
+		if type(slot) ~= "number" or type(styleId) ~= "string" or #styleId > 64 then
+			return false, "BadRequest"
+		end
+		return PlayerDataManager.EquipStyle(player, slot, styleId)
+	end
+
+	Remotes.Functions.SetActiveStyleSlot.OnServerInvoke = function(player: Player, slot: unknown)
+		if not passesCooldown(player) then
+			return false, "TooFast"
+		end
+		if type(slot) ~= "number" then
+			return false, "BadRequest"
+		end
+		return PlayerDataManager.SetActiveStyleSlot(player, slot)
+	end
+end
+
+--------------------------------------------------------------------------------
+-- Lifecycle
+--------------------------------------------------------------------------------
+
+function PlayerDataManager.Start()
+	if started then
+		return
+	end
+	started = true
+
+	local resolved = resolveBackend()
+	backend = resolved
+	print(`[PlayerDataManager] started, storage: {resolved.Name}`)
+
+	Players.PlayerAdded:Connect(onPlayerAdded)
+	Players.PlayerRemoving:Connect(onPlayerRemoving)
+	for _, player in Players:GetPlayers() do
+		task.spawn(onPlayerAdded, player)
+	end
+
+	game:BindToClose(onServerClose)
+	bindRemotes()
+	task.spawn(runAutosave)
+end
+
+return PlayerDataManager

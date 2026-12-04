@@ -1,0 +1,247 @@
+--!strict
+--[[
+	InteractionController (client)
+	Context actions near objects; the server re-checks range, role and state.
+
+	  Survivor  hold E at an altar (Workspace.Altars)      -> AltarInteract(altarId, holding)
+	            hold E at a teammate's Void Cocoon          -> CocoonBreak(userId, holding)
+	  Killer    LMB attack (server picks the target)        -> KillerAttack()
+	            E at a charged altar                        -> AltarKick(altarId)
+
+	Disabled in Super form (MovementController owns LMB/Q/E there).
+]]
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+
+local GameConfigs = require(ReplicatedStorage.Shared.Configs.GameConfigs)
+local Remotes = require(ReplicatedStorage.Shared.Remotes)
+local UI = require(script.Parent.Parent.Util.UI)
+
+type TargetKind = "Altar" | "Cocoon" | "Kick"
+type Target = {
+	Kind: TargetKind,
+	Id: string, -- altar id, or cocoon owner's UserId as a string
+	Instance: Instance,
+}
+
+local AltarConfig = GameConfigs.Altars
+local HealthConfig = GameConfigs.Health
+
+local player = Players.LocalPlayer
+
+local InteractionController = {}
+
+local started = false
+local holdingE = false
+local activeHold: Target? = nil -- what the server currently thinks we are holding
+local lastAttackAt = 0
+local promptLabel: TextLabel? = nil
+
+--------------------------------------------------------------------------------
+-- Helpers
+--------------------------------------------------------------------------------
+
+local function getRoot(): BasePart?
+	local character = player.Character
+	local root = if character then character:FindFirstChild("HumanoidRootPart") else nil
+	return if root ~= nil and root:IsA("BasePart") then root else nil
+end
+
+local function positionOf(instance: Instance): Vector3?
+	if instance:IsA("BasePart") then
+		return instance.Position
+	elseif instance:IsA("Model") then
+		return instance:GetPivot().Position
+	end
+	return nil
+end
+
+local function inMatch(): boolean
+	return player:GetAttribute("InMatch") == true and player:GetAttribute("IsSuper") ~= true
+end
+
+local function isKiller(): boolean
+	return player:GetAttribute("MatchRole") == "Killer"
+end
+
+local function survivorCanInteract(): boolean
+	local state = player:GetAttribute("HealthState")
+	return player:GetAttribute("MatchRole") == "Survivor" and (state == "Healthy" or state == "Injured")
+end
+
+local function findAltar(root: BasePart, range: number, needsProgress: boolean): Target?
+	local folder = workspace:FindFirstChild(GameConfigs.World.Altars)
+	if folder == nil then
+		return nil
+	end
+	local best: Target? = nil
+	local bestDistance = range
+	for _, altar in folder:GetChildren() do
+		local altarId = altar:GetAttribute("AltarId")
+		local position = positionOf(altar)
+		if type(altarId) == "string" and position ~= nil and altar:GetAttribute("Completed") ~= true then
+			local progress = altar:GetAttribute("Progress")
+			local hasProgress = type(progress) == "number" and progress > 0
+			local distance = (position - root.Position).Magnitude
+			if distance <= bestDistance and (not needsProgress or hasProgress) then
+				best = { Kind = if needsProgress then "Kick" else "Altar", Id = altarId, Instance = altar }
+				bestDistance = distance
+			end
+		end
+	end
+	return best
+end
+
+local function findCocoon(root: BasePart): Target?
+	local best: Target? = nil
+	local bestDistance = HealthConfig.RescueRange
+	for _, child in workspace:GetChildren() do
+		local userId = child:GetAttribute("CocoonUserId")
+		if child:IsA("BasePart") and type(userId) == "number" and userId ~= player.UserId then
+			local distance = (child.Position - root.Position).Magnitude
+			if distance <= bestDistance then
+				best = { Kind = "Cocoon", Id = tostring(userId), Instance = child }
+				bestDistance = distance
+			end
+		end
+	end
+	return best
+end
+
+local function findTarget(): Target?
+	local root = getRoot()
+	if root == nil or not inMatch() then
+		return nil
+	end
+	if isKiller() then
+		return findAltar(root, AltarConfig.KickRange, true)
+	end
+	if not survivorCanInteract() then
+		return nil
+	end
+	-- Rescuing a teammate takes priority over charging.
+	return findCocoon(root) or findAltar(root, AltarConfig.InteractRange, false)
+end
+
+local function sameTarget(a: Target?, b: Target?): boolean
+	if a == nil or b == nil then
+		return a == b
+	end
+	return a.Kind == b.Kind and a.Id == b.Id
+end
+
+local function sendHold(target: Target, holding: boolean)
+	if target.Kind == "Altar" then
+		Remotes.Events.AltarInteract:FireServer(target.Id, holding)
+	elseif target.Kind == "Cocoon" then
+		local userId = tonumber(target.Id)
+		if userId ~= nil then
+			Remotes.Events.CocoonBreak:FireServer(userId, holding)
+		end
+	end
+end
+
+local function releaseHold()
+	local current = activeHold
+	if current ~= nil then
+		activeHold = nil
+		sendHold(current, false)
+	end
+end
+
+local function promptText(target: Target): string
+	if target.Kind == "Kick" then
+		return "[E] Kick altar"
+	elseif target.Kind == "Cocoon" then
+		local owner = Players:GetPlayerByUserId(tonumber(target.Id) or 0)
+		local name = if owner then owner.DisplayName else "teammate"
+		return if activeHold ~= nil then `Breaking {name}'s cocoon...` else `Hold [E] to break {name}'s cocoon`
+	end
+	local progress = target.Instance:GetAttribute("Progress")
+	local percent = if type(progress) == "number" then math.floor(progress) else 0
+	local blockedUntil = target.Instance:GetAttribute("BlockedUntil")
+	if type(blockedUntil) == "number" and blockedUntil > workspace:GetServerTimeNow() then
+		return `Altar blocked ({math.ceil(blockedUntil - workspace:GetServerTimeNow())}s) - {percent}%`
+	end
+	return if activeHold ~= nil then `Charging altar... {percent}%` else `Hold [E] to charge altar - {percent}%`
+end
+
+--------------------------------------------------------------------------------
+-- Lifecycle
+--------------------------------------------------------------------------------
+
+function InteractionController.Start()
+	if started then
+		return
+	end
+	started = true
+
+	local gui = UI.screen("InteractionGui", 5)
+	promptLabel = UI.label({
+		AnchorPoint = Vector2.new(0.5, 1),
+		Position = UDim2.new(0.5, 0, 1, -150),
+		Size = UDim2.fromOffset(460, 30),
+		TextSize = 20,
+		Visible = false,
+		Parent = gui,
+	})
+
+	UserInputService.InputBegan:Connect(function(input: InputObject, gameProcessed: boolean)
+		if gameProcessed or not inMatch() then
+			return
+		end
+		if input.KeyCode == Enum.KeyCode.E then
+			holdingE = true
+			local target = findTarget()
+			if target ~= nil and target.Kind == "Kick" then
+				Remotes.Events.AltarKick:FireServer(target.Id)
+			end
+		elseif input.UserInputType == Enum.UserInputType.MouseButton1 and isKiller() then
+			local now = os.clock()
+			if now - lastAttackAt >= HealthConfig.KillerAttackCooldownSeconds then
+				lastAttackAt = now
+				Remotes.Events.KillerAttack:FireServer()
+			end
+		end
+	end)
+
+	UserInputService.InputEnded:Connect(function(input: InputObject)
+		if input.KeyCode == Enum.KeyCode.E then
+			holdingE = false
+			releaseHold()
+		end
+	end)
+
+	RunService.Heartbeat:Connect(function()
+		local target = findTarget()
+
+		-- Keep the server's view of our hold in sync with what we are looking at.
+		local wanted: Target? = if holdingE and target ~= nil and target.Kind ~= "Kick" then target else nil
+		if not sameTarget(wanted, activeHold) then
+			releaseHold()
+			if wanted ~= nil then
+				activeHold = wanted
+				sendHold(wanted, true)
+			end
+		end
+
+		local label = promptLabel
+		if label ~= nil then
+			label.Visible = target ~= nil
+			if target ~= nil then
+				label.Text = promptText(target)
+			end
+		end
+	end)
+
+	player:GetAttributeChangedSignal("InMatch"):Connect(function()
+		if player:GetAttribute("InMatch") ~= true then
+			releaseHold()
+		end
+	end)
+end
+
+return InteractionController

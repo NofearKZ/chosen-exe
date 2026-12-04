@@ -1,0 +1,928 @@
+--!strict
+--[[
+	GameManager (server)
+	Runs one match at a time through the state machine:
+
+	  Waiting    participants arrive (match server) and spawn in the arena with their
+	             class accessories from ServerStorage.StyleAccessories; intro countdown.
+	  Draft      Ranked only: 30 s ban & pick (DraftManager); the event is announced.
+	  InProgress altars, health (Healthy -> Injured -> Downed -> Void Cocoon), hidden Chosen,
+	             60/40 handicap, dynamic events, rings, 30:00 timer, hidden impact.
+	  Showdown   7 emeralds restored: Super form, evacuation portals or the 1v1 duel.
+	  Ended      results, ranked MMR, class mastery, medals, then back to the lobby.
+
+	Match sources: Matchmaker.LocalMatchStarted (Studio test mode, same server) and
+	Matchmaker.MatchInfoLoaded (reserved match server).
+]]
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local GameConfigs = require(ReplicatedStorage.Shared.Configs.GameConfigs)
+local Remotes = require(ReplicatedStorage.Shared.Remotes)
+
+local ImpactTracker = require(script.Parent.ImpactTracker)
+local Matchmaker = require(script.Parent.Matchmaker)
+local PlayerDataManager = require(script.Parent.PlayerDataManager)
+
+local Gameplay = script.Parent.Parent.Gameplay
+local AltarSystem = require(Gameplay.AltarSystem)
+local ChosenSelector = require(Gameplay.ChosenSelector)
+local DraftManager = require(Gameplay.DraftManager)
+local HandicapManager = require(Gameplay.HandicapManager)
+local HealthSystem = require(Gameplay.HealthSystem)
+local MatchEventsManager = require(Gameplay.MatchEventsManager)
+local MatchTimer = require(Gameplay.MatchTimer)
+local RingField = require(Gameplay.RingField)
+local ShowdownCombat = require(Gameplay.ShowdownCombat)
+local StyleApplier = require(Gameplay.StyleApplier)
+
+type MatchInfo = Matchmaker.MatchInfo
+type MatchState = GameConfigs.MatchState
+type Role = GameConfigs.Role
+type SurvivorClass = GameConfigs.SurvivorClass
+type MatchOutcome = PlayerDataManager.MatchOutcome
+type Verdict = ImpactTracker.Verdict
+
+export type EndReason = "AllResolved" | "Duel" | "Timeout" | "KillerLeft"
+
+type ActiveMatch = {
+	Info: MatchInfo,
+	OnKillerAttack: (Player) -> (),
+	OnPing: (Player, unknown, unknown) -> (),
+}
+
+local HealthConfig = GameConfigs.Health
+local MatchFlow = GameConfigs.MatchFlow
+local MATCH_ATTRIBUTES = {
+	"InMatch",
+	"MatchId",
+	"MatchRole",
+	"HeroId",
+	"KillerId",
+	"SurvivorClass",
+	"BaseWalkSpeed",
+	"StunnedUntil",
+	"SpeedBoostUntil",
+}
+
+local GameManager = {}
+
+local started = false
+local busy = false
+local activeMatch: ActiveMatch? = nil
+
+--------------------------------------------------------------------------------
+-- Helpers
+--------------------------------------------------------------------------------
+
+local function serverNow(): number
+	return workspace:GetServerTimeNow()
+end
+
+local function getRoot(player: Player): BasePart?
+	local character = player.Character
+	local root = if character then character:FindFirstChild("HumanoidRootPart") else nil
+	return if root ~= nil and root:IsA("BasePart") then root else nil
+end
+
+local function horizontal(vector: Vector3): Vector3
+	return Vector3.new(vector.X, 0, vector.Z)
+end
+
+local function getSpawnCFrames(folderName: string): { CFrame }
+	local cframes: { CFrame } = {}
+	local folder = workspace:FindFirstChild(folderName)
+	if folder ~= nil then
+		for _, child in folder:GetChildren() do
+			if child:IsA("BasePart") then
+				table.insert(cframes, child.CFrame + Vector3.new(0, 3, 0))
+			end
+		end
+	end
+	if #cframes == 0 then
+		warn(`[GameManager] Workspace.{folderName} has no spawn parts (see SETUP_STUDIO.md); using the origin`)
+		table.insert(cframes, CFrame.new(0, 10, 0))
+	end
+	return cframes
+end
+
+local function sortedKeys<T>(dictionary: { [string]: T }): { string }
+	local keys: { string } = {}
+	for key in dictionary do
+		table.insert(keys, key)
+	end
+	table.sort(keys)
+	return keys
+end
+
+local function outcomeForVerdict(verdict: Verdict, role: Role): MatchOutcome
+	if verdict == "Draw" then
+		return "Draw"
+	end
+	if (verdict == "Survivors") == (role == "Survivor") then
+		return "Win"
+	end
+	return "Loss"
+end
+
+local function clearMatchAttributes(player: Player)
+	for _, name in MATCH_ATTRIBUTES do
+		player:SetAttribute(name, nil)
+	end
+end
+
+local function waitForParticipants(info: MatchInfo): (Player?, { Player })
+	local waitSeconds = if Matchmaker.IsMatchServer() then MatchFlow.WaitForPlayersSeconds else 0
+	local deadline = os.clock() + waitSeconds
+	while true do
+		local killer = if info.KillerUserId ~= 0 then Players:GetPlayerByUserId(info.KillerUserId) else nil
+		local survivors: { Player } = {}
+		for _, userId in info.SurvivorUserIds do
+			local player = Players:GetPlayerByUserId(userId)
+			if player ~= nil then
+				table.insert(survivors, player)
+			end
+		end
+		local everyone = #survivors == #info.SurvivorUserIds and (info.KillerUserId == 0 or killer ~= nil)
+		if everyone or os.clock() >= deadline then
+			return killer, survivors
+		end
+		task.wait(0.5)
+	end
+end
+
+--------------------------------------------------------------------------------
+-- One match
+--------------------------------------------------------------------------------
+
+local function runMatch(info: MatchInfo)
+	local killer, survivors = waitForParticipants(info)
+	local participants: { Player } = table.clone(survivors)
+	if killer ~= nil then
+		table.insert(participants, 1, killer)
+	end
+	if #survivors == 0 then
+		warn(`[GameManager] match {info.MatchId}: no survivors arrived, cancelling`)
+		busy = false
+		Matchmaker.ReturnToLobby(participants)
+		return
+	end
+
+	local state: MatchState = "Waiting"
+	local ended = false
+	local emeraldsRestored = 0
+	local extraState: { [string]: any } = {}
+	local connections: { RBXScriptConnection } = {}
+	local expectRespawn: { [Player]: boolean } = {}
+
+	local function getRecipients(): { Player }
+		local list: { Player } = {}
+		for _, player in participants do
+			if player.Parent ~= nil then
+				table.insert(list, player)
+			end
+		end
+		return list
+	end
+
+	-- MatchStateChanged never contains the Chosen.
+	local function broadcastState(extra: { [string]: any }?)
+		if extra ~= nil then
+			for key, value in extra do
+				extraState[key] = value
+			end
+		end
+		local payload: { [string]: any } = {
+			State = state,
+			MatchId = info.MatchId,
+			Mode = info.Mode,
+			KillerUserId = info.KillerUserId,
+			SurvivorUserIds = info.SurvivorUserIds,
+			EmeraldsRestored = emeraldsRestored,
+			EmeraldsRequired = GameConfigs.Match.EmeraldsRequired,
+		}
+		for key, value in extraState do
+			payload[key] = value
+		end
+		for _, player in getRecipients() do
+			Remotes.Events.MatchStateChanged:FireClient(player, payload)
+		end
+	end
+
+	for _, player in participants do
+		player:SetAttribute("InMatch", true)
+		player:SetAttribute("MatchId", info.MatchId)
+		player:SetAttribute("MatchRole", if player == killer then "Killer" else "Survivor")
+	end
+	broadcastState()
+
+	----------------------------------------------------------------------------
+	-- Heroes, styles and killer: Ranked draft or Casual loadouts
+	----------------------------------------------------------------------------
+
+	local events = MatchEventsManager.new(info.Mode, getRecipients)
+	local heroOf: { [Player]: string } = {}
+	local styleOf: { [Player]: string } = {}
+	local classOf: { [Player]: SurvivorClass } = {}
+	local killerId: string
+
+	if info.IsRanked then
+		state = "Draft"
+		broadcastState({ Event = events:GetAnnouncement() })
+		events:Announce()
+		local draft = DraftManager.new(killer, survivors, events:GetAnnouncement())
+		local result = draft:Run()
+		draft:Destroy()
+		killerId = result.KillerId
+		for _, survivor in survivors do
+			local heroId = result.SurvivorHeroes[survivor] or "Speedster"
+			heroOf[survivor] = heroId
+			styleOf[survivor] = StyleApplier.GetDefaultStyleForHero(heroId) or "Speedster_Default"
+		end
+	else
+		local killerIds = sortedKeys(GameConfigs.Killers)
+		killerId = killerIds[Random.new():NextInteger(1, #killerIds)]
+		for _, survivor in survivors do
+			PlayerDataManager.WaitForProfile(survivor, 10)
+			local styleId = PlayerDataManager.GetEquippedStyle(survivor) or GameConfigs.Data.StarterStyles[1]
+			if GameConfigs.Styles[styleId] == nil then
+				styleId = "Speedster_Default"
+			end
+			styleOf[survivor] = styleId
+			heroOf[survivor] = GameConfigs.Styles[styleId].Hero
+		end
+	end
+
+	for _, survivor in survivors do
+		local hero = GameConfigs.SurvivorHeroes[heroOf[survivor]]
+		classOf[survivor] = if hero then hero.Class else "Runner"
+	end
+
+	----------------------------------------------------------------------------
+	-- Subsystems
+	----------------------------------------------------------------------------
+
+	local handicap = HandicapManager.new(#survivors)
+	local chosen = ChosenSelector.new(info.Mode, survivors, killer)
+	local health = HealthSystem.new(survivors, classOf)
+	local impact = ImpactTracker.new(survivors, killer)
+	local timer = MatchTimer.new(GameConfigs.Match.TimeLimitSeconds, getRecipients)
+	local showdown: ShowdownCombat.ShowdownCombat? = nil
+
+	local rings = RingField.new(function(player: Player): boolean
+		local currentShowdown = showdown
+		if currentShowdown ~= nil and currentShowdown:IsSuper(player) then
+			return true
+		end
+		return health:IsActive(player)
+	end, function(player: Player, amount: number)
+		local currentShowdown = showdown
+		if currentShowdown ~= nil and currentShowdown:GetSuper() ~= nil then
+			currentShowdown:AddSuperRings(amount)
+		else
+			health:AddRings(player, amount)
+		end
+	end)
+
+	local altars = AltarSystem.new({
+		Survivors = survivors,
+		Killer = killer,
+		GetClass = function(player: Player): SurvivorClass
+			return classOf[player] or "Runner"
+		end,
+		CanCharge = function(player: Player): boolean
+			return state == "InProgress" and health:IsActive(player)
+		end,
+		GetModifier = function(name: string, default: number): number
+			return events:GetModifier(name, default)
+		end,
+	})
+
+	----------------------------------------------------------------------------
+	-- Characters: spawn, accessories, respawns
+	----------------------------------------------------------------------------
+
+	local survivorSpawns = getSpawnCFrames(GameConfigs.World.SurvivorSpawns)
+	local killerSpawns = getSpawnCFrames(GameConfigs.World.KillerSpawns)
+	local spawnOf: { [Player]: CFrame } = {}
+	for index, survivor in survivors do
+		spawnOf[survivor] = survivorSpawns[(index - 1) % #survivorSpawns + 1]
+	end
+	if killer ~= nil then
+		spawnOf[killer] = killerSpawns[1]
+	end
+
+	local function accessoriesFor(player: Player): { string }
+		if player == killer then
+			return StyleApplier.GetKillerAccessories(killerId)
+		end
+		return StyleApplier.GetStyleAccessories(styleOf[player] or "")
+	end
+
+	local function prepareCharacter(player: Player, cframe: CFrame?)
+		local character = player.Character
+		if character == nil then
+			return
+		end
+		StyleApplier.RemoveMatchAccessories(character)
+		StyleApplier.ApplyAccessories(character, accessoriesFor(player))
+		if cframe ~= nil then
+			character:PivotTo(cframe)
+		end
+	end
+
+	local function sendToSpectator(player: Player)
+		if player.Parent == nil then
+			return
+		end
+		expectRespawn[player] = true
+		task.spawn(function()
+			pcall(function()
+				player:LoadCharacter() -- respawns at the SpawnLocation (lobby / spectator area)
+			end)
+		end)
+	end
+
+	for _, player in participants do
+		if player == killer then
+			player:SetAttribute("KillerId", killerId)
+			player:SetAttribute("BaseWalkSpeed", GameConfigs.Killers[killerId].BaseWalkSpeed)
+		else
+			player:SetAttribute("HeroId", heroOf[player])
+			player:SetAttribute("SurvivorClass", classOf[player])
+			player:SetAttribute("BaseWalkSpeed", GameConfigs.Movement.SurvivorWalkSpeed)
+		end
+
+		table.insert(
+			connections,
+			player.CharacterAdded:Connect(function(character: Model)
+				if ended then
+					return
+				end
+				if expectRespawn[player] then
+					expectRespawn[player] = nil
+					return
+				end
+				if player:GetAttribute("IsSuper") == true then
+					return
+				end
+				if player ~= killer and not health:IsInPlay(player) then
+					return
+				end
+				-- Respawned mid-match (e.g. fell out of the map): back to the team spawn.
+				character:WaitForChild("HumanoidRootPart", 5)
+				prepareCharacter(player, spawnOf[player])
+			end)
+		)
+
+		if player.Character == nil then
+			expectRespawn[player] = true
+			pcall(function()
+				player:LoadCharacter()
+			end)
+		end
+		prepareCharacter(player, spawnOf[player])
+	end
+
+	----------------------------------------------------------------------------
+	-- End of match
+	----------------------------------------------------------------------------
+
+	local endMatch: (EndReason, Verdict) -> ()
+	local startShowdown: () -> ()
+
+	local function checkEnd()
+		if ended or (state ~= "InProgress" and state ~= "Showdown") then
+			return
+		end
+		if killer ~= nil and killer.Parent == nil then
+			endMatch("KillerLeft", "Survivors")
+			return
+		end
+		if health:CountInPlay() == 0 then
+			local escaped, eliminated = 0, 0
+			for _, survivor in survivors do
+				local survivorState = health:GetState(survivor)
+				if survivorState == "Escaped" then
+					escaped += 1
+				elseif survivorState == "Eliminated" then
+					eliminated += 1
+				end
+			end
+			local verdict: Verdict = if escaped > eliminated
+				then "Survivors"
+				elseif escaped < eliminated then "Killer"
+				else "Draw"
+			endMatch("AllResolved", verdict)
+		end
+	end
+
+	local function cleanup()
+		for _, connection in connections do
+			connection:Disconnect()
+		end
+		table.clear(connections)
+		activeMatch = nil
+
+		local currentShowdown = showdown
+		if currentShowdown ~= nil then
+			currentShowdown:Destroy()
+		end
+		rings:Destroy()
+		altars:Destroy()
+		health:Destroy()
+		chosen:Destroy()
+		handicap:Destroy()
+		events:Destroy()
+		timer:Destroy()
+
+		for _, player in participants do
+			if player.Parent ~= nil then
+				clearMatchAttributes(player)
+				if not Matchmaker.IsMatchServer() then
+					-- Studio test mode: back to the lobby spawn with the normal avatar.
+					pcall(function()
+						player:LoadCharacter()
+					end)
+				end
+			end
+		end
+
+		busy = false
+		Matchmaker.ReturnToLobby(participants)
+	end
+
+	endMatch = function(reason: EndReason, verdict: Verdict)
+		if ended then
+			return
+		end
+		ended = true
+		state = "Ended"
+		timer:Stop()
+		altars:Stop()
+
+		-- Personal outcomes.
+		local outcomes: { [Player]: MatchOutcome } = {}
+		local eliminatedCount = 0
+		for _, survivor in survivors do
+			local survivorState = health:GetState(survivor)
+			if survivorState == "Eliminated" then
+				eliminatedCount += 1
+			end
+			if reason == "Timeout" then
+				outcomes[survivor] = outcomeForVerdict(verdict, "Survivor")
+			elseif reason == "Duel" then
+				outcomes[survivor] = if verdict == "Survivors" and survivorState ~= "Eliminated" then "Win" else "Loss"
+			elseif reason == "KillerLeft" then
+				outcomes[survivor] = if survivorState == "Eliminated" then "Loss" else "Win"
+			else
+				outcomes[survivor] = if survivorState == "Escaped" then "Win" else "Loss"
+			end
+		end
+		if killer ~= nil then
+			if reason == "Timeout" or reason == "Duel" then
+				outcomes[killer] = outcomeForVerdict(verdict, "Killer")
+			elseif reason == "KillerLeft" then
+				outcomes[killer] = "Loss"
+			else
+				local half = #survivors / 2
+				outcomes[killer] = if eliminatedCount > half
+					then "Win"
+					elseif eliminatedCount < half then "Loss"
+					else "Draw"
+			end
+		end
+
+		-- Rewards and results.
+		local medalsByUser: { [string]: { string } } = {}
+		for player, list in impact:AwardMedals() do
+			medalsByUser[tostring(player.UserId)] = list
+		end
+
+		for _, player in participants do
+			local outcome = outcomes[player]
+			if player.Parent ~= nil and outcome ~= nil then
+				local role: Role = if player == killer then "Killer" else "Survivor"
+				local rankChange: { [string]: any }? = nil
+				if info.IsRanked then
+					local ranked = GameConfigs.Ranked
+					local base = if outcome == "Win"
+						then ranked.BaseDeltaWin
+						elseif outcome == "Loss" then ranked.BaseDeltaLoss
+						else ranked.BaseDeltaDraw
+					local result =
+						PlayerDataManager.ApplyRankedResult(player, role, outcome, base, impact:GetMMRModifier(player))
+					if result ~= nil then
+						rankChange = {
+							OldMMR = result.OldMMR,
+							NewMMR = result.NewMMR,
+							OldRank = result.OldRank.Id,
+							NewRank = result.NewRank.Id,
+						}
+					end
+				end
+
+				local masteryPoints =
+					math.floor(impact:GetScore(player) * GameConfigs.Impact.MasteryPointsPerImpactPoint)
+				if masteryPoints > 0 then
+					if role == "Killer" then
+						PlayerDataManager.AddKillerMastery(player, killerId, masteryPoints)
+					else
+						PlayerDataManager.AddSurvivorMastery(player, classOf[player] or "Runner", masteryPoints)
+					end
+				end
+
+				Remotes.Events.MatchResults:FireClient(player, {
+					Reason = reason,
+					Verdict = verdict,
+					Outcome = outcome,
+					Role = role,
+					KillerId = killerId,
+					Medals = medalsByUser,
+					RankChange = rankChange,
+					MasteryPoints = masteryPoints,
+					ReturnInSeconds = MatchFlow.ResultsSeconds,
+				})
+			end
+		end
+
+		broadcastState({ Verdict = verdict, Reason = reason })
+		print(`[GameManager] match {info.MatchId} ended: {reason}, verdict {verdict}`)
+
+		task.delay(MatchFlow.ResultsSeconds, cleanup)
+	end
+
+	----------------------------------------------------------------------------
+	-- Wiring
+	----------------------------------------------------------------------------
+
+	health.Hit:Connect(function(victim: Player, _attacker: Player?, result: HealthSystem.HitResult)
+		if result == "RingHit" then
+			impact:RecordKiller("RingHit")
+		elseif result == "Down" then
+			impact:RecordKiller("Down")
+		elseif result == "Cocoon" then
+			impact:RecordKiller("Cocoon")
+			return
+		end
+
+		-- Hits taken near the Chosen: bodyblock credit; a Stunner also reveals the Killer.
+		local current = chosen:GetChosen()
+		if current == nil or current == victim then
+			return
+		end
+		local victimRoot, chosenRoot = getRoot(victim), getRoot(current)
+		if victimRoot == nil or chosenRoot == nil then
+			return
+		end
+		if (victimRoot.Position - chosenRoot.Position).Magnitude > HealthConfig.NearChosenRadius then
+			return
+		end
+		impact:RecordBodyblock(victim)
+		local aurasEnabled = events:GetModifier("AuraRevealEnabled", 1) ~= 0 -- Signal Jam turns auras off
+		if classOf[victim] == "Stunner" and killer ~= nil and aurasEnabled then
+			for _, survivor in survivors do
+				if survivor.Parent ~= nil and health:IsInPlay(survivor) then
+					Remotes.Events.AuraReveal:FireClient(survivor, killer.UserId, HealthConfig.KillerAuraRevealSeconds)
+				end
+			end
+		end
+	end)
+
+	health.RingsScattered:Connect(function(position: Vector3, count: number)
+		rings:ScatterAt(position, count)
+	end)
+
+	health.Rescued:Connect(function(_target: Player, rescuer: Player)
+		impact:RecordRescue(rescuer)
+	end)
+
+	health.Eliminated:Connect(function(player: Player)
+		if chosen:GetChosen() == player then
+			impact:RecordKiller("ChosenEliminated")
+		end
+		chosen:HandleSurvivorDeath(player)
+		handicap:RegisterSurvivorDeath()
+	end)
+
+	health.StateChanged:Connect(function(player: Player, newState: GameConfigs.HealthState)
+		if newState == "Eliminated" or newState == "Escaped" then
+			sendToSpectator(player)
+		end
+		local currentShowdown = showdown
+		if currentShowdown ~= nil then
+			currentShowdown:Evaluate()
+		end
+		task.defer(checkEnd)
+	end)
+
+	altars.ProgressAdded:Connect(function(player: Player, percent: number)
+		impact:RecordAltarProgress(player, percent)
+	end)
+	altars.QTEResolved:Connect(function(player: Player, result: GameConfigs.QTEResult)
+		if result == "Great" then
+			impact:RecordGreatQTE(player)
+		end
+	end)
+	altars.AltarKicked:Connect(function(_killer: Player, _altarId: string, removed: number)
+		if removed > 0 then
+			impact:RecordKiller("AltarKick")
+		end
+	end)
+	altars.AltarCompleted:Connect(function(_altarId: string, restored: number)
+		emeraldsRestored = restored
+		broadcastState()
+		if restored >= GameConfigs.Match.EmeraldsRequired and state == "InProgress" then
+			startShowdown()
+		end
+	end)
+
+	timer.Tick:Connect(function(elapsed: number)
+		events:Update(elapsed)
+		local killerRoot = if killer then getRoot(killer) else nil
+		local positions: { [Player]: Vector3 } = {}
+		for _, survivor in survivors do
+			local root = getRoot(survivor)
+			if root ~= nil and health:IsActive(survivor) then
+				positions[survivor] = root.Position
+			end
+		end
+		impact:SampleSecond({
+			KillerPosition = if killerRoot then killerRoot.Position else nil,
+			SurvivorPositions = positions,
+			AltarActive = altars:IsAnyAltarActive(GameConfigs.Impact.AltarActiveWindowSeconds),
+			CocoonPositions = health:GetCocoonPositions(),
+		})
+	end)
+
+	timer.Expired:Connect(function()
+		local duel: ImpactTracker.DuelSnapshot? = nil
+		local currentShowdown = showdown
+		if currentShowdown ~= nil and currentShowdown:GetScenario() == "Duel" then
+			local ringsFraction, hpFraction = currentShowdown:GetDuelFractions()
+			duel = { SuperRingsFraction = ringsFraction, KillerHPFraction = hpFraction }
+		end
+		endMatch("Timeout", impact:Arbitrate(duel))
+	end)
+
+	table.insert(
+		connections,
+		Players.PlayerRemoving:Connect(function(player: Player)
+			if player == killer then
+				task.defer(checkEnd)
+			elseif table.find(survivors, player) then
+				health:Eliminate(player, "Disconnect")
+			end
+		end)
+	)
+
+	startShowdown = function()
+		if state ~= "InProgress" or ended then
+			return
+		end
+		state = "Showdown"
+		altars:Stop()
+		broadcastState({ Scenario = "Evacuation" })
+
+		-- The Chosen may be mid-reassignment: wait briefly.
+		local current = chosen:GetChosen()
+		local deadline = os.clock() + MatchFlow.ChosenWaitSeconds
+		while current == nil and os.clock() < deadline and not ended do
+			task.wait(0.25)
+			current = chosen:GetChosen()
+		end
+		if ended then
+			return
+		end
+
+		local newShowdown = ShowdownCombat.new({
+			Killer = killer,
+			KillerId = killerId,
+			Survivors = survivors,
+			Health = health,
+			GetSuperMorph = function(player: Player): string?
+				local style = GameConfigs.Styles[styleOf[player] or ""]
+				return if style then style.SuperMorph else nil
+			end,
+			RestoreNormal = function(player: Player, cframe: CFrame)
+				expectRespawn[player] = true
+				player:SetAttribute("BaseWalkSpeed", GameConfigs.Movement.SurvivorWalkSpeed)
+				StyleApplier.RespawnAt(player, cframe)
+				prepareCharacter(player, nil)
+			end,
+			GetRecipients = getRecipients,
+		})
+		showdown = newShowdown
+
+		newShowdown.ScenarioChanged:Connect(function(scenario: ShowdownCombat.Scenario)
+			broadcastState({ Scenario = scenario })
+		end)
+		newShowdown.SurvivorEscaped:Connect(function(player: Player, wasSuper: boolean)
+			if wasSuper then
+				impact:RecordSuperEscape(player)
+			end
+		end)
+		newShowdown.DuelFinished:Connect(function(winner: ShowdownCombat.DuelWinner)
+			endMatch("Duel", if winner == "Survivors" then "Survivors" else "Killer")
+		end)
+
+		newShowdown:Start(current)
+		broadcastState({ SuperUserId = if current then current.UserId else 0 })
+	end
+
+	----------------------------------------------------------------------------
+	-- Remote handlers (dispatched while this match is active)
+	----------------------------------------------------------------------------
+
+	local killerReadyAt = 0
+	local function onKillerAttack(player: Player)
+		if player ~= killer or ended or (state ~= "InProgress" and state ~= "Showdown") then
+			return
+		end
+		local now = os.clock()
+		local stunnedUntil = player:GetAttribute("StunnedUntil")
+		if now < killerReadyAt or (type(stunnedUntil) == "number" and serverNow() < stunnedUntil) then
+			return
+		end
+		local root = getRoot(player)
+		if root == nil then
+			return
+		end
+		killerReadyAt = now + HealthConfig.KillerAttackCooldownSeconds
+
+		local look = horizontal(root.CFrame.LookVector).Unit
+		local cosLimit = math.cos(math.rad(HealthConfig.KillerAttackAngleDegrees))
+		local currentShowdown = showdown
+		local target: Player? = nil
+		local targetDistance = math.huge
+		for _, survivor in survivors do
+			local isSuper = currentShowdown ~= nil and currentShowdown:IsSuper(survivor)
+			local survivorState = health:GetState(survivor)
+			if isSuper or survivorState == "Healthy" or survivorState == "Injured" or survivorState == "Downed" then
+				local survivorRoot = getRoot(survivor)
+				if survivorRoot ~= nil then
+					local offset = survivorRoot.Position - root.Position
+					local flat = horizontal(offset)
+					local distance = flat.Magnitude
+					local inFront = distance < 0.5 or look:Dot(flat.Unit) >= cosLimit
+					if
+						distance <= HealthConfig.KillerAttackRange
+						and math.abs(offset.Y) <= 6
+						and inFront
+						and distance < targetDistance
+					then
+						target = survivor
+						targetDistance = distance
+					end
+				end
+			end
+		end
+
+		if target == nil then
+			return
+		end
+		if currentShowdown ~= nil and currentShowdown:IsSuper(target) then
+			currentShowdown:OnKillerHitSuper()
+		else
+			health:Hit(target, player)
+		end
+	end
+
+	local lastPingAt: { [Player]: number } = {}
+	local function onPing(player: Player, pingType: unknown, position: unknown)
+		if not table.find(survivors, player) or not health:IsInPlay(player) then
+			return
+		end
+		if type(pingType) ~= "string" or typeof(position) ~= "Vector3" then
+			return
+		end
+		local known = false
+		for _, name in GameConfigs.Pings.Types do
+			if name == pingType then
+				known = true
+				break
+			end
+		end
+		local now = os.clock()
+		if not known or now - (lastPingAt[player] or 0) < GameConfigs.Pings.CooldownSeconds then
+			return
+		end
+		local root = getRoot(player)
+		if root ~= nil and (position - root.Position).Magnitude > GameConfigs.Pings.MaxDistance then
+			return
+		end
+		lastPingAt[player] = now
+		-- Survivors only: the Killer never receives team pings.
+		for _, survivor in survivors do
+			if survivor.Parent ~= nil and health:IsInPlay(survivor) then
+				Remotes.Events.PingBroadcast:FireClient(survivor, player.UserId, pingType, position)
+			end
+		end
+	end
+
+	activeMatch = {
+		Info = info,
+		OnKillerAttack = onKillerAttack,
+		OnPing = onPing,
+	}
+
+	----------------------------------------------------------------------------
+	-- Intro -> InProgress
+	----------------------------------------------------------------------------
+
+	state = "Waiting"
+	broadcastState({ StartsAt = serverNow() + MatchFlow.IntroSeconds, KillerId = killerId })
+	task.wait(MatchFlow.IntroSeconds)
+	if ended then
+		return
+	end
+
+	state = "InProgress"
+	health:Start()
+	rings:Start()
+	altars:Start()
+	timer:Start()
+	broadcastState()
+	print(`[GameManager] match {info.MatchId} in progress: {#survivors} survivor(s), killer {killerId}`)
+
+	task.spawn(function()
+		chosen:Start() -- yields briefly for game pass checks
+	end)
+	task.defer(checkEnd)
+end
+
+--------------------------------------------------------------------------------
+-- Lifecycle
+--------------------------------------------------------------------------------
+
+local function playersOf(info: MatchInfo): { Player }
+	local players: { Player } = {}
+	for _, userId in info.SurvivorUserIds do
+		local player = Players:GetPlayerByUserId(userId)
+		if player ~= nil then
+			table.insert(players, player)
+		end
+	end
+	local killer = if info.KillerUserId ~= 0 then Players:GetPlayerByUserId(info.KillerUserId) else nil
+	if killer ~= nil then
+		table.insert(players, killer)
+	end
+	return players
+end
+
+local function onMatch(info: MatchInfo)
+	if busy then
+		warn(`[GameManager] match {info.MatchId} refused: another match is running on this server`)
+		local players = playersOf(info)
+		for _, player in players do
+			Remotes.Events.Notify:FireClient(player, "MatchBusy")
+		end
+		Matchmaker.ReturnToLobby(players)
+		return
+	end
+
+	busy = true
+	local ok, err = pcall(runMatch, info)
+	if not ok then
+		warn(`[GameManager] match {info.MatchId} crashed during setup: {err}`)
+		busy = false
+		activeMatch = nil
+		local players = playersOf(info)
+		for _, player in players do
+			clearMatchAttributes(player)
+			Remotes.Events.Notify:FireClient(player, "MatchCrashed")
+		end
+		Matchmaker.ReturnToLobby(players)
+	end
+end
+
+function GameManager.IsBusy(): boolean
+	return busy
+end
+
+function GameManager.Start()
+	if started then
+		return
+	end
+	started = true
+
+	Matchmaker.LocalMatchStarted:Connect(onMatch)
+	Matchmaker.MatchInfoLoaded:Connect(onMatch)
+
+	Remotes.Events.KillerAttack.OnServerEvent:Connect(function(player: Player)
+		local match = activeMatch
+		if match ~= nil then
+			match.OnKillerAttack(player)
+		end
+	end)
+
+	Remotes.Events.PingRequest.OnServerEvent:Connect(function(player: Player, pingType: unknown, position: unknown)
+		local match = activeMatch
+		if match ~= nil then
+			match.OnPing(player, pingType, position)
+		end
+	end)
+end
+
+return GameManager
