@@ -118,6 +118,9 @@ local resultsPanel: Frame? = nil
 
 local chosenBillboard: BillboardGui? = nil
 local chosenCharacterConnection: RBXScriptConnection? = nil
+local abilityHintLabel: TextLabel
+local scannerHighlights: { [Instance]: Highlight } = {}
+local controllerLinkHighlight: Highlight? = nil
 local pingWheelOpen = false
 local pingWheelOrigin = Vector2.zero
 local pingWorldPosition: Vector3? = nil
@@ -273,6 +276,17 @@ local function buildHUD()
 		Size = UDim2.new(1, -24, 0, 12),
 		Parent = me,
 	}, Colors.Stamina)
+
+	-- Class / Killer active ability readout right above own status panel.
+	abilityHintLabel = UI.label({
+		AnchorPoint = Vector2.new(0, 1),
+		Position = UDim2.new(0, 16, 1, -114),
+		Size = UDim2.fromOffset(390, 26),
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextSize = 15,
+		TextColor3 = Colors.Chosen,
+		Parent = hudRoot,
+	})
 
 	-- Left: team list.
 	teamList = UI.apply(Instance.new("Frame"), {
@@ -732,6 +746,22 @@ local function showResults(results: { [string]: unknown })
 	if mastery > 0 then
 		table.insert(lines, { Text = `+{mastery} class mastery`, Size = 18, Color = Colors.Text })
 	end
+	local coinsEarned = tonumber(results.CoinsEarned) or 0
+	local spinsEarned = tonumber(results.SpinsEarned) or 0
+	local masteryLucky = tonumber(results.MasteryLuckySpins) or 0
+	if coinsEarned > 0 or spinsEarned > 0 or masteryLucky > 0 then
+		local parts: { string } = {}
+		if coinsEarned > 0 then
+			table.insert(parts, `+{coinsEarned} Coins`)
+		end
+		if spinsEarned > 0 then
+			table.insert(parts, `+{spinsEarned} Spin`)
+		end
+		if masteryLucky > 0 then
+			table.insert(parts, `+{masteryLucky} Lucky Spin (Mastery Tier-Up!)`)
+		end
+		table.insert(lines, { Text = table.concat(parts, "  •  "), Size = 17, Color = Colors.Gold })
+	end
 	local medals = results.Medals
 	if type(medals) == "table" then
 		local mine = (medals :: { [string]: any })[tostring(player.UserId)]
@@ -766,6 +796,103 @@ end
 -- State updates
 --------------------------------------------------------------------------------
 
+local function clearClassAuras()
+	for instance, hl in scannerHighlights do
+		hl:Destroy()
+		scannerHighlights[instance] = nil
+	end
+	if controllerLinkHighlight ~= nil then
+		controllerLinkHighlight:Destroy()
+		controllerLinkHighlight = nil
+	end
+end
+
+local function updateClassAuras()
+	if not inMatch() or isKiller() or matchState == "Ended" then
+		clearClassAuras()
+		return
+	end
+	local aurasBlocked = workspace:GetAttribute("MatchEvent_AuraRevealEnabled") == 0
+	if aurasBlocked then
+		clearClassAuras()
+		return
+	end
+
+	local survivorClass = player:GetAttribute("SurvivorClass")
+
+	-- Scanner passive: detect uncompleted altars within AltarAuraRange.
+	if survivorClass == "Scanner" and matchState == "InProgress" then
+		local myChar = player.Character
+		local myRoot = if myChar then myChar:FindFirstChild("HumanoidRootPart") else nil
+		local folder = workspace:FindFirstChild(GameConfigs.World.Altars)
+		local keep: { [Instance]: boolean } = {}
+		if myRoot ~= nil and myRoot:IsA("BasePart") and folder ~= nil then
+			local maxRange = GameConfigs.ClassAbilities.Scanner.AltarAuraRange
+			for _, altar in folder:GetChildren() do
+				if altar:GetAttribute("Completed") ~= true then
+					local pos = if altar:IsA("Model")
+						then altar:GetPivot().Position
+						elseif altar:IsA("BasePart") then altar.Position
+						else nil
+					if pos ~= nil and (pos - myRoot.Position).Magnitude <= maxRange then
+						keep[altar] = true
+						if scannerHighlights[altar] == nil then
+							scannerHighlights[altar] = UI.apply(Instance.new("Highlight"), {
+								Name = "ScannerAltarAura",
+								Adornee = altar,
+								FillColor = Colors.Emerald,
+								FillTransparency = 0.72,
+								OutlineColor = Colors.Emerald,
+								DepthMode = Enum.HighlightDepthMode.AlwaysOnTop,
+								Parent = altar,
+							})
+						end
+					end
+				end
+			end
+		end
+		for instance, hl in scannerHighlights do
+			if not keep[instance] or instance.Parent == nil then
+				hl:Destroy()
+				scannerHighlights[instance] = nil
+			end
+		end
+	else
+		for instance, hl in scannerHighlights do
+			hl:Destroy()
+			scannerHighlights[instance] = nil
+		end
+	end
+
+	-- Controller passive: permanent Aura Link to the Chosen (never visible to Killer).
+	if survivorClass == "Controller" and chosenUserId ~= nil and chosenUserId ~= player.UserId then
+		local chosenPlayer = Players:GetPlayerByUserId(chosenUserId)
+		local chosenChar = if chosenPlayer then chosenPlayer.Character else nil
+		if chosenChar ~= nil then
+			if controllerLinkHighlight == nil or controllerLinkHighlight.Adornee ~= chosenChar then
+				if controllerLinkHighlight ~= nil then
+					controllerLinkHighlight:Destroy()
+				end
+				controllerLinkHighlight = UI.apply(Instance.new("Highlight"), {
+					Name = "ControllerChosenLink",
+					Adornee = chosenChar,
+					FillColor = Colors.Chosen,
+					FillTransparency = 0.78,
+					OutlineColor = Colors.Chosen,
+					DepthMode = Enum.HighlightDepthMode.AlwaysOnTop,
+					Parent = chosenChar,
+				})
+			end
+		elseif controllerLinkHighlight ~= nil then
+			controllerLinkHighlight:Destroy()
+			controllerLinkHighlight = nil
+		end
+	elseif controllerLinkHighlight ~= nil then
+		controllerLinkHighlight:Destroy()
+		controllerLinkHighlight = nil
+	end
+end
+
 local function resetMatchView()
 	matchState = "None"
 	timerRunning = false
@@ -775,6 +902,7 @@ local function resetMatchView()
 	superMaxRings = 0
 	duelMaxHP = 0
 	setChosen(nil)
+	clearClassAuras()
 	survivorUserIds = {}
 	rebuildTeam()
 end
@@ -895,11 +1023,24 @@ local function updateFrame()
 
 	-- Own state
 	if isKiller() then
-		local killerId = player:GetAttribute("KillerId")
-		statusLabel.Text = `EXE - {tostring(killerId or "")}`
+		local killerId = tostring(player:GetAttribute("KillerId") or "")
+		statusLabel.Text = `EXE - {killerId}`
 		statusLabel.TextColor3 = Colors.Killer
 		ringsLabel.Text = "[LMB] attack   [E] kick altar"
 		staminaBar.Visible = false
+
+		local pair = GameConfigs.KillerAbilities[killerId]
+		if pair ~= nil then
+			local cd1 = MovementController.GetAbilityCooldownRemaining("Primary")
+			local cd2 = MovementController.GetAbilityCooldownRemaining("Secondary")
+			local pText = if cd1 > 0 then `[Q] {pair.Primary.DisplayName} ({string.format("%.1f", cd1)}s)` else `[Q] {pair.Primary.DisplayName}`
+			local sText = if cd2 > 0 then `[R] {pair.Secondary.DisplayName} ({string.format("%.1f", cd2)}s)` else `[R] {pair.Secondary.DisplayName}`
+			local stealthTag = if player:GetAttribute("KillerStealth") == true then "  [STEALTH]" else ""
+			abilityHintLabel.Text = `{pText}   |   {sText}{stealthTag}`
+			abilityHintLabel.TextColor3 = Colors.Killer
+		else
+			abilityHintLabel.Text = ""
+		end
 	else
 		local state = player:GetAttribute("HealthState")
 		local stateText = if type(state) == "string" then state else "-"
@@ -911,7 +1052,33 @@ local function updateFrame()
 		local stamina, maxStamina = MovementController.GetStamina()
 		staminaFill.Size = UDim2.fromScale(stamina / maxStamina, 1)
 		staminaFill.BackgroundColor3 = if MovementController.IsExhausted() then Colors.Bad else Colors.Stamina
+
+		if player:GetAttribute("IsSuper") == true then
+			abilityHintLabel.Text = ""
+		else
+			local className = tostring(player:GetAttribute("SurvivorClass") or "")
+			if className == "Stunner" or className == "Controller" then
+				local spec = if className == "Stunner"
+					then GameConfigs.ClassAbilities.Stunner
+					else GameConfigs.ClassAbilities.Controller
+				local cd = MovementController.GetAbilityCooldownRemaining("Class")
+				abilityHintLabel.Text = if cd > 0
+					then `[F] {spec.DisplayName} ({string.format("%.1f", cd)}s)`
+					else `[F] {spec.DisplayName} — READY`
+				abilityHintLabel.TextColor3 = if cd > 0 then Colors.TextDim else Colors.Chosen
+			elseif className == "Scanner" then
+				abilityHintLabel.Text = "PASSIVE: Altar Aura Detection & Fast Solo Charge"
+				abilityHintLabel.TextColor3 = Colors.Emerald
+			elseif className == "Runner" then
+				abilityHintLabel.Text = "PASSIVE: Fast Stamina Regen & Fast Vault"
+				abilityHintLabel.TextColor3 = Colors.Survivor
+			else
+				abilityHintLabel.Text = ""
+			end
+		end
 	end
+
+	updateClassAuras()
 
 	-- Team cocoon timers
 	for _, row in teamRows do

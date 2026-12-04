@@ -487,6 +487,22 @@ function AltarSystem.GetAltarCount(self: AltarSystem): number
 	return #self._order
 end
 
+-- Used by AncientX Void Shockwave to regress nearby uncompleted altars.
+function AltarSystem.DamageNearbyAltars(self: AltarSystem, position: Vector3, radius: number, percent: number): number
+	if not self._running or self._destroyed or percent <= 0 then
+		return 0
+	end
+	local affected = 0
+	for _, altar in self._altars do
+		if not altar.Completed and altar.Progress > 0 and (altar.Position - position).Magnitude <= radius then
+			self:_changeProgress(altar, -percent)
+			Remotes.Events.AltarProgress:FireAllClients(altar.Id, altar.Progress, self._restored)
+			affected += 1
+		end
+	end
+	return affected
+end
+
 -- True if any altar gained progress within `windowSeconds`.
 function AltarSystem.IsAnyAltarActive(self: AltarSystem, windowSeconds: number): boolean
 	local now = os.clock()

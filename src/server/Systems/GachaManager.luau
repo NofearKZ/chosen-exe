@@ -139,6 +139,29 @@ function GachaManager.Spin(player: Player, lucky: boolean): (boolean, SpinResult
 		}
 end
 
+function GachaManager.BuySpin(player: Player, lucky: boolean): (boolean, { [string]: number } | string)
+	if not PlayerDataManager.IsLoaded(player) then
+		return false, "NotLoaded"
+	end
+	local now = os.clock()
+	if now - (lastSpinAt[player] or -math.huge) < GachaConfig.SpinCooldownSeconds then
+		return false, "TooFast"
+	end
+	local cost = if lucky then GameConfigs.Economy.LuckySpinCostCoins else GameConfigs.Economy.NormalSpinCostCoins
+	if not PlayerDataManager.TrySpendCoins(player, cost) then
+		return false, "NotEnoughCoins"
+	end
+	lastSpinAt[player] = now
+	PlayerDataManager.AddSpins(player, 1, lucky)
+	local profile = PlayerDataManager.GetProfile(player)
+	return true,
+		{
+			Coins = if profile then profile.Coins else 0,
+			NormalSpins = if profile then profile.Gacha.NormalSpins else 0,
+			LuckySpins = if profile then profile.Gacha.LuckySpins else 0,
+		}
+end
+
 function GachaManager.Start()
 	if started then
 		return
@@ -154,6 +177,13 @@ function GachaManager.Start()
 			print(`[GachaManager] {player.Name} spun {(result :: SpinResult).StyleId}`)
 		end
 		return ok, result
+	end
+
+	Remotes.Functions.BuySpin.OnServerInvoke = function(player: Player, lucky: unknown)
+		if type(lucky) ~= "boolean" then
+			return false, "BadRequest"
+		end
+		return GachaManager.BuySpin(player, lucky)
 	end
 
 	Players.PlayerRemoving:Connect(function(player: Player)

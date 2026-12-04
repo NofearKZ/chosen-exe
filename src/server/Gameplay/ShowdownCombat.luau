@@ -314,13 +314,24 @@ function ShowdownCombat._hitKiller(self: ShowdownCombat, fromPosition: Vector3, 
 	local killerRoot = getRoot(killer)
 
 	local stunSeconds = if self._scenario == "Duel" then SuperConfig.DuelHitStunSeconds else SuperConfig.KillerStunSeconds
+	local unstoppableUntil = killer:GetAttribute("UnstoppableUntil")
+	local unstoppable = type(unstoppableUntil) == "number" and serverNow() < unstoppableUntil
+	if unstoppable then
+		stunSeconds *= 0.35
+	end
 	killer:SetAttribute("StunnedUntil", serverNow() + stunSeconds)
 
 	if killerRoot ~= nil then
 		local away = killerRoot.Position - fromPosition
 		local flat = Vector3.new(away.X, 0, away.Z)
 		local direction = if flat.Magnitude > 0.01 then flat.Unit else Vector3.new(0, 0, 1)
-		Remotes.Events.ApplyKnockback:FireClient(killer, direction * SuperConfig.KnockbackSpeed + Vector3.new(0, 25, 0))
+		local kbSpeed = if unstoppable then SuperConfig.KnockbackSpeed * 0.4 else SuperConfig.KnockbackSpeed
+		Remotes.Events.ApplyKnockback:FireClient(killer, direction * kbSpeed + Vector3.new(0, 25, 0))
+		for _, recipient in self._context.GetRecipients() do
+			if recipient.Parent ~= nil then
+				Remotes.Events.GameVFX:FireClient(recipient, "SuperHit", killerRoot.Position)
+			end
+		end
 	end
 
 	if self._scenario == "Duel" then
@@ -356,6 +367,11 @@ function ShowdownCombat._useAbility(self: ShowdownCombat, player: Player, abilit
 		end
 	elseif ability == "ChaosBurst" then
 		self._cooldowns[ability] = now + SuperConfig.ChaosBurstCooldownSeconds
+		for _, recipient in self._context.GetRecipients() do
+			if recipient.Parent ~= nil then
+				Remotes.Events.GameVFX:FireClient(recipient, "ChaosBurst", root.Position, { Radius = SuperConfig.ChaosBurstRadius })
+			end
+		end
 		if distance <= SuperConfig.ChaosBurstRadius then
 			self:_hitKiller(root.Position, SuperConfig.ChaosBurstDuelDamage)
 		end
@@ -366,6 +382,11 @@ function ShowdownCombat._useAbility(self: ShowdownCombat, player: Player, abilit
 		self._cooldowns[ability] = now + SuperConfig.AuraDashCooldownSeconds
 		self._invulnerableUntil = now + SuperConfig.AuraDashInvulnerableSeconds
 		self:_changeRings(-SuperConfig.AuraDashRingCost)
+		for _, recipient in self._context.GetRecipients() do
+			if recipient.Parent ~= nil then
+				Remotes.Events.GameVFX:FireClient(recipient, "AuraDash", root.Position)
+			end
+		end
 	end
 end
 

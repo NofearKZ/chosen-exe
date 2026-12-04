@@ -27,6 +27,23 @@ export type QTEResult = "Great" | "Good" | "Fail"
 export type SuperAbility = "HomingStrike" | "ChaosBurst" | "AuraDash"
 export type PingType = "Help" | "KillerHere" | "Altar" | "OnMyWay" | "Danger"
 export type HandicapRule = "AltarQTEChance" | "RingSpawnInterval" | "AmbientNoiseHints"
+export type KillerAbilitySlot = "Primary" | "Secondary"
+export type LobbyTab = "Play" | "Gacha" | "Wardrobe" | "Mastery"
+
+export type KillerAbilitySpec = {
+	Id: string,
+	DisplayName: string,
+	Description: string,
+	CooldownSeconds: number,
+	DurationSeconds: number?,
+	Range: number?,
+	SpeedMultiplier: number?,
+}
+
+export type KillerAbilityPair = {
+	Primary: KillerAbilitySpec,
+	Secondary: KillerAbilitySpec,
+}
 
 export type HandicapRuleConfig = {
 	AtStart: number, -- value at the starting 60/40 split
@@ -90,8 +107,8 @@ export type MatchEventConfig = {
 --------------------------------------------------------------------------------
 
 -- Set both to the real place ids before publishing.
-local LOBBY_PLACE_ID = 0 -- PLACEHOLDER: public hub (start place)
-local MATCH_PLACE_ID = 0 -- PLACEHOLDER: private arena sub-place (ReserveServer only)
+local LOBBY_PLACE_ID = 134888536739708 -- Public hub (start place)
+local MATCH_PLACE_ID = 0 -- PLACEHOLDER: create private arena sub-place in universe 10781046712 (ReserveServer only)
 
 local GamePasses = {
 	ChosenBlessing = 0, -- PLACEHOLDER: game pass id
@@ -667,7 +684,7 @@ local Impact = {
 
 local Altars = {
 	InteractRange = 8,
-	ChargePercentPerSecond = 1.0, -- solo, base: 100 s per altar. PLACEHOLDER
+	ChargePercentPerSecond = 2.5, -- solo, base: 40 s per altar (balanced for 7 emeralds; tune via playtests)
 	ScannerSoloMultiplier = 1.3, -- Scanner: faster solo charging
 	-- Co-op penalty: each extra survivor adds only this fraction of the base rate.
 	CoopEfficiency = 0.6,
@@ -723,6 +740,132 @@ local MatchFlow = {
 	TimerSyncSeconds = 1,
 }
 
+local ClassAbilities = {
+	Stunner = {
+		DisplayName = "Guard Bash",
+		CooldownSeconds = 18,
+		Range = 11,
+		StunSeconds = 1.6,
+		KnockbackSpeed = 65,
+	},
+	Controller = {
+		DisplayName = "Telekinetic Push",
+		CooldownSeconds = 16,
+		Range = 28,
+		ConeAngleDegrees = 45,
+		KnockbackSpeed = 85,
+		SlowSeconds = 2.0,
+		SlowMultiplier = 0.65,
+		ChosenLinkEnabled = true,
+	},
+	Scanner = {
+		AltarAuraRange = 120,
+	},
+}
+
+local KillerAbilities: { [string]: KillerAbilityPair } = {
+	OriginalX = {
+		Primary = {
+			Id = "PhantomDash",
+			DisplayName = "Phantom Dash",
+			Description = "Short burst of chasing speed.",
+			CooldownSeconds = 14,
+			DurationSeconds = 2.2,
+			SpeedMultiplier = 1.45,
+		},
+		Secondary = {
+			Id = "ShadowVeil",
+			DisplayName = "Shadow Veil",
+			Description = "Fade into static, hiding your Terror Radius until you attack.",
+			CooldownSeconds = 22,
+			DurationSeconds = 6.0,
+			SpeedMultiplier = 1.08,
+		},
+	},
+	AncientX = {
+		Primary = {
+			Id = "VoidShockwave",
+			DisplayName = "Void Shockwave",
+			Description = "Disrupt nearby altars and slow survivors in range.",
+			CooldownSeconds = 16,
+			DurationSeconds = 3.0,
+			Range = 24,
+			SpeedMultiplier = 0.7,
+		},
+		Secondary = {
+			Id = "UnstoppableShell",
+			DisplayName = "Unstoppable Shell",
+			Description = "Resist stuns and knockback while pushing forward.",
+			CooldownSeconds = 22,
+			DurationSeconds = 5.0,
+			SpeedMultiplier = 1.12,
+		},
+	},
+	CursedPlush = {
+		Primary = {
+			Id = "StaticAmbush",
+			DisplayName = "Static Ambush",
+			Description = "Quiet stealth stalk with increased speed; ends on attack.",
+			CooldownSeconds = 18,
+			DurationSeconds = 5.0,
+			SpeedMultiplier = 1.25,
+		},
+		Secondary = {
+			Id = "GlitchSnare",
+			DisplayName = "Glitch Snare",
+			Description = "Place a void snare that slows and reveals stepping survivors.",
+			CooldownSeconds = 15,
+			DurationSeconds = 45.0,
+			Range = 6,
+			SpeedMultiplier = 0.55,
+		},
+	},
+	Mimic = {
+		Primary = {
+			Id = "HollowMask",
+			DisplayName = "Hollow Mask",
+			Description = "Suppress Terror Radius; striking out of stealth grants brief haste.",
+			CooldownSeconds = 18,
+			DurationSeconds = 6.0,
+			SpeedMultiplier = 1.05,
+		},
+		Secondary = {
+			Id = "PredatorSurge",
+			DisplayName = "Predator Surge",
+			Description = "Ping the nearest active survivor and surge forward.",
+			CooldownSeconds = 20,
+			DurationSeconds = 3.5,
+			Range = 130,
+			SpeedMultiplier = 1.32,
+		},
+	},
+}
+
+local Economy = {
+	MatchCoins = {
+		Win = 120,
+		Draw = 75,
+		Loss = 45,
+	},
+	CoinsPerImpactPoint = 0.2,
+	MaxImpactBonusCoins = 80,
+	MatchNormalSpinOnWin = 1,
+	-- Awarded once when a class reaches a higher Mastery tier (GDD: Lucky Spin rewards).
+	MasteryTierLuckySpins = {
+		II = 1,
+		III = 2,
+		IV = 5,
+	},
+	NormalSpinCostCoins = 100,
+	LuckySpinCostCoins = 350,
+}
+
+local Audio = {
+	BaseTerrorRadius = 56, -- studs, scaled by MatchEvent_TerrorRadiusMultiplier (BloodFog)
+	AmbientNoiseIntervalSeconds = 11,
+	AmbientNoiseRange = 95,
+}
+
 -- Instance names the server and client look for.
 local World = {
 	-- Workspace folders
@@ -733,6 +876,7 @@ local World = {
 	Springs = "Springs",
 	SurvivorSpawns = "SurvivorSpawns",
 	KillerSpawns = "KillerSpawns",
+	LobbyHub = "LobbyHub",
 	-- ServerStorage folders
 	StyleAccessories = "StyleAccessories",
 	SuperMorphs = "SuperMorphs",
@@ -753,11 +897,12 @@ local Data = {
 	SessionLockRetryDelaySeconds = 3,
 	RequestRetryAttempts = 3,
 	RequestRetryDelaySeconds = 2,
-	-- New profile defaults. PLACEHOLDERS.
+	-- New profile defaults.
 	StarterStyles = { "Speedster_Default" },
 	StyleSlotCount = 3,
-	StartingCoins = 0,
-	StartingNormalSpins = 0,
+	StartingCoins = 200,
+	StartingNormalSpins = 5,
+	StartingLuckySpins = 1,
 }
 
 --------------------------------------------------------------------------------
@@ -799,6 +944,10 @@ local GameConfigs = {
 	Impact = Impact,
 	Movement = Movement,
 	Pings = Pings,
+	ClassAbilities = ClassAbilities,
+	KillerAbilities = KillerAbilities,
+	Economy = Economy,
+	Audio = Audio,
 	World = World,
 
 	Data = Data,
@@ -829,6 +978,7 @@ local function validate()
 	for killerId, killer in Killers do
 		assert(killer.PrimaryClass ~= killer.SecondaryClass, `GameConfigs: killer {killerId} needs two different classes`)
 		assert(#killer.Accessories > 0, `GameConfigs: killer {killerId} has no accessories`)
+		assert(KillerAbilities[killerId] ~= nil, `GameConfigs: killer {killerId} missing KillerAbilities entry`)
 	end
 
 	assert(Handicap.StartKillerShare >= Handicap.MinKillerShare, "GameConfigs: Handicap start share below minimum")

@@ -58,6 +58,7 @@ local dashVelocity: Vector3? = nil
 local dashUntil = 0
 local dashTarget: BasePart? = nil
 local superCooldowns: { [SuperAbility]: number } = {}
+local abilityCooldowns: { [string]: number } = {} -- "Class", "Primary", "Secondary" -> os.clock()
 
 local hoverAttachment: Attachment? = nil
 local hoverForce: VectorForce? = nil
@@ -186,6 +187,12 @@ local function updateSpeed(humanoid: Humanoid, dt: number)
 	local speed = base * (if sprinting then MovementConfig.SprintMultiplier else 1)
 	if numberAttribute(player, "SpeedBoostUntil", 0) > now then
 		speed *= MovementConfig.SpeedBoostMultiplier
+	end
+	if numberAttribute(player, "SpeedBuffUntil", 0) > now then
+		speed *= numberAttribute(player, "SpeedBuffMultiplier", 1)
+	end
+	if numberAttribute(player, "SlowedUntil", 0) > now then
+		speed *= math.clamp(numberAttribute(player, "SlowMultiplier", 1), 0.25, 1)
 	end
 	humanoid.WalkSpeed = speed
 end
@@ -454,6 +461,10 @@ function MovementController.GetSuperCooldownRemaining(ability: SuperAbility): nu
 	return math.max(0, (superCooldowns[ability] or 0) - os.clock())
 end
 
+function MovementController.GetAbilityCooldownRemaining(key: string): number
+	return math.max(0, (abilityCooldowns[key] or 0) - os.clock())
+end
+
 function MovementController.Start()
 	if started then
 		return
@@ -464,15 +475,35 @@ function MovementController.Start()
 		if input.KeyCode == Enum.KeyCode.LeftShift then
 			sprintHeld = true
 		end
-		if gameProcessed or not isSuper() then
+		if gameProcessed then
 			return
 		end
-		if input.UserInputType == Enum.UserInputType.MouseButton1 then
-			tryAbility("HomingStrike")
-		elseif input.KeyCode == Enum.KeyCode.Q then
-			tryAbility("ChaosBurst")
-		elseif input.KeyCode == Enum.KeyCode.E then
-			tryAbility("AuraDash")
+		if isSuper() then
+			if input.UserInputType == Enum.UserInputType.MouseButton1 then
+				tryAbility("HomingStrike")
+			elseif input.KeyCode == Enum.KeyCode.Q then
+				tryAbility("ChaosBurst")
+			elseif input.KeyCode == Enum.KeyCode.E then
+				tryAbility("AuraDash")
+			end
+			return
+		end
+		if player:GetAttribute("InMatch") ~= true then
+			return
+		end
+		if isSurvivorRole() then
+			if input.KeyCode == Enum.KeyCode.F and canAct() and MovementController.GetAbilityCooldownRemaining("Class") <= 0 then
+				local class = player:GetAttribute("SurvivorClass")
+				if class == "Stunner" or class == "Controller" then
+					Remotes.Events.ClassAbility:FireServer()
+				end
+			end
+		else
+			if input.KeyCode == Enum.KeyCode.Q and MovementController.GetAbilityCooldownRemaining("Primary") <= 0 then
+				Remotes.Events.KillerAbility:FireServer("Primary")
+			elseif input.KeyCode == Enum.KeyCode.R and MovementController.GetAbilityCooldownRemaining("Secondary") <= 0 then
+				Remotes.Events.KillerAbility:FireServer("Secondary")
+			end
 		end
 	end)
 	UserInputService.InputEnded:Connect(function(input: InputObject)
@@ -499,6 +530,23 @@ function MovementController.Start()
 			knockbackVelocity = velocity
 			knockbackUntil = os.clock() + KNOCKBACK_SECONDS
 			root.AssemblyLinearVelocity = velocity
+		end
+	end)
+
+	Remotes.Events.AbilityFeedback.OnClientEvent:Connect(function(payload: unknown)
+		if type(payload) ~= "table" then
+			return
+		end
+		local data = payload :: { [string]: any }
+		if type(data.Key) == "string" and type(data.CooldownSeconds) == "number" then
+			abilityCooldowns[data.Key] = os.clock() + data.CooldownSeconds
+		end
+	end)
+
+	player:GetAttributeChangedSignal("InMatch"):Connect(function()
+		if player:GetAttribute("InMatch") ~= true then
+			table.clear(abilityCooldowns)
+			table.clear(superCooldowns)
 		end
 	end)
 

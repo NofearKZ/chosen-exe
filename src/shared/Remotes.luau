@@ -79,6 +79,7 @@ local Remotes = {
 		JoinQueue = event("JoinQueue"), -- C->S (mode: "Casual" | "Ranked")
 		LeaveQueue = event("LeaveQueue"), -- C->S ()
 		QueueStatus = event("QueueStatus"), -- S->C (status table)
+		OpenLobbyModal = event("OpenLobbyModal"), -- S->C (tab: "Play" | "Gacha" | "Wardrobe" | "Mastery")
 
 		-- Ranked draft (30s ban & pick)
 		DraftStateChanged = event("DraftStateChanged"), -- S->C (draft state; Killer pick hidden from survivors)
@@ -118,6 +119,12 @@ local Remotes = {
 		MatchEventAnnounced = event("MatchEventAnnounced"), -- S->C (eventId, triggerAtSeconds) Ranked only
 		MatchEventTriggered = event("MatchEventTriggered"), -- S->C (eventId, durationSeconds)
 
+		-- Class & Killer abilities + VFX/SFX broadcast
+		ClassAbility = event("ClassAbility"), -- C->S () survivor active skill (Stunner / Controller)
+		KillerAbility = event("KillerAbility"), -- C->S (slot: "Primary" | "Secondary")
+		AbilityFeedback = event("AbilityFeedback"), -- S->C (payload: {Key, CooldownSeconds, AbilityId, CasterUserId})
+		GameVFX = event("GameVFX"), -- S->C (effectType: string, position: Vector3, extra: any?)
+
 		-- Team pings (survivors -> survivors only)
 		PingRequest = event("PingRequest"), -- C->S (pingType: string, position: Vector3)
 		PingBroadcast = event("PingBroadcast"), -- S->C (fromUserId, pingType, position)
@@ -129,8 +136,9 @@ local Remotes = {
 		EquipStyle = func("EquipStyle"), -- C->S (slot: number, styleId: string) -> (ok, errorCode?)
 		SetActiveStyleSlot = func("SetActiveStyleSlot"), -- C->S (slot: number) -> (ok, errorCode?)
 
-		-- Gacha (GachaManager)
+		-- Gacha & Shop (GachaManager)
 		RequestSpin = func("RequestSpin"), -- C->S (lucky: boolean) -> spin result | (false, errorCode)
+		BuySpin = func("BuySpin"), -- C->S (lucky: boolean) -> (true, {Coins, NormalSpins, LuckySpins}) | (false, errorCode)
 	},
 }
 

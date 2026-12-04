@@ -14,9 +14,11 @@ local PlayerDataManager = require(script.Core.PlayerDataManager)
 local GameManager = require(script.Core.GameManager)
 local Matchmaker = require(script.Core.Matchmaker)
 local GachaManager = require(script.Systems.GachaManager)
+local LobbyHubManager = require(script.Systems.LobbyHubManager)
 
 PlayerDataManager.Start()
 GachaManager.Start()
+LobbyHubManager.Start()
 -- GameManager listens to Matchmaker signals, so it starts first.
 GameManager.Start()
 Matchmaker.Start()

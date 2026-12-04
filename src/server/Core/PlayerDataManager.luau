@@ -205,7 +205,7 @@ local function createTemplate(): PlayerData
 		Coins = DataConfig.StartingCoins,
 		Gacha = {
 			NormalSpins = DataConfig.StartingNormalSpins,
-			LuckySpins = 0,
+			LuckySpins = DataConfig.StartingLuckySpins,
 			PityCounter = 0,
 			TotalSpins = 0,
 		},
@@ -932,32 +932,69 @@ function PlayerDataManager.GetMasteryTier(points: number): MasteryTier
 	return getMasteryTier(points)
 end
 
-function PlayerDataManager.AddSurvivorMastery(player: Player, class: SurvivorClass, points: number): boolean
+local function luckySpinsForCrossedTiers(oldPoints: number, newPoints: number): number
+	local rewards = GameConfigs.Economy.MasteryTierLuckySpins
+	local bonus = 0
+	for _, tier in GameConfigs.ClassMastery.Tiers do
+		if oldPoints < tier.MinPoints and newPoints >= tier.MinPoints then
+			local amount = (rewards :: { [string]: number })[tier.Id]
+			if type(amount) == "number" and amount > 0 then
+				bonus += amount
+			end
+		end
+	end
+	return bonus
+end
+
+-- Returns (ok, luckySpinsAwardedFromTierUps).
+function PlayerDataManager.AddSurvivorMastery(player: Player, class: SurvivorClass, points: number): (boolean, number)
 	assertAmount(points, "points")
-	return PlayerDataManager.Update(player, function(data)
+	local bonusLuckySpins = 0
+	local ok = PlayerDataManager.Update(player, function(data)
 		local mastery = data.ClassMastery.Survivor
-		mastery[class] = (mastery[class] or 0) + math.floor(points)
+		local before = mastery[class] or 0
+		local after = before + math.floor(points)
+		mastery[class] = after
+		bonusLuckySpins = luckySpinsForCrossedTiers(before, after)
+		if bonusLuckySpins > 0 then
+			data.Gacha.LuckySpins += bonusLuckySpins
+		end
 	end)
+	return ok, bonusLuckySpins
 end
 
 -- Splits points between the killer's two hybrid classes (50/50 by default; odd point goes to the secondary).
-function PlayerDataManager.AddKillerMastery(player: Player, killerId: string, points: number): boolean
+-- Returns (ok, luckySpinsAwardedFromTierUps).
+function PlayerDataManager.AddKillerMastery(player: Player, killerId: string, points: number): (boolean, number)
 	assertAmount(points, "points")
 	local killer = GameConfigs.Killers[killerId]
 	if killer == nil then
 		warn(`[PlayerDataManager] AddKillerMastery: unknown killer {killerId}`)
-		return false
+		return false, 0
 	end
 
 	local total = math.floor(points)
 	local primaryPoints = math.floor(total * GameConfigs.ClassMastery.KillerPrimaryShare)
 	local secondaryPoints = total - primaryPoints
 
-	return PlayerDataManager.Update(player, function(data)
+	local bonusLuckySpins = 0
+	local ok = PlayerDataManager.Update(player, function(data)
 		local mastery = data.ClassMastery.Killer
-		mastery[killer.PrimaryClass] = (mastery[killer.PrimaryClass] or 0) + primaryPoints
-		mastery[killer.SecondaryClass] = (mastery[killer.SecondaryClass] or 0) + secondaryPoints
+		local primaryBefore = mastery[killer.PrimaryClass] or 0
+		local primaryAfter = primaryBefore + primaryPoints
+		mastery[killer.PrimaryClass] = primaryAfter
+		bonusLuckySpins += luckySpinsForCrossedTiers(primaryBefore, primaryAfter)
+
+		local secondaryBefore = mastery[killer.SecondaryClass] or 0
+		local secondaryAfter = secondaryBefore + secondaryPoints
+		mastery[killer.SecondaryClass] = secondaryAfter
+		bonusLuckySpins += luckySpinsForCrossedTiers(secondaryBefore, secondaryAfter)
+
+		if bonusLuckySpins > 0 then
+			data.Gacha.LuckySpins += bonusLuckySpins
+		end
 	end)
+	return ok, bonusLuckySpins
 end
 
 --------------------------------------------------------------------------------

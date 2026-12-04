@@ -26,6 +26,7 @@ local Matchmaker = require(script.Parent.Matchmaker)
 local PlayerDataManager = require(script.Parent.PlayerDataManager)
 
 local Gameplay = script.Parent.Parent.Gameplay
+local AbilityManager = require(Gameplay.AbilityManager)
 local AltarSystem = require(Gameplay.AltarSystem)
 local ChosenSelector = require(Gameplay.ChosenSelector)
 local DraftManager = require(Gameplay.DraftManager)
@@ -50,6 +51,8 @@ type ActiveMatch = {
 	Info: MatchInfo,
 	OnKillerAttack: (Player) -> (),
 	OnPing: (Player, unknown, unknown) -> (),
+	OnClassAbility: (Player) -> (),
+	OnKillerAbility: (Player, unknown) -> (),
 }
 
 local HealthConfig = GameConfigs.Health
@@ -270,6 +273,12 @@ local function runMatch(info: MatchInfo)
 	local timer = MatchTimer.new(GameConfigs.Match.TimeLimitSeconds, getRecipients)
 	local showdown: ShowdownCombat.ShowdownCombat? = nil
 
+	local function broadcastVFX(effectType: string, position: Vector3, extra: any?)
+		for _, recipient in getRecipients() do
+			Remotes.Events.GameVFX:FireClient(recipient, effectType, position, extra)
+		end
+	end
+
 	local rings = RingField.new(function(player: Player): boolean
 		local currentShowdown = showdown
 		if currentShowdown ~= nil and currentShowdown:IsSuper(player) then
@@ -277,6 +286,10 @@ local function runMatch(info: MatchInfo)
 		end
 		return health:IsActive(player)
 	end, function(player: Player, amount: number)
+		local root = getRoot(player)
+		if root ~= nil then
+			broadcastVFX("RingPickup", root.Position)
+		end
 		local currentShowdown = showdown
 		if currentShowdown ~= nil and currentShowdown:GetSuper() ~= nil then
 			currentShowdown:AddSuperRings(amount)
@@ -296,6 +309,26 @@ local function runMatch(info: MatchInfo)
 		end,
 		GetModifier = function(name: string, default: number): number
 			return events:GetModifier(name, default)
+		end,
+	})
+
+	local abilities = AbilityManager.new({
+		Killer = killer,
+		KillerId = killerId,
+		Survivors = survivors,
+		ClassOf = classOf,
+		Health = health,
+		Altars = altars,
+		GetRecipients = getRecipients,
+		IsSuper = function(player: Player): boolean
+			local currentShowdown = showdown
+			return currentShowdown ~= nil and currentShowdown:IsSuper(player)
+		end,
+		CanUseAbilities = function(): boolean
+			return not ended and (state == "InProgress" or state == "Showdown")
+		end,
+		AurasEnabled = function(): boolean
+			return events:GetModifier("AuraRevealEnabled", 1) ~= 0
 		end,
 	})
 
@@ -429,6 +462,7 @@ local function runMatch(info: MatchInfo)
 		if currentShowdown ~= nil then
 			currentShowdown:Destroy()
 		end
+		abilities:Destroy()
 		rings:Destroy()
 		altars:Destroy()
 		health:Destroy()
@@ -523,14 +557,37 @@ local function runMatch(info: MatchInfo)
 					end
 				end
 
+				local impactScore = impact:GetScore(player)
 				local masteryPoints =
-					math.floor(impact:GetScore(player) * GameConfigs.Impact.MasteryPointsPerImpactPoint)
+					math.floor(impactScore * GameConfigs.Impact.MasteryPointsPerImpactPoint)
+				local masteryLuckySpins = 0
 				if masteryPoints > 0 then
 					if role == "Killer" then
-						PlayerDataManager.AddKillerMastery(player, killerId, masteryPoints)
+						local _, bonusSpins = PlayerDataManager.AddKillerMastery(player, killerId, masteryPoints)
+						masteryLuckySpins = bonusSpins
 					else
-						PlayerDataManager.AddSurvivorMastery(player, classOf[player] or "Runner", masteryPoints)
+						local _, bonusSpins =
+							PlayerDataManager.AddSurvivorMastery(player, classOf[player] or "Runner", masteryPoints)
+						masteryLuckySpins = bonusSpins
 					end
+				end
+
+				local economy = GameConfigs.Economy
+				local baseCoins = if outcome == "Win"
+					then economy.MatchCoins.Win
+					elseif outcome == "Draw" then economy.MatchCoins.Draw
+					else economy.MatchCoins.Loss
+				local impactCoins = math.min(
+					economy.MaxImpactBonusCoins,
+					math.max(0, math.floor(impactScore * economy.CoinsPerImpactPoint))
+				)
+				local coinsEarned = baseCoins + impactCoins
+				local spinsEarned = if outcome == "Win" then economy.MatchNormalSpinOnWin else 0
+				if coinsEarned > 0 then
+					PlayerDataManager.AddCoins(player, coinsEarned)
+				end
+				if spinsEarned > 0 then
+					PlayerDataManager.AddSpins(player, spinsEarned, false)
 				end
 
 				Remotes.Events.MatchResults:FireClient(player, {
@@ -542,6 +599,9 @@ local function runMatch(info: MatchInfo)
 					Medals = medalsByUser,
 					RankChange = rankChange,
 					MasteryPoints = masteryPoints,
+					CoinsEarned = coinsEarned,
+					SpinsEarned = spinsEarned,
+					MasteryLuckySpins = masteryLuckySpins,
 					ReturnInSeconds = MatchFlow.ResultsSeconds,
 				})
 			end
@@ -558,6 +618,10 @@ local function runMatch(info: MatchInfo)
 	----------------------------------------------------------------------------
 
 	health.Hit:Connect(function(victim: Player, _attacker: Player?, result: HealthSystem.HitResult)
+		local hitRoot = getRoot(victim)
+		if hitRoot ~= nil then
+			broadcastVFX(result, hitRoot.Position)
+		end
 		if result == "RingHit" then
 			impact:RecordKiller("RingHit")
 		elseif result == "Down" then
@@ -594,8 +658,12 @@ local function runMatch(info: MatchInfo)
 		rings:ScatterAt(position, count)
 	end)
 
-	health.Rescued:Connect(function(_target: Player, rescuer: Player)
+	health.Rescued:Connect(function(target: Player, rescuer: Player)
 		impact:RecordRescue(rescuer)
+		local targetRoot = getRoot(target)
+		if targetRoot ~= nil then
+			broadcastVFX("CocoonRescue", targetRoot.Position)
+		end
 	end)
 
 	health.Eliminated:Connect(function(player: Player)
@@ -625,14 +693,19 @@ local function runMatch(info: MatchInfo)
 			impact:RecordGreatQTE(player)
 		end
 	end)
-	altars.AltarKicked:Connect(function(_killer: Player, _altarId: string, removed: number)
+	altars.AltarKicked:Connect(function(kicker: Player, _altarId: string, removed: number)
 		if removed > 0 then
 			impact:RecordKiller("AltarKick")
+			local kRoot = getRoot(kicker)
+			if kRoot ~= nil then
+				broadcastVFX("AltarKick", kRoot.Position)
+			end
 		end
 	end)
 	altars.AltarCompleted:Connect(function(_altarId: string, restored: number)
 		emeraldsRestored = restored
 		broadcastState()
+		broadcastVFX("AltarCompleted", Vector3.zero)
 		if restored >= GameConfigs.Match.EmeraldsRequired and state == "InProgress" then
 			startShowdown()
 		end
@@ -728,6 +801,12 @@ local function runMatch(info: MatchInfo)
 		end)
 
 		newShowdown:Start(current)
+		if current ~= nil then
+			local superRoot = getRoot(current)
+			if superRoot ~= nil then
+				broadcastVFX("SuperTransform", superRoot.Position)
+			end
+		end
 		broadcastState({ SuperUserId = if current then current.UserId else 0 })
 	end
 
@@ -750,6 +829,8 @@ local function runMatch(info: MatchInfo)
 			return
 		end
 		killerReadyAt = now + HealthConfig.KillerAttackCooldownSeconds
+		abilities:OnKillerAttack()
+		broadcastVFX("KillerSwing", root.Position + root.CFrame.LookVector * 3)
 
 		local look = horizontal(root.CFrame.LookVector).Unit
 		local cosLimit = math.cos(math.rad(HealthConfig.KillerAttackAngleDegrees))
@@ -825,6 +906,14 @@ local function runMatch(info: MatchInfo)
 		Info = info,
 		OnKillerAttack = onKillerAttack,
 		OnPing = onPing,
+		OnClassAbility = function(player: Player)
+			abilities:UseSurvivorAbility(player)
+		end,
+		OnKillerAbility = function(player: Player, slot: unknown)
+			if slot == "Primary" or slot == "Secondary" then
+				abilities:UseKillerAbility(player, slot)
+			end
+		end,
 	}
 
 	----------------------------------------------------------------------------
@@ -842,6 +931,7 @@ local function runMatch(info: MatchInfo)
 	health:Start()
 	rings:Start()
 	altars:Start()
+	abilities:Start()
 	timer:Start()
 	broadcastState()
 	print(`[GameManager] match {info.MatchId} in progress: {#survivors} survivor(s), killer {killerId}`)
@@ -921,6 +1011,20 @@ function GameManager.Start()
 		local match = activeMatch
 		if match ~= nil then
 			match.OnPing(player, pingType, position)
+		end
+	end)
+
+	Remotes.Events.ClassAbility.OnServerEvent:Connect(function(player: Player)
+		local match = activeMatch
+		if match ~= nil then
+			match.OnClassAbility(player)
+		end
+	end)
+
+	Remotes.Events.KillerAbility.OnServerEvent:Connect(function(player: Player, slot: unknown)
+		local match = activeMatch
+		if match ~= nil then
+			match.OnKillerAbility(player, slot)
 		end
 	end)
 end

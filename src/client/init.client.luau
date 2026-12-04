@@ -15,6 +15,7 @@ local ORDER = {
 	"HUDController",
 	"DraftUIController",
 	"LobbyController",
+	"AudioVFXController",
 }
 
 for _, name in ORDER do
