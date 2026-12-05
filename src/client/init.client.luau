@@ -10,6 +10,7 @@ local Controllers = script.Controllers
 
 local ORDER = {
 	"SettingsController",
+	"WorldMoodController",
 	"MovementController",
 	"InteractionController",
 	"AltarQTEClient",
@@ -19,6 +20,7 @@ local ORDER = {
 	"LobbyController",
 	"AudioVFXController",
 	"WorldAnimator",
+	"PropAnimator",
 	"CameraFeelController",
 	"SpectatorController",
 	"AnimationController",

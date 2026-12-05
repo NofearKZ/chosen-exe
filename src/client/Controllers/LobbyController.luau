@@ -135,8 +135,8 @@ local function styleName(styleId: string): string
 end
 
 local function refreshTopStrip()
-	topCoinsLabel.Text = `COINS  {attrText("Coins", "0")}`
-	topSpinsLabel.Text = `SPINS  {attrText("NormalSpins", "0")}   •   LUCKY  {attrText("LuckySpins", "0")}`
+	topCoinsLabel.Text = `◈  COINS  {attrText("Coins", "0")}`
+	topSpinsLabel.Text = `★  SPINS  {attrText("NormalSpins", "0")}   •   LUCKY  {attrText("LuckySpins", "0")}`
 end
 
 local function refreshRoleButtons()
@@ -678,6 +678,10 @@ local function openTab(tab: LobbyTab?)
 	end
 
 	if tab ~= nil then
+		local modalBar = modalFrame:FindFirstChild("AccentLaser")
+		if modalBar ~= nil and modalBar:IsA("Frame") then
+			modalBar.BackgroundColor3 = accent
+		end
 		modalTitle.Text = `CHOSEN.EXE  //  {string.upper(tab)}`
 		modalStroke.Color = accent
 		modalFrame.Position = UDim2.new(0.5, 0, 0.51, 0)
@@ -817,25 +821,27 @@ function LobbyController.Start()
 
 	gui = UI.screen("LobbyGui", 5)
 
-	-- Top-right sleek currency strip
+	-- Top-right sleek currency telemetry strip
 	topStrip = UI.glitchPanel({
 		AnchorPoint = Vector2.new(1, 0),
 		Position = UDim2.new(1, -16, 0, 14),
-		Size = UDim2.fromOffset(330, 44),
+		Size = UDim2.fromOffset(344, 52),
+		BackgroundTransparency = 0.08,
 		Parent = gui,
 	}, Colors.Gold)
+	UI.accentBar(topStrip, Colors.Gold, 2, 5)
 	topCoinsLabel = UI.label({
-		Position = UDim2.fromOffset(12, 4),
-		Size = UDim2.new(1, -24, 0, 18),
-		TextSize = 13,
-		Font = UI.FontMono,
+		Position = UDim2.fromOffset(14, 7),
+		Size = UDim2.new(1, -28, 0, 18),
+		TextSize = 14,
+		Font = UI.FontBlack,
 		TextColor3 = Colors.Gold,
 		TextXAlignment = Enum.TextXAlignment.Left,
 		Parent = topStrip,
 	})
 	topSpinsLabel = UI.label({
-		Position = UDim2.fromOffset(12, 22),
-		Size = UDim2.new(1, -24, 0, 18),
+		Position = UDim2.fromOffset(14, 27),
+		Size = UDim2.new(1, -28, 0, 18),
 		TextSize = 12,
 		Font = UI.FontMono,
 		TextColor3 = Colors.Text,
@@ -847,39 +853,41 @@ function LobbyController.Start()
 	queueBanner = UI.badge({
 		AnchorPoint = Vector2.new(0.5, 0),
 		Position = UDim2.new(0.5, 0, 0, 14),
-		Size = UDim2.fromOffset(380, 38),
+		Size = UDim2.fromOffset(390, 42),
 		Text = "",
 		TextSize = 13,
 		TextColor3 = Colors.AccentCyan,
 		Visible = false,
 		Parent = gui,
 	}, Colors.Panel)
-	UI.stroke(queueBanner, Colors.AccentCyan, 1.5)
+	UI.stroke(queueBanner, Colors.AccentCyan, 1.6)
 
-	-- Bottom-center Dock Bar (layout-safe & responsive)
+	-- Bottom-center Dock Bar (layout-safe & responsive with safe-area padding)
 	dockFrame = UI.glitchPanel({
 		AnchorPoint = Vector2.new(0.5, 1),
-		Position = UDim2.new(0.5, 0, 1, -14),
-		Size = UDim2.new(0.92, 0, 0, 50),
+		Position = UDim2.new(0.5, 0, 1, -20),
+		Size = UDim2.new(0.92, 0, 0, 54),
+		BackgroundTransparency = 0.06,
 		Parent = gui,
 	}, Colors.AccentCyan)
 	UI.apply(Instance.new("UISizeConstraint"), {
-		MinSize = Vector2.new(330, 48),
-		MaxSize = Vector2.new(575, 52),
+		MinSize = Vector2.new(340, 50),
+		MaxSize = Vector2.new(610, 56),
 		Parent = dockFrame,
 	})
 	UI.padding(dockFrame, 6)
-	UI.list(dockFrame, 6, Enum.FillDirection.Horizontal)
+	UI.list(dockFrame, 7, Enum.FillDirection.Horizontal)
 
 	for index, spec in TABS do
 		local btn = UI.button({
 			LayoutOrder = index,
-			Size = UDim2.new(1 / #TABS, -5, 1, 0),
+			Size = UDim2.new(1 / #TABS, -6, 1, 0),
 			Text = spec.Label,
 			TextSize = 13,
-			Font = UI.FontMono,
+			Font = UI.FontBlack,
 			Parent = dockFrame,
 		})
+		UI.stroke(btn, spec.Accent, 1.2, 0.55)
 		btn.Activated:Connect(function()
 			if activeTab == spec.Id then
 				openTab(nil)
@@ -895,28 +903,34 @@ function LobbyController.Start()
 		AnchorPoint = Vector2.new(0.5, 0.5),
 		Position = UDim2.new(0.5, 0, 0.48, 0),
 		Size = UDim2.new(0.86, 0, 0.72, 0),
-		BackgroundTransparency = 0.06,
+		BackgroundTransparency = 0.04,
 		Parent = gui,
 	}, Colors.AccentCyan)
 	UI.apply(Instance.new("UISizeConstraint"), {
 		MinSize = Vector2.new(340, 320),
-		MaxSize = Vector2.new(660, 470),
+		MaxSize = Vector2.new(680, 486),
 		Parent = modalFrame,
 	})
 	modalStroke = modalFrame:FindFirstChildOfClass("UIStroke") :: UIStroke
-	UI.padding(modalFrame, 14)
-
-	-- Modal Header
-	local header = UI.apply(Instance.new("Frame"), {
-		Size = UDim2.new(1, 0, 0, 32),
+	UI.accentBar(modalFrame, Colors.AccentCyan, 3, 5)
+	local modalContent = UI.apply(Instance.new("Frame"), {
+		Position = UDim2.fromOffset(16, 16),
+		Size = UDim2.new(1, -32, 1, -32),
 		BackgroundTransparency = 1,
 		Parent = modalFrame,
 	})
+
+	-- Modal Header
+	local header = UI.apply(Instance.new("Frame"), {
+		Size = UDim2.new(1, 0, 0, 36),
+		BackgroundTransparency = 1,
+		Parent = modalContent,
+	})
 	modalTitle = UI.label({
-		Size = UDim2.new(1, -40, 1, 0),
+		Size = UDim2.new(1, -44, 1, 0),
 		Text = "CHOSEN.EXE  //  PLAY",
-		TextSize = 20,
-		Font = UI.FontMono,
+		TextSize = 21,
+		Font = UI.FontBlack,
 		TextXAlignment = Enum.TextXAlignment.Left,
 		TextColor3 = Colors.Text,
 		Parent = header,
@@ -924,21 +938,22 @@ function LobbyController.Start()
 	local closeBtn = UI.button({
 		AnchorPoint = Vector2.new(1, 0),
 		Position = UDim2.fromScale(1, 0),
-		Size = UDim2.fromOffset(32, 30),
+		Size = UDim2.fromOffset(34, 30),
 		Text = "X",
 		TextSize = 15,
-		BackgroundColor3 = Color3.fromRGB(70, 28, 38),
+		BackgroundColor3 = Color3.fromRGB(115, 28, 44),
 		Parent = header,
 	})
+	UI.stroke(closeBtn, Colors.AccentCrimson, 1.2, 0.25)
 	closeBtn.Activated:Connect(function()
 		openTab(nil)
 	end)
 
 	local body = UI.apply(Instance.new("Frame"), {
-		Position = UDim2.fromOffset(0, 40),
-		Size = UDim2.new(1, 0, 1, -40),
+		Position = UDim2.fromOffset(0, 44),
+		Size = UDim2.new(1, 0, 1, -44),
 		BackgroundTransparency = 1,
-		Parent = modalFrame,
+		Parent = modalContent,
 	})
 
 	local function makePage(id: LobbyTab): Frame
@@ -1001,8 +1016,8 @@ function LobbyController.Start()
 			Parent = modeRow,
 		})
 		btn.Activated:Connect(function()
-			Remotes.Events.SelectRole:FireServer(selectedRole)
-			Remotes.Events.JoinQueue:FireServer(mode)
+			statusLabel.Text = `Joining {mode} queue as {selectedRole}...`
+			Remotes.Events.JoinQueue:FireServer(mode, selectedRole)
 		end)
 	end
 
@@ -1209,7 +1224,7 @@ function LobbyController.Start()
 	wardrobeInfoLabel = UI.label({
 		Position = UDim2.fromOffset(0, 36),
 		Size = UDim2.new(1, 0, 0, 18),
-		Text = "Pick a style to preview its 3D Cyber-Retro accessories.",
+		Text = "Pick a style to preview its accessories.",
 		TextSize = 12,
 		TextColor3 = Colors.TextDim,
 		Parent = wardrobePage,

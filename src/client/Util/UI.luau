@@ -1,9 +1,8 @@
 --!strict
 --[[
-	UI helpers for the client controllers (Glitch-Retro / Broken Cartridge design system).
-
-		local frame = UI.glitchPanel({ Size = UDim2.fromOffset(300, 180), Parent = gui }, UI.Colors.AccentCyan)
-		local label = UI.label({ Text = "CHOSEN.EXE", Parent = frame })
+	UI helpers for the client controllers (Broken Cartridge // Cyber-Horror design system).
+	Layout-safe primitives with glossy gradients, cyber borders, animated hover feedback,
+	and safe-area aware banners.
 ]]
 
 local Players = game:GetService("Players")
@@ -24,22 +23,22 @@ export type CooldownSlotHandle = {
 local UI = {}
 
 UI.Colors = {
-	Background = Color3.fromRGB(11, 12, 18),
-	Panel = Color3.fromRGB(18, 20, 30),
-	PanelLight = Color3.fromRGB(30, 33, 48),
-	BorderDim = Color3.fromRGB(58, 66, 92),
-	AccentCyan = Color3.fromRGB(0, 220, 205),
-	AccentCrimson = Color3.fromRGB(235, 40, 70),
-	Text = Color3.fromRGB(242, 245, 252),
-	TextDim = Color3.fromRGB(150, 158, 178),
-	Killer = Color3.fromRGB(230, 42, 60),
-	Survivor = Color3.fromRGB(55, 160, 255),
-	Chosen = Color3.fromRGB(255, 212, 58),
-	Emerald = Color3.fromRGB(40, 232, 130),
-	Gold = Color3.fromRGB(255, 204, 48),
-	Good = Color3.fromRGB(80, 228, 120),
-	Bad = Color3.fromRGB(238, 65, 72),
-	Stamina = Color3.fromRGB(250, 218, 72),
+	Background = Color3.fromRGB(9, 10, 17),
+	Panel = Color3.fromRGB(15, 17, 27),
+	PanelLight = Color3.fromRGB(24, 28, 44),
+	BorderDim = Color3.fromRGB(56, 65, 92),
+	AccentCyan = Color3.fromRGB(0, 232, 218),
+	AccentCrimson = Color3.fromRGB(238, 36, 68),
+	Text = Color3.fromRGB(244, 247, 255),
+	TextDim = Color3.fromRGB(148, 158, 182),
+	Killer = Color3.fromRGB(235, 38, 62),
+	Survivor = Color3.fromRGB(52, 168, 255),
+	Chosen = Color3.fromRGB(255, 214, 58),
+	Emerald = Color3.fromRGB(42, 238, 138),
+	Gold = Color3.fromRGB(255, 206, 48),
+	Good = Color3.fromRGB(76, 232, 128),
+	Bad = Color3.fromRGB(242, 62, 74),
+	Stamina = Color3.fromRGB(252, 218, 68),
 }
 
 UI.RarityColors = {
@@ -51,6 +50,7 @@ UI.RarityColors = {
 }
 
 UI.Font = Enum.Font.GothamBold
+UI.FontBlack = Enum.Font.GothamBlack
 UI.FontRegular = Enum.Font.Gotham
 UI.FontMono = Enum.Font.Code
 
@@ -90,7 +90,7 @@ function UI.screen(name: string, displayOrder: number): ScreenGui
 end
 
 function UI.corner(parent: Instance, radius: number?): UICorner
-	return UI.apply(Instance.new("UICorner"), { CornerRadius = UDim.new(0, radius or 6), Parent = parent })
+	return UI.apply(Instance.new("UICorner"), { CornerRadius = UDim.new(0, radius or 5), Parent = parent })
 end
 
 function UI.stroke(parent: Instance, color: Color3?, thickness: number?, transparency: number?): UIStroke
@@ -120,26 +120,70 @@ function UI.tween(
 	return t
 end
 
+-- Adds a glowing top laser trim inside non-UIListLayout frames for signature cyber-horror framing.
+function UI.accentBar(parent: Instance, color: Color3, height: number?, zIndex: number?): Frame
+	local bar = UI.apply(Instance.new("Frame"), {
+		Name = "AccentLaser",
+		Size = UDim2.new(1, 0, 0, height or 2),
+		Position = UDim2.fromOffset(0, 0),
+		BackgroundColor3 = color,
+		BorderSizePixel = 0,
+		ZIndex = zIndex or 4,
+		Parent = parent,
+	})
+	UI.apply(Instance.new("UIGradient"), {
+		Color = ColorSequence.new({
+			ColorSequenceKeypoint.new(0, Color3.fromRGB(205, 210, 220)),
+			ColorSequenceKeypoint.new(0.5, Color3.new(1, 1, 1)),
+			ColorSequenceKeypoint.new(1, Color3.fromRGB(205, 210, 220)),
+		}),
+		Transparency = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 0.25),
+			NumberSequenceKeypoint.new(0.15, 0),
+			NumberSequenceKeypoint.new(0.85, 0),
+			NumberSequenceKeypoint.new(1, 0.25),
+		}),
+		Parent = bar,
+	})
+	return bar
+end
+
 function UI.panel(props: Props): Frame
 	local frame = UI.apply(Instance.new("Frame"), {
 		BackgroundColor3 = UI.Colors.Panel,
-		BackgroundTransparency = 0.12,
+		BackgroundTransparency = 0.08,
 		BorderSizePixel = 0,
 	})
 	UI.corner(frame, 6)
 	return UI.apply(frame, props)
 end
 
--- Glitch-Retro styled frame with neon border + subtle cyber gradient (layout-safe).
+-- Broken Cartridge cyber-glass panel with dual-tone neon stroke & 3-stop obsidian depth (100% UIListLayout-safe).
 function UI.glitchPanel(props: Props, accentColor: Color3?): Frame
 	local accent = accentColor or UI.Colors.AccentCyan
-	local frame = UI.panel(props)
-	UI.stroke(frame, accent, 1.8, 0.12)
+	local frame = UI.apply(Instance.new("Frame"), {
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		BackgroundTransparency = 0.08,
+		BorderSizePixel = 0,
+	})
+	UI.corner(frame, 6)
+	UI.apply(frame, props)
+	local stroke = UI.stroke(frame, accent, 1.8, 0.1)
+	UI.apply(Instance.new("UIGradient"), {
+		Rotation = 125,
+		Color = ColorSequence.new({
+			ColorSequenceKeypoint.new(0, Color3.new(1, 1, 1)),
+			ColorSequenceKeypoint.new(0.45, Color3.fromRGB(225, 230, 240)),
+			ColorSequenceKeypoint.new(1, Color3.fromRGB(115, 120, 140)),
+		}),
+		Parent = stroke,
+	})
 	UI.apply(Instance.new("UIGradient"), {
 		Rotation = 90,
 		Color = ColorSequence.new({
-			ColorSequenceKeypoint.new(0, Color3.fromRGB(28, 32, 48)),
-			ColorSequenceKeypoint.new(1, Color3.fromRGB(14, 15, 24)),
+			ColorSequenceKeypoint.new(0, Color3.fromRGB(32, 37, 56)),
+			ColorSequenceKeypoint.new(0.28, Color3.fromRGB(17, 20, 32)),
+			ColorSequenceKeypoint.new(1, Color3.fromRGB(10, 11, 18)),
 		}),
 		Parent = frame,
 	})
@@ -153,12 +197,14 @@ function UI.label(props: Props): TextLabel
 		Font = UI.Font,
 		TextColor3 = UI.Colors.Text,
 		TextSize = 18,
-		TextStrokeTransparency = 0.65,
+		TextStrokeColor3 = Color3.fromRGB(4, 5, 10),
+		TextStrokeTransparency = 0.55,
 		Text = "",
 	})
 	return UI.apply(label, props)
 end
 
+-- Interactive cyber button with subtle glossy gradient + smooth hover/press UIScale feedback (UIListLayout-safe).
 function UI.button(props: Props): TextButton
 	local button = UI.apply(Instance.new("TextButton"), {
 		BackgroundColor3 = UI.Colors.PanelLight,
@@ -167,16 +213,49 @@ function UI.button(props: Props): TextButton
 		Font = UI.Font,
 		TextColor3 = UI.Colors.Text,
 		TextSize = 15,
+		TextStrokeColor3 = Color3.fromRGB(4, 5, 10),
+		TextStrokeTransparency = 0.72,
 		Text = "",
 	})
 	UI.corner(button, 5)
+	UI.apply(Instance.new("UIGradient"), {
+		Rotation = 90,
+		Color = ColorSequence.new({
+			ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 255, 255)),
+			ColorSequenceKeypoint.new(0.55, Color3.fromRGB(224, 228, 238)),
+			ColorSequenceKeypoint.new(1, Color3.fromRGB(182, 188, 205)),
+		}),
+		Parent = button,
+	})
+	local scale = UI.apply(Instance.new("UIScale"), {
+		Scale = 1,
+		Parent = button,
+	})
+	button.MouseEnter:Connect(function()
+		if button.AutoButtonColor then
+			UI.tween(scale, 0.10, { Scale = 1.022 }, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+		end
+	end)
+	button.MouseLeave:Connect(function()
+		UI.tween(scale, 0.12, { Scale = 1.0 }, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+	end)
+	button.MouseButton1Down:Connect(function()
+		if button.AutoButtonColor then
+			UI.tween(scale, 0.06, { Scale = 0.975 }, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+		end
+	end)
+	button.MouseButton1Up:Connect(function()
+		if button.AutoButtonColor then
+			UI.tween(scale, 0.10, { Scale = 1.015 }, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+		end
+	end)
 	return UI.apply(button, props)
 end
 
 function UI.badge(props: Props, bgColor: Color3?): TextLabel
 	local badge = UI.label({
 		BackgroundColor3 = bgColor or UI.Colors.PanelLight,
-		BackgroundTransparency = 0.1,
+		BackgroundTransparency = 0.06,
 		Font = UI.FontMono,
 		TextSize = 12,
 		TextStrokeTransparency = 0.85,
@@ -185,50 +264,103 @@ function UI.badge(props: Props, bgColor: Color3?): TextLabel
 	return UI.apply(badge, props)
 end
 
--- Horizontal fill bar; returns (background, fill). Set fill.Size.X.Scale to 0..1.
+-- Glossy energy progress bar with recessed border, 3-stop vertical sheen & bright leading edge tip.
 function UI.bar(props: Props, fillColor: Color3): (Frame, Frame)
 	local background = UI.apply(Instance.new("Frame"), {
-		BackgroundColor3 = Color3.fromRGB(10, 11, 16),
-		BackgroundTransparency = 0.2,
+		BackgroundColor3 = Color3.fromRGB(8, 9, 15),
+		BackgroundTransparency = 0.12,
 		BorderSizePixel = 0,
+		ClipsDescendants = true,
 	})
 	UI.corner(background, 4)
+	UI.stroke(background, Color3.fromRGB(48, 56, 82), 1, 0.35)
+
 	local fill = UI.apply(Instance.new("Frame"), {
 		Name = "Fill",
 		BackgroundColor3 = fillColor,
 		BorderSizePixel = 0,
 		Size = UDim2.fromScale(1, 1),
+		ClipsDescendants = true,
 		Parent = background,
 	})
 	UI.corner(fill, 4)
+	UI.apply(Instance.new("UIGradient"), {
+		Rotation = 90,
+		Color = ColorSequence.new({
+			ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 255, 255)),
+			ColorSequenceKeypoint.new(0.38, Color3.fromRGB(235, 238, 245)),
+			ColorSequenceKeypoint.new(1, Color3.fromRGB(165, 170, 185)),
+		}),
+		Parent = fill,
+	})
+	-- Subtle glowing spark at the right tip of the bar
+	UI.apply(Instance.new("Frame"), {
+		Name = "SparkTip",
+		AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.fromScale(1, 0),
+		Size = UDim2.new(0, 3, 1, 0),
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		BackgroundTransparency = 0.35,
+		BorderSizePixel = 0,
+		ZIndex = 3,
+		Parent = fill,
+	})
 	return UI.apply(background, props), fill
 end
 
--- Graphic ability slot with keycap badge and vertical cooldown sweep overlay.
+-- Cyber-tactical ability slot with top laser strip, keycap pill, and vertical cooldown curtain.
 function UI.cooldownSlot(parent: Instance, keyHint: string, title: string, accentColor: Color3): CooldownSlotHandle
 	local root = UI.apply(Instance.new("Frame"), {
-		Size = UDim2.fromOffset(108, 66),
-		BackgroundColor3 = UI.Colors.Panel,
-		BackgroundTransparency = 0.14,
+		Size = UDim2.fromOffset(116, 72),
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		BackgroundTransparency = 0.08,
 		BorderSizePixel = 0,
 		ClipsDescendants = true,
 		Parent = parent,
 	})
 	UI.corner(root, 6)
-	local stroke = UI.stroke(root, accentColor, 1.5, 0.15)
+	UI.apply(Instance.new("UIGradient"), {
+		Rotation = 90,
+		Color = ColorSequence.new({
+			ColorSequenceKeypoint.new(0, Color3.fromRGB(28, 33, 52)),
+			ColorSequenceKeypoint.new(1, Color3.fromRGB(11, 13, 22)),
+		}),
+		Parent = root,
+	})
+	local stroke = UI.stroke(root, accentColor, 1.6, 0.12)
+	local topRail = UI.apply(Instance.new("Frame"), {
+		Name = "TopRail",
+		Size = UDim2.new(1, 0, 0, 3),
+		BackgroundColor3 = accentColor,
+		BorderSizePixel = 0,
+		ZIndex = 4,
+		Parent = root,
+	})
 
 	local keyLabel = UI.badge({
-		Position = UDim2.fromOffset(6, 6),
-		Size = UDim2.fromOffset(36, 20),
+		Position = UDim2.fromOffset(7, 9),
+		Size = UDim2.fromOffset(40, 20),
 		Text = keyHint,
+		TextSize = 12,
 		TextColor3 = UI.Colors.Background,
 		ZIndex = 4,
 		Parent = root,
 	}, accentColor)
 
+	local readyDot = UI.apply(Instance.new("Frame"), {
+		AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.new(1, -8, 0, 14),
+		Size = UDim2.fromOffset(7, 7),
+		BackgroundColor3 = accentColor,
+		BorderSizePixel = 0,
+		ZIndex = 4,
+		Parent = root,
+	})
+	UI.corner(readyDot, 4)
+
 	local titleLabel = UI.label({
-		Position = UDim2.fromOffset(6, 30),
-		Size = UDim2.new(1, -12, 0, 30),
+		Position = UDim2.fromOffset(7, 34),
+		Size = UDim2.new(1, -14, 0, 32),
 		Text = title,
 		TextSize = 12,
 		TextWrapped = true,
@@ -242,8 +374,8 @@ function UI.cooldownSlot(parent: Instance, keyHint: string, title: string, accen
 		AnchorPoint = Vector2.new(0, 1),
 		Position = UDim2.fromScale(0, 1),
 		Size = UDim2.fromScale(1, 0),
-		BackgroundColor3 = Color3.fromRGB(5, 6, 10),
-		BackgroundTransparency = 0.3,
+		BackgroundColor3 = Color3.fromRGB(4, 5, 10),
+		BackgroundTransparency = 0.22,
 		BorderSizePixel = 0,
 		ZIndex = 5,
 		Parent = root,
@@ -252,9 +384,10 @@ function UI.cooldownSlot(parent: Instance, keyHint: string, title: string, accen
 	local timerLabel = UI.label({
 		Size = UDim2.fromScale(1, 1),
 		Text = "",
-		TextSize = 20,
+		TextSize = 22,
 		Font = UI.FontMono,
 		TextColor3 = UI.Colors.Text,
+		TextStrokeTransparency = 0.25,
 		ZIndex = 6,
 		Visible = false,
 		Parent = root,
@@ -278,12 +411,17 @@ function UI.cooldownSlot(parent: Instance, keyHint: string, title: string, accen
 				timerLabel.Visible = true
 				timerLabel.Text = string.format("%.1f", remaining)
 				stroke.Color = UI.Colors.BorderDim
+				topRail.BackgroundColor3 = UI.Colors.BorderDim
 				keyLabel.BackgroundColor3 = UI.Colors.BorderDim
+				readyDot.Visible = false
 			else
 				sweep.Size = UDim2.fromScale(1, 0)
 				timerLabel.Visible = false
 				stroke.Color = activeAccent
+				topRail.BackgroundColor3 = activeAccent
 				keyLabel.BackgroundColor3 = activeAccent
+				readyDot.BackgroundColor3 = activeAccent
+				readyDot.Visible = true
 			end
 		end,
 	}
@@ -317,21 +455,65 @@ function UI.formatTime(seconds: number): string
 	return string.format("%02d:%02d", total // 60, total % 60)
 end
 
--- Short-lived floating text in the middle of the screen.
+-- Cinematic cyber-banner announcement with dark fading ribbon + glowing top/bottom hairlines.
 function UI.flash(gui: ScreenGui, text: string, color: Color3, seconds: number, yScale: number?)
-	local label = UI.label({
+	local holder = UI.apply(Instance.new("Frame"), {
 		AnchorPoint = Vector2.new(0.5, 0.5),
-		Position = UDim2.fromScale(0.5, yScale or 0.28),
-		Size = UDim2.new(0.8, 0, 0, 48),
-		Text = text,
-		TextColor3 = color,
-		TextSize = 32,
-		TextStrokeTransparency = 0.2,
+		Position = UDim2.fromScale(0.5, yScale or 0.26),
+		Size = UDim2.new(0.68, 0, 0, 52),
+		BackgroundColor3 = Color3.fromRGB(8, 9, 16),
+		BackgroundTransparency = 0.24,
+		BorderSizePixel = 0,
 		ZIndex = 20,
 		Parent = gui,
 	})
-	task.delay(seconds, function()
-		label:Destroy()
+	UI.apply(Instance.new("UISizeConstraint"), {
+		MinSize = Vector2.new(280, 44),
+		MaxSize = Vector2.new(680, 56),
+		Parent = holder,
+	})
+	UI.apply(Instance.new("UIGradient"), {
+		Transparency = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 1),
+			NumberSequenceKeypoint.new(0.14, 0.18),
+			NumberSequenceKeypoint.new(0.86, 0.18),
+			NumberSequenceKeypoint.new(1, 1),
+		}),
+		Parent = holder,
+	})
+	local topLine = UI.accentBar(holder, color, 2, 21)
+	local botLine = UI.accentBar(holder, color, 2, 21)
+	botLine.AnchorPoint = Vector2.new(0, 1)
+	botLine.Position = UDim2.fromScale(0, 1)
+
+	local label = UI.label({
+		Size = UDim2.fromScale(1, 1),
+		Text = text,
+		TextColor3 = color,
+		TextSize = 26,
+		Font = UI.FontBlack,
+		TextStrokeColor3 = Color3.fromRGB(4, 5, 10),
+		TextStrokeTransparency = 0.15,
+		ZIndex = 22,
+		Parent = holder,
+	})
+	local sc = UI.apply(Instance.new("UIScale"), { Scale = 0.88, Parent = holder })
+	UI.tween(sc, 0.16, { Scale = 1.0 }, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
+
+	local fadeStart = math.max(0.15, seconds - 0.28)
+	task.delay(fadeStart, function()
+		if holder.Parent == nil then
+			return
+		end
+		UI.tween(holder, 0.26, { BackgroundTransparency = 1 })
+		UI.tween(label, 0.26, { TextTransparency = 1, TextStrokeTransparency = 1 })
+		UI.tween(topLine, 0.26, { BackgroundTransparency = 1 })
+		UI.tween(botLine, 0.26, { BackgroundTransparency = 1 })
+		task.delay(0.28, function()
+			if holder.Parent ~= nil then
+				holder:Destroy()
+			end
+		end)
 	end)
 end
 

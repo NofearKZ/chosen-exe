@@ -127,7 +127,7 @@ local localTestMode = false
 local selectedRoles: { [Player]: Role } = {}
 local states: { [Player]: QueueState } = {}
 local queue: { [Player]: QueueEntry } = {}
-local lastRemoteCall: { [Player]: number } = {}
+local lastRemoteCall: { [Player]: { [string]: number } } = {}
 local localMatches: { [string]: MatchInfo } = {}
 local playerLocalMatch: { [Player]: string } = {}
 
@@ -187,13 +187,18 @@ local function setIdle(player: Player, errorCode: string?)
 	sendStatus(player, { State = "Idle", Role = selectedRoles[player], Error = errorCode })
 end
 
-local function passesCooldown(player: Player): boolean
+local function passesCooldown(player: Player, action: string): boolean
 	local now = os.clock()
-	local last = lastRemoteCall[player]
+	local perPlayer = lastRemoteCall[player]
+	if perPlayer == nil then
+		perPlayer = {}
+		lastRemoteCall[player] = perPlayer
+	end
+	local last = perPlayer[action]
 	if last ~= nil and now - last < MatchmakingConfig.RemoteCooldownSeconds then
 		return false
 	end
-	lastRemoteCall[player] = now
+	perPlayer[action] = now
 	return true
 end
 
@@ -710,7 +715,7 @@ local function startLobby()
 	end)
 
 	Remotes.Events.SelectRole.OnServerEvent:Connect(function(player: Player, role: unknown)
-		if not passesCooldown(player) or (role ~= "Survivor" and role ~= "Killer") then
+		if not passesCooldown(player, "SelectRole") or (role ~= "Survivor" and role ~= "Killer") then
 			return
 		end
 		local ok, err = Matchmaker.SelectRole(player, if role == "Killer" then "Killer" else "Survivor")
@@ -721,9 +726,12 @@ local function startLobby()
 		end
 	end)
 
-	Remotes.Events.JoinQueue.OnServerEvent:Connect(function(player: Player, mode: unknown)
-		if not passesCooldown(player) or (mode ~= "Casual" and mode ~= "Ranked") then
+	Remotes.Events.JoinQueue.OnServerEvent:Connect(function(player: Player, mode: unknown, role: unknown)
+		if not passesCooldown(player, "JoinQueue") or (mode ~= "Casual" and mode ~= "Ranked") then
 			return
+		end
+		if (role == "Survivor" or role == "Killer") and (states[player] or "Idle") == "Idle" then
+			Matchmaker.SelectRole(player, if role == "Killer" then "Killer" else "Survivor")
 		end
 		local ok, err = Matchmaker.JoinQueue(player, if mode == "Ranked" then "Ranked" else "Casual")
 		if not ok then
@@ -732,7 +740,7 @@ local function startLobby()
 	end)
 
 	Remotes.Events.LeaveQueue.OnServerEvent:Connect(function(player: Player)
-		if passesCooldown(player) then
+		if passesCooldown(player, "LeaveQueue") then
 			Matchmaker.LeaveQueue(player)
 		end
 	end)

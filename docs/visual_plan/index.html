@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CHOSEN.EXE: план визуала</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Unbounded:wght@600;800&family=Rubik:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+/* VOICE: арт-директор показывает разработчику, что уже сделано и куда вести мир; коротко, по делу, с цифрами из Studio.
+   IDEA: лист выбора уровня из буклета к игровому картриджу: план арены + карточки «стадий».
+   PICTURE: карта арены сверху, собранная из реальных данных Studio (рельеф, пружины, панели, алтари), с номерами предложений.
+   COLOUR and TYPE: дневное небо #1f5fd6 ведёт, песчаник #e9a457 поддерживает, «пиксельный разрыв» #ff3d8b как акцент; Unbounded + Rubik.
+   LAYOUT: синяя полоса с заголовком и картой, затем пропсы, четыре настроения, геометрия, тексты, порядок работ. */
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#0e1320);--ink:light-dark(#14161c,#eef1f6);--mute:light-dark(#545a66,#a9b0bd);
+--line:light-dark(#dfe2e8,#273046);--card:light-dark(#f4f6fa,#151c2e);--sky:#1f5fd6;--sky2:#17489f;--sand:#e9a457;--tear:#ff3d8b;--tearInk:light-dark(#c4135c,#ff7aac)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Rubik,system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3{font-family:Unbounded,Rubik,sans-serif;line-height:1.08;text-wrap:balance;margin:0}
+h1{font-size:clamp(30px,4.6vw,50px);font-weight:800}h2{font-size:clamp(24px,3vw,34px);font-weight:800;margin-bottom:10px}
+h3{font-size:19px;font-weight:600;margin-bottom:6px}
+p{margin:0 0 12px;max-width:68ch}
+.band{padding:clamp(28px,4vw,64px) max(5vw,16px)}
+.wrap{max-width:1240px;margin:0 auto}
+.lead{font-size:17px;color:var(--mute)}
+.hero{background:linear-gradient(180deg,var(--sky) 0%,var(--sky2) 100%);color:#fff}
+.hero .lead{color:#dbe6ff;font-size:18px}
+.mapgrid{display:grid;grid-template-columns:minmax(0,1fr) 330px;gap:28px;margin-top:28px;align-items:start}
+.map{position:relative;width:100%;aspect-ratio:1/1;max-width:780px;border-radius:14px;overflow:hidden;box-shadow:0 18px 40px rgba(5,20,60,.45)}
+.map svg{position:absolute;inset:0;width:100%;height:100%;display:block}
+.chips{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 16px}
+.chips button{font:500 15px Rubik,sans-serif;min-height:44px;padding:0 14px;border-radius:22px;border:2px solid rgba(255,255,255,.55);background:transparent;color:#fff;cursor:pointer}
+.chips button[aria-pressed=true]{background:#fff;color:var(--sky2);border-color:#fff}
+.chips button:focus-visible,a:focus-visible{outline:3px solid var(--tear);outline-offset:2px}
+.side h3{color:#fff}.side ol{list-style:none;padding:0;margin:0 0 18px}
+.side li{display:grid;grid-template-columns:34px 1fr;gap:10px;align-items:start;padding:8px 0;border-bottom:1px solid rgba(255,255,255,.18)}
+.side li a{color:#fff;text-decoration:none}.side li a:hover{text-decoration:underline}
+.pin{width:28px;height:28px;border-radius:50%;background:#fff;color:#c4135c;border:3px solid var(--tear);display:grid;place-items:center;font:700 13px Rubik,sans-serif}
+.legend{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 12px;font-size:14px;color:#dbe6ff;padding:0;margin:0;list-style:none}
+.legend li{display:flex;gap:8px;align-items:center}.legend svg{flex:none}
+.note{font-size:13px;color:var(--mute)}.hero .note{color:#b9cbf2}
+.props{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:20px;margin-top:22px}
+.prop{background:var(--card);border-radius:14px;overflow:hidden;display:flex;flex-direction:column}
+.prop .img{position:relative;background:radial-gradient(120% 90% at 50% 20%,#dfeaff 0%,#a9c3f2 100%);aspect-ratio:4/3}
+.prop img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+.prop .txt{padding:16px 18px 18px}.prop p{font-size:15px;margin-bottom:8px}
+.k{font-family:Unbounded,sans-serif;font-weight:800;font-size:28px;color:var(--tearInk);line-height:1}
+table{border-collapse:collapse;width:100%;font-size:15px}
+th,td{text-align:left;padding:10px 12px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-weight:700;border-bottom:2px solid var(--ink)}th.n{text-align:right}td.n{text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}
+.moods{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:22px;margin:22px 0 26px}
+.mood{margin:0}.mood img{width:100%;aspect-ratio:16/9;object-fit:cover;border-radius:12px;display:block}
+.mood figcaption{padding:12px 2px 0}.mood .sw{display:flex;gap:6px;margin:8px 0}
+.mood .sw i{width:30px;height:18px;border-radius:4px;display:block;box-shadow:inset 0 0 0 1px rgba(0,0,0,.15)}
+.tag{display:inline-block;font-size:13px;font-weight:700;padding:2px 10px;border-radius:12px;background:var(--tear);color:#fff;margin-left:6px;vertical-align:middle}
+.rec{background:var(--card);border-left:6px solid var(--tear);padding:16px 20px;border-radius:8px;margin:0 0 24px;max-width:860px}
+.geo{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px 32px;margin-top:20px}
+.geo article{display:grid;grid-template-columns:34px 1fr;gap:12px;scroll-margin-top:20px}
+.geo .pin{background:var(--bg)}.geo p{font-size:15px}
+.now{color:var(--mute)}
+.steps{counter-reset:s;list-style:none;padding:0;margin:20px 0 0;max-width:900px}
+.steps li{display:grid;grid-template-columns:44px 1fr auto;gap:14px;align-items:baseline;padding:12px 0;border-bottom:1px solid var(--line)}
+.steps li::before{counter-increment:s;content:counter(s);font:800 22px Unbounded,sans-serif;color:var(--sky)}
+.size{font-size:13px;font-weight:700;color:var(--mute);white-space:nowrap}
+code{font-size:14px;background:var(--card);padding:1px 5px;border-radius:4px;overflow-wrap:anywhere}
+.alt{background:var(--card)}
+pre,.scroll{overflow-x:auto}
+footer{font-size:13px;color:var(--mute)}
+@media(max-width:900px){.mapgrid{grid-template-columns:minmax(0,1fr)}.map{max-width:none}.props{grid-template-columns:minmax(0,1fr)}.prop{flex-direction:row}.prop .img{width:40%;aspect-ratio:auto;min-height:200px}.prop .txt{width:60%}}
+@media(max-width:700px){.moods,.geo{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:600px){table{font-size:13px}.prop{flex-direction:column}.prop .img,.prop .txt{width:auto}.prop .img{aspect-ratio:4/3}.legend{grid-template-columns:minmax(0,1fr)}.steps li{grid-template-columns:34px 1fr}.steps .size{grid-column:2}}
+@media(prefers-reduced-motion:no-preference){.map svg g[data-layer]{transition:opacity .25s}}
+</style>
+</head>
+<body>
+
+<section class="band hero">
+ <div class="wrap">
+  <h1>Из серого шторма в яркую испорченную кассету</h1>
+  <p class="lead">Пружины, дэш‑панели и Супер‑Овердрайв уже стоят в игре и анимированы. «Странный» вид карты даёт в первую очередь свет: цветокоррекция снимает 58% насыщенности, а дымка 2.65 съедает горизонт. Ниже: что исправлено, четыре настроения без «кибер», что поменять в геометрии и в каком порядке.</p>
+  <div class="mapgrid">
+   <div>
+    <div class="chips" role="group" aria-label="Слои карты">
+     <button type="button" data-l="terrain" aria-pressed="true">Рельеф</button>
+     <button type="button" data-l="rocks" aria-pressed="true">Скалы</button>
+     <button type="button" data-l="routes" aria-pressed="true">Петли, арки, мосты</button>
+     <button type="button" data-l="props" aria-pressed="true">Пружины и панели</button>
+     <button type="button" data-l="goals" aria-pressed="true">Алтари и спавны</button>
+     <button type="button" data-l="ideas" aria-pressed="true">Предложения</button>
+    </div>
+    <div class="map" id="map"><svg id="svg" viewBox="-768 -768 1536 1536" role="img" aria-label="Карта арены сверху: рельеф, скалы, пружины, дэш-панели, алтари и номера предложений"></svg></div>
+   </div>
+   <aside class="side">
+    <h3>Что предлагаю на карте</h3>
+    <ol>
+     <li><span class="pin">1</span><a href="#geo-1">Шпили и скальное кольцо → террасные плато</a></li>
+     <li><span class="pin">2</span><a href="#geo-2">Видимый край вместо 96 невидимых стен</a></li>
+     <li><span class="pin">3</span><a href="#geo-3">Плоский центр → 2–3 уровня высоты</a></li>
+     <li><span class="pin">4</span><a href="#geo-4">Петли поднять и врезать в дорожки</a></li>
+     <li><span class="pin">5</span><a href="#geo-5">Рощи и просеки вместо ровного посева</a></li>
+    </ol>
+    <ul class="legend" id="legend"></ul>
+    <p class="note" style="margin-top:14px">Арена 1536×1536 studs, данные сняты из Studio 5 декабря. Тёмные пиксели: обрыв в пустоту.</p>
+   </aside>
+  </div>
+ </div>
+</section>
+
+<section class="band">
+ <div class="wrap">
+  <h2>Уже в игре</h2>
+  <p class="lead">Модели из твоих архивов загружены, расставлены и оживлены на клиенте. Триггеры геймплея не тронуты: MovementController читает те же детали, что и раньше.</p>
+  <div class="props">
+   <div class="prop"><div class="img"><img src="prop_spring.png" alt="Пружина в покое и в момент срабатывания: красная крышка поднята, спираль растянута"></div>
+    <div class="txt"><div class="k">28</div><h3>Пружины</h3><p>Крышка подпрыгивает на 1.5 stud, спираль тянется за ней, затем затухающий отскок и вспышка света. Жёлтая крышка у слабых пружин (скорость запуска до 80).</p><p class="note">Слева в покое, справа в момент срабатывания.</p></div></div>
+   <div class="prop"><div class="img"><img src="prop_dash.png" alt="Дэш-панель: красный корпус, чёрная лента и синие стрелки"></div>
+    <div class="txt"><div class="k">24</div><h3>Дэш‑панели</h3><p>Лента бежит по направлению рывка, стрелки мигают, при пробеге лента ускоряется и вспыхивает свет. 14 панелей переложены вровень с землёй: они стояли с наклоном.</p></div></div>
+   <div class="prop"><div class="img"><img src="prop_overdrive.png" alt="Супер-форма стиля Overdrive: синий робот с плащом"></div>
+    <div class="txt"><div class="k">19</div><h3>Супер‑Овердрайв</h3><p>Супер‑форма стиля Overdrive (Default): 19 мешей на R15, ходьба и бег работают, ноги стоят на земле. Vaporwave пока прежний. Саундтрек подключу, когда пришлёшь.</p></div></div>
+  </div>
+  <h3 style="margin-top:34px">Исправленная геометрия</h3>
+  <div class="scroll"><table>
+   <thead><tr><th>Что было не так</th><th class="n" style="text-align:right">Объектов</th><th>Что сделано</th></tr></thead>
+   <tbody>
+    <tr><td>Доски мостов висели в стороне от настила</td><td class="n">6</td><td>Встали между соседями с лёгким провисом</td></tr>
+    <tr><td>Декор врос в скалы</td><td class="n">49</td><td>Вынесен на свободную землю</td></tr>
+    <tr><td>Пальмы парили или утонули (до 7.7 studs)</td><td class="n">85</td><td>Посажены: основание на 1 stud в земле</td></tr>
+    <tr><td>Дэш‑панели с наклоном к склону</td><td class="n">14</td><td>Выровнены по плоскости земли, курс сохранён</td></tr>
+   </tbody>
+  </table></div>
+ </div>
+</section>
+
+<section class="band alt">
+ <div class="wrap">
+  <h2>Четыре настроения без «кибер»</h2>
+  <p class="lead">Страх через испорченную знакомую игру, а не через неон: мир выглядит как солнечная зона из детства, в которой что‑то не так. Одна и та же сцена с теми же моделями, меняются только свет и палитра.</p>
+  <div class="moods">
+   <figure class="mood"><img src="dir_a_bright_zone.jpg" alt="A. Слишком яркий день: концепт сцены"><figcaption><h3>A. Слишком яркий день<span class="tag">рекомендую</span></h3><div class="sw"><i style="background:#2f8f1f"></i><i style="background:#5bbf2a"></i><i style="background:#c98a3c"></i><i style="background:#2a62e0"></i><i style="background:#ff3d8b"></i></div><p>Сочный полдень, всё как в детстве, только в небе висят пиксельные разрывы. Лучшая читаемость для погони: обе стороны видят карту.</p></figcaption></figure>
+   <figure class="mood"><img src="dir_b_golden_ruins.jpg" alt="B. Закат перед концом: концепт сцены"><figcaption><h3>B. Закат перед концом</h3><div class="sw"><i style="background:#4f6b17"></i><i style="background:#c75a2a"></i><i style="background:#e9a457"></i><i style="background:#8c2a24"></i><i style="background:#3f2e66"></i></div><p>Низкое тёплое солнце и длинные тени, как в заброшенном парке. Тени дают укрытия, но в тени хуже видно пружины и панели.</p></figcaption></figure>
+   <figure class="mood"><img src="dir_c_misty_lost_zone.jpg" alt="C. Потерянная зона: концепт сцены"><figcaption><h3>C. Потерянная зона</h3><div class="sw"><i style="background:#2b5236"></i><i style="background:#4b6b4f"></i><i style="background:#8a9599"></i><i style="background:#3d7d80"></i><i style="background:#e8383d"></i></div><p>Мягкий туман и прохладная зелень. Тихо и грустно; туман усиливает стелс, но убийце сложнее.</p></figcaption></figure>
+   <figure class="mood"><img src="dir_d_corrupted.jpg" alt="D. Порча: концепт сцены"><figcaption><h3>D. Порча<span class="tag">рекомендую</span></h3><div class="sw"><i style="background:#2a2412"></i><i style="background:#6b1a10"></i><i style="background:#d8342a"></i><i style="background:#1a0a0e"></i><i style="background:#f2f2f6"></i></div><p>Красное небо, тусклая трава, белые разрывы статики. Это не отдельная карта, а фаза: мир сползает в неё к концу матча.</p></figcaption></figure>
+  </div>
+  <div class="rec"><strong>Рекомендую:</strong> A как основной вид, D как фаза порчи. За матч свет плавно идёт от A к D (например, по числу активированных алтарей), и игрок видит, что мир «ломается». B и C оставить для следующих карт. Тряска цвета при приближении убийцы продолжит работать: AudioVFXController берёт базу из текущей цветокоррекции.</div>
+  <h3>Свет в Studio: стартовые значения</h3>
+  <p class="note">Lighting и его эффекты. Значения для старта, доводить по месту.</p>
+  <div class="scroll"><table>
+   <thead><tr><th>Свойство</th><th class="n">Сейчас</th><th class="n">A</th><th class="n">B</th><th class="n">C</th><th class="n">D</th></tr></thead>
+   <tbody>
+    <tr><td>ClockTime</td><td class="n">13.6</td><td class="n">13.0</td><td class="n">17.6</td><td class="n">9.5</td><td class="n">18.2</td></tr>
+    <tr><td>Brightness</td><td class="n">1.95</td><td class="n">2.6</td><td class="n">2.2</td><td class="n">1.6</td><td class="n">1.4</td></tr>
+    <tr><td>OutdoorAmbient</td><td class="n">92, 98, 108</td><td class="n">128, 140, 160</td><td class="n">150, 115, 100</td><td class="n">112, 126, 126</td><td class="n">90, 40, 40</td></tr>
+    <tr><td>ColorCorrection Saturation</td><td class="n">−0.58</td><td class="n">0.15</td><td class="n">0.05</td><td class="n">−0.15</td><td class="n">−0.35</td></tr>
+    <tr><td>ColorCorrection Contrast</td><td class="n">0.25</td><td class="n">0.08</td><td class="n">0.12</td><td class="n">0.10</td><td class="n">0.30</td></tr>
+    <tr><td>ColorCorrection TintColor</td><td class="n">232, 238, 246</td><td class="n">255, 250, 240</td><td class="n">255, 226, 196</td><td class="n">230, 245, 240</td><td class="n">255, 170, 160</td></tr>
+    <tr><td>Atmosphere Density</td><td class="n">0.34</td><td class="n">0.22</td><td class="n">0.30</td><td class="n">0.42</td><td class="n">0.38</td></tr>
+    <tr><td>Atmosphere Haze</td><td class="n">2.65</td><td class="n">0.40</td><td class="n">1.20</td><td class="n">1.60</td><td class="n">2.00</td></tr>
+    <tr><td>Atmosphere Color</td><td class="n">118, 126, 138</td><td class="n">199, 220, 255</td><td class="n">255, 190, 140</td><td class="n">190, 210, 210</td><td class="n">160, 40, 30</td></tr>
+    <tr><td>Bloom Intensity / Threshold</td><td class="n">0.55 / 1.05</td><td class="n">0.35 / 1.6</td><td class="n">0.6 / 1.2</td><td class="n">0.3 / 1.4</td><td class="n">0.7 / 1.0</td></tr>
+    <tr><td>Sky</td><td class="n">грозовые тучи</td><td class="n">ясно, редкие облака</td><td class="n">закатное</td><td class="n">сплошная облачность</td><td class="n">красное, без солнца</td></tr>
+   </tbody>
+  </table></div>
+ </div>
+</section>
+
+<section class="band">
+ <div class="wrap">
+  <h2>Геометрия: что поменять</h2>
+  <p class="lead">Номера совпадают с отметками на карте. Серым то, что сейчас, обычным шрифтом то, что предлагаю.</p>
+  <div class="geo">
+   <article id="geo-1"><span class="pin">1</span><div><h3>Шпили → террасные плато</h3><p class="now">58 шпилей RockSpire (7–13 studs в ширину), 28 утёсов и 28 выступов разбросаны ровно по карте. Сверху это шум, на земле столбы, которые мешают бегу и ничего не обозначают.</p><p>Собрать в 6–8 слоистых плато с травой сверху, как на рендерах. Каждое со своим цветом слоёв, чтобы по ним ориентироваться. Пружины ведут на вершины: появляется верхний маршрут.</p></div></article>
+   <article id="geo-2"><span class="pin">2</span><div><h3>Видимый край карты</h3><p class="now">96 невидимых стен CliffGuards, за ними пустота. Игрок упирается в воздух, это выглядит как баг.</p><p>Кромка обрыва с забором или руинами стены, под ней пиксельная пустота «сломанного картриджа». Невидимые стены остаются как страховка.</p></div></article>
+   <article id="geo-3"><span class="pin">3</span><div><h3>Центр в 2–3 уровня</h3><p class="now">В центре арены земля почти везде на высоте 7–12 studs. Погоня идёт по открытому полю.</p><p>Холм с пандусом, кольцевая низина вокруг центральной пружины, низкие стены руин как укрытия. Выжившим есть где прятаться, убийце есть откуда смотреть.</p></div></article>
+   <article id="geo-4"><span class="pin">4</span><div><h3>Петли на трассе</h3><p class="now">4 петли, низ примерно на 6 studs ниже земли вокруг: нижняя часть утоплена в рельеф, вход не читается.</p><p>Поднять на уровень земли, прорезать к каждой разгонную дорожку, перед входом поставить дэш‑панель.</p></div></article>
+   <article id="geo-5"><span class="pin">5</span><div><h3>Рощи и просеки</h3><p class="now">190 пальм, 80 кустов, 80 папоротников, 50 болотных растений и 42 тёмных куста посеяны ровным слоем.</p><p>5–7 рощ с полянами и тропами между ними: у выживших укрытия, у убийцы линии обзора. Меньше объектов, телефонам легче.</p></div></article>
+   <article id="geo-6"><span class="pin">6</span><div><h3>Имена папок</h3><p class="now">Папки ArenaGeometry.GreenHillDecor и GreenHillRocks названы торговой маркой, а GDD это запрещает.</p><p>Переименовать, например, в VerdantDecor и VerdantRocks. В коде на эти имена ссылок нет, переименование ничего не сломает.</p></div></article>
+  </div>
+ </div>
+</section>
+
+<section class="band alt">
+ <div class="wrap">
+  <h2>Тексты и интерфейс без «кибер»</h2>
+  <div class="scroll"><table>
+   <thead><tr><th>Где</th><th>Сейчас</th><th>Предлагаю</th></tr></thead>
+   <tbody>
+    <tr><td><code>MainMenuController.luau:160</code></td><td>◈ ASYMMETRIC CYBER-HORROR</td><td>◈ ASYMMETRIC HORROR или ◈ CORRUPTED CARTRIDGE</td></tr>
+    <tr><td><code>LobbyController.luau:1227</code></td><td>Pick a style to preview its 3D Cyber-Retro accessories.</td><td>Pick a style to preview its accessories.</td></tr>
+    <tr><td><code>Util/UI.luau</code></td><td>Стеклянные панели с неоновой обводкой, лазерные полосы, «обсидиан»</td><td>Панели как меню старой консоли: плотный цвет, толстый контур, полоса‑этикетка картриджа. Глитч в заголовке оставить: это подпись .EXE</td></tr>
+    <tr><td>Lighting</td><td>StormSky, StormGrade, StormMist</td><td>Заменить пресетом из раздела выше</td></tr>
+   </tbody>
+  </table></div>
+ </div>
+</section>
+
+<section class="band">
+ <div class="wrap">
+  <h2>Порядок работ</h2>
+  <p class="lead">Сначала дешёвое, что меняет вид сильнее всего, потом геометрия.</p>
+  <ol class="steps">
+   <li><div><strong>Свет: пресет A и переход в D по ходу матча</strong><br><span class="note">Сразу снимает «серость» со всей карты.</span></div><span class="size">малая</span></li>
+   <li><div><strong>Тексты меню и лобби, имена папок</strong></div><span class="size">малая</span></li>
+   <li><div><strong>Видимый край карты</strong></div><span class="size">средняя</span></li>
+   <li><div><strong>Петли на уровень земли, разгон и панели</strong></div><span class="size">средняя</span></li>
+   <li><div><strong>Рощи и просеки</strong></div><span class="size">средняя</span></li>
+   <li><div><strong>Террасные плато вместо шпилей, многоуровневый центр</strong></div><span class="size">большая</span></li>
+   <li><div><strong>UI‑кит «картридж» вместо неонового стекла</strong></div><span class="size">большая</span></li>
+   <li><div><strong>Саундтрек Супер‑Овердрайва</strong><br><span class="note">Жду трек.</span></div><span class="size">после трека</span></li>
+  </ol>
+ </div>
+</section>
+
+<footer class="band"><div class="wrap">
+ <p>Сцены настроений и фото пропсов отрендерены в Blender с теми же моделями, что стоят в игре; это концепты, а не скриншоты из Studio. Карта построена по позициям объектов и рельефу из открытого места CHOSEN.EXE.</p>
+</div></footer>
+
+<script>
+{
+const D={
+altar:"560,-450;-35,-635;245,-45;700,50;-705,-105;35,595;-555,505;-525,-515;535,505;-235,18",
+portal:"715,-48;-715,48",
+sspawn:"-310,575;-160,610;-15,625;140,615;295,580;-445,535",
+kspawn:"95,-605",
+loop:"-420,-400;440,-370;-430,360;450,390",
+arch:"-620,-90;-485,-485;-15,-555;515,-410;640,40;495,475;-510,470;-190,25",
+bridge:"-425,-195,-305,-110;-240,-455,-130,-395;230,-415,345,-340;415,55,515,112;-355,222,-240,158;205,395,320,322",
+spring:"-505,-110;-430,-305;-250,-560;35,-470;325,-520;565,-310;515,-80;510,160;555,330;345,505;75,475;-205,485;-490,320;-540,140;-350,-20;-165,-145;85,-165;315,-125;360,185;135,265;-115,265;-340,290;-230,-310;165,-350;410,-190;-420,95;210,425;-5,-10",
+pad:"-565,-130,-156;-365,-490,-113;-90,-580,-92;130,-570,-75;380,-475,-57;565,-220,-16;580,140,17;485,470,43;190,570,85;-90,575,95;-380,490,127;-560,275,169;-285,-245,-88;25,-240,-82;265,-265,-95;-295,140,-72;-35,70,-96;255,105,-80;-115,-280,15;50,90,22;-490,-395,-125;370,-360,148;-495,355,-50;385,380,-47",
+rock:"326,-22,8,R;456,98,12,R;709,294,12,R;321,125,10,R;347,219,13,R;607,429,10,R;230,288,7,R;131,337,8,R;273,448,10,R;169,477,10,R;-35,289,11,R;-34,741,7,R;-110,357,11,R;-242,451,12,R;-252,385,7,R;-487,550,11,R;-256,246,12,R;-213,171,11,R;-652,322,10,R;-405,219,13,R;-574,229,8,R;-729,299,12,R;-474,84,9,R;-326,-55,7,R;-711,-149,12,R;-496,-29,8,R;-621,-258,8,R;-514,-302,10,R;-304,-413,8,R;-175,-247,11,R;-82,-320,9,R;-172,-520,11,R;-10,-733,10,R;14,-384,8,R;-9,-674,10,R;140,-713,8,R;265,-599,7,R;209,-248,11,R;250,-398,11,R;269,-178,7,R;613,-105,9,R;760,13,8,R;420,44,7,R;625,90,12,R;298,92,11,R;290,77,8,R;334,307,12,R;142,312,7,R;233,367,8,R;114,366,9,R;10,314,8,R;132,730,12,R;11,404,7,R;-95,340,8,R;-191,425,11,R;-245,212,12,R;-592,414,6,R;-329,97,10,R;403,111,39,C;3,703,41,C;-295,497,51,C;-268,473,51,C;-480,158,45,C;-519,32,35,C;-486,-23,53,C;-692,-22,36,C;-498,-246,53,C;-244,-657,33,C;-91,-634,50,C;125,-506,52,C;226,-709,41,C;252,-320,47,C;329,-192,34,C;411,76,38,C;642,258,42,C;615,376,55,C;146,510,42,C;-117,684,53,C;-196,327,43,C;-394,190,45,C;-655,247,52,C;-475,-176,47,C;-377,-270,41,C;-182,-674,44,C;-60,-430,45,C;76,-729,44,C;-376,535,10,O;629,-98,22,O;44,214,13,O;-113,-6,16,O;79,-38,13,O;-25,-108,29,O;127,110,16,O;87,-29,11,O;-15,105,14,O;71,298,14,O;-530,92,29,O;339,-484,11,O;-231,-30,11,O;21,251,35,O;-216,214,16,O;124,323,31,O;339,-63,11,O;-525,-333,35,O;65,-319,16,O;-12,-183,13,O;33,-295,29,O;-251,-57,16,O;237,-518,14,O;-550,-74,29,O;435,141,32,O;-66,-672,13,O;2,-103,27,O;-465,192,10,O",
+height:"~ ~ ~ ~ ~ ~ ~ ~ r-60 ~ r-56 r17 r21 r9 g8 r-6 ~ ~ ~ ~ ~ ~ ~ ~|~ ~ ~ ~ ~ ~ ~ r8 g9 r26 r38 r45 r45 r45 r30 r18 r-5 ~ ~ ~ ~ ~ ~ ~|~ ~ ~ r-30 r35 r35 r24 d10 r22 r37 r45 r46 r45 r47 r44 r26 g10 g7 r9 r-42 ~ ~ ~ ~|~ ~ ~ r36 r37 r36 r36 r26 r39 r45 r46 r46 r46 r46 r44 r45 r31 r23 r38 r39 ~ ~ ~ ~|~ ~ ~ r37 r36 r36 r37 r27 r8 r22 r37 r33 r38 r34 r23 r14 r37 r39 r40 r39 ~ ~ ~ ~|~ ~ r-64 r37 r36 r35 r35 r25 r1 g-4 g14 r22 r43 g11 g12 g-4 r22 r40 r40 r40 r-44 ~ ~ ~|~ r14 ~ r36 r36 r36 r34 r34 g10 g11 g13 r16 r26 d10 d11 g12 r18 r29 r40 r39 r38 ~ r25 ~|r-45 d11 g11 r21 r36 r25 r14 r27 d19 d11 g11 g11 d12 d12 g12 r18 r37 r18 r39 r39 r40 r31 r13 r-45|r4 d15 g14 r26 g10 g7 d6 d7 d11 g10 d12 g12 g12 g11 g11 d14 d11 g10 g11 r20 r40 d8 d8 r2|g21 r28 r27 r18 g9 r0 r-5 r10 g19 d15 g10 g10 g9 g9 g9 d9 g10 d10 d11 g9 r33 r12 g11 g9|r24 r26 r26 r26 r16 d9 d9 r12 d19 g19 d8 g9 d8 d7 g18 g22 g17 g10 g9 g10 r25 r30 r30 r17|r26 r26 r25 r27 r24 d19 g12 d11 d9 d7 g10 d9 g7 g7 d20 g21 d20 d9 g8 r10 r30 r30 r31 r28|r19 r27 r26 r25 d11 g10 g11 g11 d11 g10 g9 d10 d8 g7 g9 r12 d10 g12 g20 r29 r31 r30 r29 r30|d10 g18 r24 r18 g8 d8 g11 d11 g10 d10 d10 d12 g12 g8 g9 g9 g9 g7 d6 r0 r30 r28 r29 r31|g10 g11 r11 r27 d8 d8 d9 r2 r1 g8 g18 d15 g11 d10 g10 g9 g7 d7 g7 d10 r25 r29 r30 r22|r4 d10 d11 r27 r10 g9 r-3 g10 g11 r12 d18 d18 d10 d10 d11 d12 d8 d6 g7 g9 r30 d13 g10 r9|r-23 d9 d13 r25 r28 r26 r20 r23 d14 d10 g10 d10 d10 d10 g10 r17 r29 r14 r20 r30 r36 g11 g8 r-9|r-61 d11 r25 r29 r27 r27 r28 r17 d11 g11 g8 d12 r11 d7 g9 r3 r29 r36 r36 r37 r37 r33 g11 ~|~ r16 r29 r27 r27 r27 r28 r17 d10 d11 d10 r16 r16 g8 d8 r6 r22 r37 r36 r36 r35 r29 ~ ~|~ r17 r28 r27 r30 r29 r27 r26 g9 d13 d19 d19 d20 g19 g15 g11 r25 r36 r35 r35 r36 ~ ~ ~|~ r-34 r27 r28 r28 r29 r27 r22 d22 d20 g19 d19 g21 d20 d20 r30 r28 r30 r36 r2 ~ ~ ~ ~|~ ~ ~ ~ ~ ~ r-22 r8 g12 d20 d20 g20 g20 g21 d19 r12 d8 d9 r-31 ~ ~ ~ ~ ~|~ ~ ~ ~ ~ ~ ~ ~ ~ r-3 g18 d19 d20 d18 g15 ~ ~ ~ ~ ~ ~ ~ ~ ~|~ ~ ~ ~ ~ ~ ~ ~ ~ ~ r-64 r-18 r9 r10 ~ ~ ~ ~ ~ ~ ~ ~ ~ ~"
+};
+const P=s=>s.split(';').map(p=>p.split(',').map(v=>isNaN(+v)?v:+v));
+const A={altar:P(D.altar),portal:P(D.portal),ss:P(D.sspawn),ks:P(D.kspawn),loop:P(D.loop),arch:P(D.arch),bridge:P(D.bridge),spring:P(D.spring),pad:P(D.pad),rock:P(D.rock)};
+const grid=D.height.split('|').map(r=>r.split(' '));
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+function cellColor(c){const t=c[0],h=clamp(+c.slice(1),-20,50);
+ if(t==='g')return `hsl(${Math.round(95+h*0.3)},44%,${(32+h*0.55).toFixed(1)}%)`;
+ if(t==='d')return `hsl(32,42%,${(34+h*0.5).toFixed(1)}%)`;
+ return `hsl(28,14%,${Math.max(20,30+h*0.62).toFixed(1)}%)`;}
+const terrainURL=(()=>{
+ const n=grid.length,src=document.createElement('canvas');src.width=src.height=n;const sc=src.getContext('2d');
+ grid.forEach((row,iz)=>row.forEach((c,ix)=>{if(c==='~')return;sc.fillStyle=cellColor(c);sc.fillRect(ix,iz,1,1);}));
+ const big=document.createElement('canvas');big.width=big.height=384;const bc=big.getContext('2d');
+ bc.imageSmoothingEnabled=true;bc.imageSmoothingQuality='high';bc.filter='blur(4px)';bc.drawImage(src,0,0,384,384);
+ return big.toDataURL('image/png');})();
+const PINS=[[1,-60,-560],[2,-700,-430],[3,95,40],[4,440,-445],[5,-265,370]];
+const on=new Set(['terrain','rocks','routes','props','goals','ideas']);
+const svg=document.getElementById('svg'),box=document.getElementById('map');
+function draw(){
+ const k=1536/(box.clientWidth||600);let h='';
+ h+=`<defs><pattern id="void" width="48" height="48" patternUnits="userSpaceOnUse"><rect width="48" height="48" fill="#0b1a3d"/><rect width="24" height="24" fill="#102657"/><rect x="24" y="24" width="24" height="24" fill="#0d2049"/></pattern></defs>`;
+ h+=`<rect x="-768" y="-768" width="1536" height="1536" fill="url(#void)"/>`;
+ h+=`<g data-layer="terrain"><image href="${terrainURL}" x="-768" y="-768" width="1536" height="1536" preserveAspectRatio="none"/></g>`;
+ let r='';
+ for(const [x,y,s,ty] of A.rock.filter(q=>q[3]==='C'))r+=`<circle cx="${x}" cy="${y}" r="${s}" fill="#8a7d70" fill-opacity=".55" stroke="#3b3430" stroke-width="${k}"/>`;
+ for(const [x,y,s,ty] of A.rock.filter(q=>q[3]==='O'))r+=`<circle cx="${x}" cy="${y}" r="${s}" fill="#b3a593" fill-opacity=".4"/>`;
+ for(const [x,y,s] of A.rock.filter(q=>q[3]==='R'))r+=`<circle cx="${x}" cy="${y}" r="${Math.max(s,3*k)}" fill="#3f3936" stroke="#e7dccd" stroke-width="${1.2*k}"/>`;
+ h+=`<g data-layer="rocks">${r}</g>`;
+ let ro='';
+ for(const [a,b,c,d] of A.bridge)ro+=`<line x1="${a}" y1="${b}" x2="${c}" y2="${d}" stroke="#4a2c12" stroke-width="${9*k}" stroke-linecap="round"/><line x1="${a}" y1="${b}" x2="${c}" y2="${d}" stroke="#d99a55" stroke-width="${5*k}" stroke-linecap="round"/>`;
+ for(const [x,y] of A.arch)ro+=`<path d="M${x-8*k},${y+4*k} a${8*k},${8*k} 0 0 1 ${16*k},0" fill="none" stroke="#3a2a1a" stroke-width="${5*k}" stroke-linecap="round"/><path d="M${x-8*k},${y+4*k} a${8*k},${8*k} 0 0 1 ${16*k},0" fill="none" stroke="#f3dfbd" stroke-width="${2.6*k}" stroke-linecap="round"/>`;
+ for(const [x,y] of A.loop)ro+=`<circle cx="${x}" cy="${y}" r="${10*k}" fill="none" stroke="#14161c" stroke-width="${6*k}"/><circle cx="${x}" cy="${y}" r="${10*k}" fill="none" stroke="#fff" stroke-width="${3*k}"/>`;
+ h+=`<g data-layer="routes">${ro}</g>`;
+ let p='';
+ for(const [x,y,a] of A.pad)p+=`<path transform="translate(${x},${y}) rotate(${a})" d="M0,${-8*k} L${6*k},${6*k} L0,${3*k} L${-6*k},${6*k}Z" fill="#ffc23d" stroke="#3a2600" stroke-width="${1.2*k}" stroke-linejoin="round"/>`;
+ for(const [x,y] of A.spring)p+=`<circle cx="${x}" cy="${y}" r="${4.8*k}" fill="#e3342f" stroke="#fff" stroke-width="${1.6*k}"/>`;
+ h+=`<g data-layer="props">${p}</g>`;
+ let g='';
+ for(const [x,y] of A.portal)g+=`<circle cx="${x}" cy="${y}" r="${9*k}" fill="#1f5fd6" stroke="#fff" stroke-width="${2.4*k}"/><circle cx="${x}" cy="${y}" r="${4*k}" fill="#fff"/>`;
+ for(const [x,y] of A.altar)g+=`<rect transform="translate(${x},${y}) rotate(45)" x="${-6.5*k}" y="${-6.5*k}" width="${13*k}" height="${13*k}" fill="#ff3d8b" stroke="#fff" stroke-width="${2*k}"/>`;
+ for(const [x,y] of A.ss)g+=`<circle cx="${x}" cy="${y}" r="${4.2*k}" fill="#fff" stroke="#14161c" stroke-width="${1.6*k}"/>`;
+ for(const [x,y] of A.ks)g+=`<rect x="${x-7*k}" y="${y-7*k}" width="${14*k}" height="${14*k}" rx="${2*k}" fill="#6d0a1c" stroke="#fff" stroke-width="${2*k}"/><path d="M${x-3.5*k},${y-3.5*k}L${x+3.5*k},${y+3.5*k}M${x+3.5*k},${y-3.5*k}L${x-3.5*k},${y+3.5*k}" stroke="#fff" stroke-width="${1.8*k}"/>`;
+ h+=`<g data-layer="goals">${g}</g>`;
+ const dash=`stroke-dasharray="${7*k} ${5*k}"`;
+ let i=`<ellipse cx="-60" cy="-570" rx="480" ry="125" fill="rgba(255,61,139,.10)" stroke="#fff" stroke-width="${2.2*k}" ${dash}/>`+
+  `<circle cx="0" cy="10" r="240" fill="rgba(255,61,139,.10)" stroke="#fff" stroke-width="${2.2*k}" ${dash}/>`;
+ for(const [n,x,y] of PINS)i+=`<circle cx="${x}" cy="${y}" r="${14*k}" fill="#fff" stroke="#ff3d8b" stroke-width="${3*k}"/><text x="${x}" y="${y}" text-anchor="middle" dominant-baseline="central" font-family="Rubik,sans-serif" font-weight="700" font-size="${14*k}" fill="#c4135c">${n}</text>`;
+ h+=`<g data-layer="ideas">${i}</g>`;
+ h+=`<g><line x1="-730" y1="735" x2="-530" y2="735" stroke="#fff" stroke-width="${2.5*k}"/><line x1="-730" y1="${735-5*k}" x2="-730" y2="${735+5*k}" stroke="#fff" stroke-width="${2*k}"/><line x1="-530" y1="${735-5*k}" x2="-530" y2="${735+5*k}" stroke="#fff" stroke-width="${2*k}"/><text x="-630" y="${735-9*k}" text-anchor="middle" font-family="Rubik,sans-serif" font-size="${12*k}" fill="#fff">200 studs</text></g>`;
+ svg.innerHTML=h;apply();
+}
+function apply(){for(const el of svg.querySelectorAll('g[data-layer]'))el.style.opacity=on.has(el.dataset.layer)?1:0;}
+for(const b of document.querySelectorAll('.chips button'))b.addEventListener('click',()=>{const l=b.dataset.l;if(on.has(l))on.delete(l);else on.add(l);b.setAttribute('aria-pressed',on.has(l));apply();});
+const mapRO=new ResizeObserver(draw);mapRO.observe(box);
+
+const LEG=[
+ ['<circle cx="9" cy="9" r="5" fill="#e3342f" stroke="#fff" stroke-width="1.6"/>','Пружина (28)'],
+ ['<path d="M9,2 L15,15 L9,12 L3,15Z" fill="#ffc23d" stroke="#3a2600" stroke-width="1.2"/>','Дэш‑панель (24), острие по рывку'],
+ ['<rect x="4" y="4" width="10" height="10" transform="rotate(45 9 9)" fill="#ff3d8b" stroke="#fff" stroke-width="2"/>','Алтарь (10)'],
+ ['<circle cx="9" cy="9" r="7" fill="#1f5fd6" stroke="#fff" stroke-width="2"/><circle cx="9" cy="9" r="3" fill="#fff"/>','Портал выхода (2)'],
+ ['<circle cx="9" cy="9" r="4.5" fill="#fff" stroke="#14161c" stroke-width="1.6"/>','Спавн выжившего (6)'],
+ ['<rect x="2" y="2" width="14" height="14" rx="2" fill="#6d0a1c" stroke="#fff" stroke-width="2"/>','Спавн убийцы'],
+ ['<circle cx="9" cy="9" r="6.5" fill="none" stroke="#fff" stroke-width="3"/>','Петля (4)'],
+ ['<line x1="2" y1="9" x2="16" y2="9" stroke="#d99a55" stroke-width="5" stroke-linecap="round"/>','Мост (6)'],
+ ['<circle cx="9" cy="9" r="5" fill="#3f3936" stroke="#e7dccd" stroke-width="1.2"/>','Шпиль (58)'],
+ ['<circle cx="9" cy="9" r="8" fill="#8a7d70" fill-opacity=".7"/>','Утёс (28) и выступ (28)']
+];
+document.getElementById('legend').innerHTML=LEG.map(([s,l])=>`<li><svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true">${s}</svg>${l}</li>`).join('');
+
+}
+</script>
+</body>
+</html>

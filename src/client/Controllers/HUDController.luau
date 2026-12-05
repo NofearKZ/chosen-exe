@@ -1,22 +1,24 @@
 --!strict
 --[[
 	HUDController (client)
-	Minimalist DBD-inspired Glitch-Retro Match HUD:
-	  - Match timer (30:00) and handicap bar are intentionally HIDDEN for a clean horror HUD
-	    (server MatchTimer & HandicapManager continue running silently).
-	  - Left sidebar: DBD-style survivor cards (avatar headshot, name, health state + cocoon
-	    stage timer bar, ring count).
-	  - STRICT CHOSEN RULE: golden icon glow + star badge on the Chosen's sidebar card and
-	    world marker are shown ONLY to Survivors (never sent to or rendered for the Killer).
-	  - Survivor sees ONLY: sidebar players (+ Chosen), own rings, altar count (0/7), stamina,
-	    class/Super ability slots (plus contextual QTE / ping wheel / prompts).
-	  - Killer sees ONLY: altar count (0/7), [Q]/[R] archetype ability slots (+ 1v1 Duel HP),
-	    and sidebar survivors with health state & ring count (no Chosen mark).
+	Ultra-Minimalist Cinematic Horror HUD (CHOSEN.EXE):
+	  - Bottom-Left: crisp pixel-art ring icon + modest crimson "RINGS: 12" counter (zero panels).
+	  - Bottom-Center: ultra-thin crimson "STM" stamina bar with no border — invisible at rest,
+	    smoothly fades in while sprinting/draining and fades back out once full.
+	  - Top-Right: ultra-compact survivor column with real Roblox player avatars + crisp pixel-art
+	    status icons ONLY (Full Heart, Cracked Heart, Bleeding Heart, Iron Cage, Skull, Escaped).
+	    ZERO text. STRICT CHOSEN RULE: golden border + tiny pixel star shown ONLY to alive Survivors.
+	  - Left-Middle: auto-hiding crimson monospace objectives ("[✓] SURVIVE THE ISLAND",
+	    "[ ] AWAKEN THE SHRINE (1/7)") — flares in smoothly for ~4.8s on match start / progress
+	    updates or via [Tab], leaving the left side completely empty otherwise.
+	  - Bottom-Right: delicate glowing crimson outline ability icons with subtle labels & modest
+	    keybind letters (no bulky stone/card boxes).
 ]]
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
+local StarterGui = game:GetService("StarterGui")
 local UserInputService = game:GetService("UserInputService")
 
 local GameConfigs = require(ReplicatedStorage.Shared.Configs.GameConfigs)
@@ -26,27 +28,72 @@ local MovementController = require(script.Parent.MovementController)
 local SettingsController = require(script.Parent.SettingsController)
 
 type PingType = GameConfigs.PingType
-type CooldownSlotHandle = UI.CooldownSlotHandle
 
-type SurvivorCard = {
+type MinimalAbilitySlot = {
+	Root: Frame,
+	TitleLabel: TextLabel,
+	Box: Frame,
+	Stroke: UIStroke,
+	Icon: ImageLabel,
+	KeyLabel: TextLabel,
+	Sweep: Frame,
+	TimerLabel: TextLabel,
+	SetState: (remaining: number, duration: number, title: string, keyText: string, col: number, row: number, accent: Color3) -> (),
+}
+
+type TeamRow = {
 	UserId: number,
 	Root: Frame,
-	CardStroke: UIStroke,
 	AvatarFrame: Frame,
 	AvatarStroke: UIStroke,
 	AvatarImage: ImageLabel,
-	ChosenStar: TextLabel,
-	NameLabel: TextLabel,
-	StateLabel: TextLabel,
-	RingsLabel: TextLabel,
-	CocoonBarBg: Frame,
-	CocoonBarFill: Frame,
+	ChosenStar: ImageLabel,
+	StatusIcon: ImageLabel,
+	CocoonLineBg: Frame,
+	CocoonLineFill: Frame,
 	State: string,
 	CocoonEndsAt: number,
 }
 
 local player = Players.LocalPlayer
 local Colors = UI.Colors
+
+-- Approved 512x256 pixel-art HUD icon sprite atlas (8 cols x 4 rows of 64x64 cells)
+local ATLAS_IMAGE = "rbxassetid://105434553850070"
+local CELL_SIZE = 64
+
+local ICON = {
+	-- Row 0: Full-color pixel status & ring icons
+	Ring = { 0, 0 },
+	HeartFull = { 1, 0 },
+	HeartCracked = { 2, 0 },
+	HeartDowned = { 3, 0 },
+	Cage = { 4, 0 },
+	Skull = { 5, 0 },
+	Escaped = { 6, 0 },
+	ChosenStar = { 7, 0 },
+	-- Row 1: Tintable pixel-art Survivor & Super ability icons
+	Speedo = { 0, 1 },
+	Dash = { 1, 1 },
+	Eye = { 2, 1 },
+	Burst = { 3, 1 },
+	Bolt = { 4, 1 },
+	Ping = { 5, 1 },
+	Flame = { 6, 1 },
+	Ward = { 7, 1 },
+	-- Row 2: Tintable pixel-art Killer ability icons
+	Claw = { 0, 2 },
+	Veil = { 1, 2 },
+	Shock = { 2, 2 },
+	Shell = { 3, 2 },
+	Trap = { 4, 2 },
+	Mask = { 5, 2 },
+}
+
+local CRIMSON = Color3.fromRGB(232, 38, 50)
+local CRIMSON_DIM = Color3.fromRGB(110, 28, 34)
+local CRIMSON_TEXT = Color3.fromRGB(242, 54, 64)
+local GOLD_SUPER = Color3.fromRGB(255, 206, 54)
 
 local PING_LABELS: { [string]: string } = {
 	Help = "HELP!",
@@ -66,14 +113,6 @@ local NOTIFY_TEXT: { [string]: string } = {
 	MatchBusy = "This server is already running a match.",
 	MatchCrashed = "The match failed to start. Back to the lobby.",
 }
-local STATE_COLORS: { [string]: Color3 } = {
-	Healthy = Color3.fromRGB(80, 228, 120),
-	Injured = Color3.fromRGB(255, 185, 52),
-	Downed = Color3.fromRGB(255, 95, 52),
-	Cocooned = Color3.fromRGB(175, 78, 255),
-	Eliminated = Color3.fromRGB(115, 118, 132),
-	Escaped = Color3.fromRGB(70, 205, 255),
-}
 
 local HUDController = {}
 
@@ -92,43 +131,51 @@ local duelHP = 0
 local duelMaxHP = 0
 local scenario: string? = nil
 
--- UI refs
+-- Fade state for minimalist HUD
+local stmAlpha = 0
+local objAlpha = 0
+local objRevealUntil = 0
+local objPinned = false
+
+-- Root UI refs
 local gui: ScreenGui
 local hudRoot: Frame
-local emeraldIcons: { Frame } = {}
-local altarCountLabel: TextLabel
 
--- Left DBD survivor sidebar
+-- Top-Right: Ultra-compact real avatar + pixel status icon list (zero text)
 local teamList: Frame
-local teamCards: { [number]: SurvivorCard } = {}
+local teamRows: { [number]: TeamRow } = {}
 local thumbnailCache: { [number]: string } = {}
 
--- Bottom-left survivor essentials (Rings + Stamina ONLY; hidden for Killer)
-local survivorVitalPanel: Frame
-local ownRingsLabel: TextLabel
-local staminaBar: Frame
-local staminaFill: Frame
+-- Bottom-Left: Pixel ring icon + modest "RINGS: 12" (zero box)
+local ringsHolder: Frame
+local ringsLabel: TextLabel
+local ringsIcon: ImageLabel
 
--- Bottom-right ability dock
-local abilityDock: Frame
-local survivorSkillSlot: CooldownSlotHandle
-local survivorPassiveCard: Frame
-local survivorPassiveLabel: TextLabel
-local killerPrimarySlot: CooldownSlotHandle
-local killerSecondarySlot: CooldownSlotHandle
-local killerStealthBadge: TextLabel
+-- Bottom-Center: Auto-fading ultra-thin crimson STM bar (zero border)
+local stmHolder: Frame
+local stmText: TextLabel
+local stmTrack: Frame
+local stmFill: Frame
 
--- Showdown (Super form bar + 3 Super ability slots; 1v1 Duel HP bar)
-local superBarPanel: Frame
+-- Left-Middle: Auto-hiding crimson objectives (Tab to toggle)
+local objHolder: Frame
+local objLine1: TextLabel
+local objLine2: TextLabel
+
+-- Bottom-Right: Delicate glowing crimson outline ability icons
+local abilityRow: Frame
+local abilitySlot1: MinimalAbilitySlot
+local abilitySlot2: MinimalAbilitySlot
+local abilitySlot3: MinimalAbilitySlot
+local stealthWhisper: TextLabel
+
+-- Minimalist Showdown Super rings strip & 1v1 Duel top crimson bar
+local superStrip: Frame
+local superLabel: TextLabel
 local superFill: Frame
-local superRingsLabel: TextLabel
-local superAbilityDock: Frame
-local superHomingSlot: CooldownSlotHandle
-local superBurstSlot: CooldownSlotHandle
-local superDashSlot: CooldownSlotHandle
-local duelPanel: Frame
-local duelFill: Frame
+local duelStrip: Frame
 local duelLabel: TextLabel
+local duelFill: Frame
 
 -- Contextual overlays
 local introLabel: TextLabel
@@ -183,14 +230,35 @@ local function eventName(eventId: unknown): string
 	return eventId
 end
 
+local function setAtlasCell(img: ImageLabel, cell: { number })
+	img.ImageRectOffset = Vector2.new(cell[1] * CELL_SIZE, cell[2] * CELL_SIZE)
+	img.ImageRectSize = Vector2.new(CELL_SIZE, CELL_SIZE)
+end
+
+local function makeAtlasIcon(parent: Instance, cell: { number }, size: UDim2, tint: Color3?): ImageLabel
+	local img = UI.apply(Instance.new("ImageLabel"), {
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		Size = size,
+		Image = ATLAS_IMAGE,
+		ImageColor3 = tint or Color3.new(1, 1, 1),
+		ImageRectOffset = Vector2.new(cell[1] * CELL_SIZE, cell[2] * CELL_SIZE),
+		ImageRectSize = Vector2.new(CELL_SIZE, CELL_SIZE),
+		ResampleMode = Enum.ResamplerMode.Pixelated,
+		ScaleType = Enum.ScaleType.Fit,
+		Parent = parent,
+	})
+	return img
+end
+
 local function toast(text: string, color: Color3?)
 	local label = UI.label({
-		Size = UDim2.new(1, 0, 0, 24),
+		Size = UDim2.new(1, 0, 0, 22),
 		Text = text,
-		TextSize = 15,
+		TextSize = 14,
 		Font = UI.FontMono,
-		TextXAlignment = Enum.TextXAlignment.Right,
-		TextColor3 = color or Colors.Text,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextColor3 = color or CRIMSON_TEXT,
 		Parent = toastList,
 	})
 	task.delay(4, function()
@@ -217,8 +285,171 @@ local function loadThumbnailAsync(userId: number, img: ImageLabel)
 	end)
 end
 
+local function revealObjectives(durationSeconds: number?)
+	objRevealUntil = math.max(objRevealUntil, os.clock() + (durationSeconds or 4.8))
+end
+
+local function refreshObjectiveText()
+	if isKiller() then
+		if matchState == "Showdown" then
+			if scenario == "Duel" then
+				objLine1.Text = "[x] FINAL SHOWDOWN"
+				objLine2.Text = "[ ] ELIMINATE THE CHOSEN"
+			else
+				objLine1.Text = "[x] SHRINE AWAKENED"
+				objLine2.Text = "[ ] STOP THE ESCAPE"
+			end
+		else
+			objLine1.Text = "[ ] HUNT THE SURVIVORS"
+			objLine2.Text = `[ ] ALTARS AWAKENED ({emeraldsRestored}/{emeraldsRequired})`
+		end
+	else
+		if matchState == "Showdown" then
+			if scenario == "Duel" then
+				objLine1.Text = `[x] AWAKEN THE SHRINE ({emeraldsRequired}/{emeraldsRequired})`
+				objLine2.Text = "[ ] DEFEAT THE EXE"
+			else
+				objLine1.Text = `[x] AWAKEN THE SHRINE ({emeraldsRequired}/{emeraldsRequired})`
+				objLine2.Text = "[ ] ESCAPE THROUGH PORTAL"
+			end
+		else
+			objLine1.Text = "[x] FIND THE SHRINE"
+			objLine2.Text = `[ ] AWAKEN THE SHRINE ({emeraldsRestored}/{emeraldsRequired})`
+		end
+	end
+end
+
+local function killerIconFor(killerId: string, slot: "Primary" | "Secondary"): { number }
+	if killerId == "OriginalX" then
+		return if slot == "Primary" then ICON.Claw else ICON.Veil
+	elseif killerId == "AncientX" then
+		return if slot == "Primary" then ICON.Shock else ICON.Shell
+	elseif killerId == "CursedPlush" then
+		return if slot == "Primary" then ICON.Veil else ICON.Trap
+	elseif killerId == "Mimic" then
+		return if slot == "Primary" then ICON.Claw else ICON.Mask
+	end
+	return if slot == "Primary" then ICON.Claw else ICON.Veil
+end
+
 --------------------------------------------------------------------------------
--- Build Minimalist DBD-Style HUD
+-- Minimalist Glowing Outline Ability Slot (No Heavy Stone/Card Frames!)
+--------------------------------------------------------------------------------
+
+local function createMinimalAbilitySlot(parent: Instance, order: number): MinimalAbilitySlot
+	local root = UI.apply(Instance.new("Frame"), {
+		LayoutOrder = order,
+		Size = UDim2.fromOffset(66, 86),
+		BackgroundTransparency = 1,
+		Visible = false,
+		Parent = parent,
+	})
+
+	local titleLabel = UI.label({
+		Position = UDim2.fromOffset(0, 0),
+		Size = UDim2.new(1, 0, 0, 14),
+		Text = "",
+		TextSize = 10,
+		Font = UI.FontMono,
+		TextColor3 = CRIMSON_TEXT,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		TextStrokeColor3 = Color3.fromRGB(6, 2, 4),
+		TextStrokeTransparency = 0.25,
+		Parent = root,
+	})
+
+	-- Delicate glowing crimson outline square (translucent dark tint, zero heavy frame)
+	local box = UI.apply(Instance.new("Frame"), {
+		AnchorPoint = Vector2.new(0.5, 0),
+		Position = UDim2.new(0.5, 0, 0, 17),
+		Size = UDim2.fromOffset(50, 50),
+		BackgroundColor3 = Color3.fromRGB(16, 5, 8),
+		BackgroundTransparency = 0.44,
+		BorderSizePixel = 0,
+		ClipsDescendants = true,
+		Parent = root,
+	})
+	UI.corner(box, 4)
+	local stroke = UI.stroke(box, CRIMSON, 1.6, 0.08)
+
+	local icon = makeAtlasIcon(box, ICON.Eye, UDim2.fromOffset(34, 34), CRIMSON_TEXT)
+	icon.AnchorPoint = Vector2.new(0.5, 0.5)
+	icon.Position = UDim2.fromScale(0.5, 0.5)
+	icon.ZIndex = 2
+
+	local sweep = UI.apply(Instance.new("Frame"), {
+		AnchorPoint = Vector2.new(0, 1),
+		Position = UDim2.fromScale(0, 1),
+		Size = UDim2.fromScale(1, 0),
+		BackgroundColor3 = Color3.fromRGB(6, 3, 6),
+		BackgroundTransparency = 0.22,
+		BorderSizePixel = 0,
+		ZIndex = 4,
+		Parent = box,
+	})
+
+	local timerLabel = UI.label({
+		Size = UDim2.fromScale(1, 1),
+		Text = "",
+		TextSize = 17,
+		Font = UI.FontMono,
+		TextColor3 = Color3.fromRGB(246, 238, 240),
+		TextStrokeTransparency = 0.15,
+		ZIndex = 5,
+		Visible = false,
+		Parent = box,
+	})
+
+	local keyLabel = UI.label({
+		Position = UDim2.fromOffset(0, 70),
+		Size = UDim2.new(1, 0, 0, 16),
+		Text = "",
+		TextSize = 13,
+		Font = UI.FontMono,
+		TextColor3 = Color3.fromRGB(238, 230, 232),
+		TextStrokeColor3 = Color3.fromRGB(4, 2, 4),
+		TextStrokeTransparency = 0.25,
+		Parent = root,
+	})
+
+	local slot: MinimalAbilitySlot = {
+		Root = root,
+		TitleLabel = titleLabel,
+		Box = box,
+		Stroke = stroke,
+		Icon = icon,
+		KeyLabel = keyLabel,
+		Sweep = sweep,
+		TimerLabel = timerLabel,
+		SetState = function(remaining: number, duration: number, title: string, keyText: string, col: number, row: number, accent: Color3)
+			root.Visible = true
+			titleLabel.Text = string.upper(title)
+			keyLabel.Text = keyText
+			icon.ImageRectOffset = Vector2.new(col * CELL_SIZE, row * CELL_SIZE)
+			if remaining > 0.05 then
+				local ratio = if duration > 0 then math.clamp(remaining / duration, 0, 1) else 1
+				sweep.Size = UDim2.fromScale(1, ratio)
+				timerLabel.Visible = true
+				timerLabel.Text = string.format("%.1f", remaining)
+				stroke.Color = CRIMSON_DIM
+				stroke.Transparency = 0.45
+				titleLabel.TextColor3 = Color3.fromRGB(145, 95, 100)
+				icon.ImageColor3 = Color3.fromRGB(130, 68, 74)
+			else
+				sweep.Size = UDim2.fromScale(1, 0)
+				timerLabel.Visible = false
+				stroke.Color = accent
+				stroke.Transparency = 0.06
+				titleLabel.TextColor3 = accent
+				icon.ImageColor3 = accent
+			end
+		end,
+	}
+	return slot
+end
+
+--------------------------------------------------------------------------------
+-- Build Ultra-Minimalist Cinematic Horror HUD
 --------------------------------------------------------------------------------
 
 local function buildHUD()
@@ -232,187 +463,222 @@ local function buildHUD()
 		Parent = gui,
 	})
 
-	-- Top center: Compact Altars / Emeralds counter ONLY (no timer, no handicap bar)
-	local topAltarFrame = UI.apply(Instance.new("Frame"), {
-		AnchorPoint = Vector2.new(0.5, 0),
-		Position = UDim2.new(0.5, 0, 0, 12),
-		Size = UDim2.fromOffset(290, 50),
-		BackgroundTransparency = 1,
-		Parent = hudRoot,
-	})
-	local emeraldRow = UI.apply(Instance.new("Frame"), {
-		Size = UDim2.new(1, 0, 0, 26),
-		BackgroundTransparency = 1,
-		Parent = topAltarFrame,
-	})
-	UI.list(emeraldRow, 10, Enum.FillDirection.Horizontal)
-	for index = 1, GameConfigs.Match.EmeraldsRequired do
-		local cell = UI.apply(Instance.new("Frame"), {
-			LayoutOrder = index,
-			Size = UDim2.fromOffset(22, 22),
-			BackgroundTransparency = 1,
-			Parent = emeraldRow,
-		})
-		local icon = UI.apply(Instance.new("Frame"), {
-			AnchorPoint = Vector2.new(0.5, 0.5),
-			Position = UDim2.fromScale(0.5, 0.5),
-			Size = UDim2.fromOffset(14, 14),
-			Rotation = 45,
-			BackgroundColor3 = Color3.fromRGB(28, 34, 34),
-			BorderSizePixel = 0,
-			Parent = cell,
-		})
-		UI.stroke(icon, Colors.Emerald, 1.5, 0.25)
-		table.insert(emeraldIcons, icon)
-	end
-	altarCountLabel = UI.label({
-		Position = UDim2.fromOffset(0, 28),
-		Size = UDim2.new(1, 0, 0, 18),
-		Text = `ALTARS 0 / {GameConfigs.Match.EmeraldsRequired}`,
-		TextSize = 13,
-		Font = UI.FontMono,
-		TextColor3 = Colors.TextDim,
-		Parent = topAltarFrame,
-	})
-
-	-- 1v1 Duel Killer HP bar (only visible in Scenario B: Duel)
-	duelPanel = UI.apply(Instance.new("Frame"), {
-		AnchorPoint = Vector2.new(0.5, 0),
-		Position = UDim2.new(0.5, 0, 0, 68),
-		Size = UDim2.fromOffset(420, 38),
-		BackgroundTransparency = 1,
-		Visible = false,
-		Parent = hudRoot,
-	})
-	local _, dFill = UI.bar({ Size = UDim2.new(1, 0, 0, 16), Parent = duelPanel }, Colors.Killer)
-	duelFill = dFill
-	duelLabel = UI.label({
-		Position = UDim2.fromOffset(0, 18),
-		Size = UDim2.new(1, 0, 0, 18),
-		TextSize = 14,
-		Font = UI.FontMono,
-		TextColor3 = Colors.Killer,
-		Parent = duelPanel,
-	})
-
-	-- Left Sidebar (DBD Reference): vertical stack of Survivor cards
+	-- 1. TOP-RIGHT: Ultra-compact real Roblox avatar + pixel status icon column (ZERO TEXT!)
 	teamList = UI.apply(Instance.new("Frame"), {
-		AnchorPoint = Vector2.new(0, 0.5),
-		Position = UDim2.new(0, 16, 0.48, 0),
-		Size = UDim2.fromOffset(236, 380),
+		AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.new(1, -18, 0, 18),
+		Size = UDim2.fromOffset(82, 340),
 		BackgroundTransparency = 1,
 		Parent = hudRoot,
 	})
-	local teamLayout = UI.list(teamList, 6)
-	teamLayout.HorizontalAlignment = Enum.HorizontalAlignment.Left
-	teamLayout.VerticalAlignment = Enum.VerticalAlignment.Center
+	local teamLayout = UI.list(teamList, 7)
+	teamLayout.HorizontalAlignment = Enum.HorizontalAlignment.Right
+	teamLayout.VerticalAlignment = Enum.VerticalAlignment.Top
 
-	-- Bottom-Left (Survivors ONLY): Own Rings + Stamina bar
-	survivorVitalPanel = UI.glitchPanel({
-		AnchorPoint = Vector2.new(0, 1),
-		Position = UDim2.new(0, 16, 1, -16),
-		Size = UDim2.fromOffset(236, 66),
+	-- 2. LEFT-MIDDLE: Auto-hiding crimson objectives (empty unless updated or [Tab] toggled)
+	objHolder = UI.apply(Instance.new("Frame"), {
+		AnchorPoint = Vector2.new(0, 0.5),
+		Position = UDim2.new(0, 24, 0.48, 0),
+		Size = UDim2.fromOffset(390, 56),
+		BackgroundTransparency = 1,
 		Parent = hudRoot,
-	}, Colors.Gold)
-	ownRingsLabel = UI.label({
-		Position = UDim2.fromOffset(12, 8),
-		Size = UDim2.new(1, -24, 0, 26),
-		Text = "O  10 RINGS",
+	})
+	objLine1 = UI.label({
+		Position = UDim2.fromOffset(0, 0),
+		Size = UDim2.new(1, 0, 0, 24),
+		Text = "[x] FIND THE SHRINE",
 		TextSize = 18,
 		Font = UI.FontMono,
-		TextColor3 = Colors.Gold,
+		TextColor3 = CRIMSON_TEXT,
+		TextStrokeColor3 = Color3.fromRGB(10, 2, 4),
+		TextStrokeTransparency = 1,
+		TextTransparency = 1,
 		TextXAlignment = Enum.TextXAlignment.Left,
-		Parent = survivorVitalPanel,
+		Parent = objHolder,
 	})
-	staminaBar, staminaFill = UI.bar({
-		Position = UDim2.fromOffset(12, 42),
-		Size = UDim2.new(1, -24, 0, 12),
-		Parent = survivorVitalPanel,
-	}, Colors.Stamina)
-
-	-- Bottom-Right: Minimalist Graphic Ability Dock (Adapts to Survivor / Killer)
-	abilityDock = UI.apply(Instance.new("Frame"), {
-		AnchorPoint = Vector2.new(1, 1),
-		Position = UDim2.new(1, -16, 1, -16),
-		Size = UDim2.fromOffset(250, 96),
-		BackgroundTransparency = 1,
-		Parent = hudRoot,
-	})
-
-	local slotRow = UI.apply(Instance.new("Frame"), {
-		AnchorPoint = Vector2.new(1, 1),
-		Position = UDim2.fromScale(1, 1),
-		Size = UDim2.fromOffset(232, 68),
-		BackgroundTransparency = 1,
-		Parent = abilityDock,
-	})
-	local slotLayout = UI.list(slotRow, 10, Enum.FillDirection.Horizontal)
-	slotLayout.HorizontalAlignment = Enum.HorizontalAlignment.Right
-
-	survivorSkillSlot = UI.cooldownSlot(slotRow, "F", "Skill", Colors.AccentCyan)
-	survivorSkillSlot.Root.Visible = false
-
-	survivorPassiveCard = UI.glitchPanel({
-		Size = UDim2.fromOffset(180, 52),
-		Visible = false,
-		Parent = slotRow,
-	}, Colors.Survivor)
-	survivorPassiveLabel = UI.label({
-		Position = UDim2.fromOffset(8, 6),
-		Size = UDim2.new(1, -16, 1, -12),
-		Text = "",
-		TextSize = 12,
-		TextWrapped = true,
+	objLine2 = UI.label({
+		Position = UDim2.fromOffset(0, 26),
+		Size = UDim2.new(1, 0, 0, 24),
+		Text = `[ ] AWAKEN THE SHRINE (0/{GameConfigs.Match.EmeraldsRequired})`,
+		TextSize = 18,
 		Font = UI.FontMono,
+		TextColor3 = CRIMSON_TEXT,
+		TextStrokeColor3 = Color3.fromRGB(10, 2, 4),
+		TextStrokeTransparency = 1,
+		TextTransparency = 1,
 		TextXAlignment = Enum.TextXAlignment.Left,
-		Parent = survivorPassiveCard,
+		Parent = objHolder,
 	})
 
-	killerPrimarySlot = UI.cooldownSlot(slotRow, "Q", "Ability 1", Colors.Killer)
-	killerPrimarySlot.Root.Visible = false
-	killerSecondarySlot = UI.cooldownSlot(slotRow, "R", "Ability 2", Colors.Killer)
-	killerSecondarySlot.Root.Visible = false
+	-- 3. BOTTOM-LEFT: Small pixel ring icon + modest "RINGS: 12" (NO BOX / NO FRAME!)
+	ringsHolder = UI.apply(Instance.new("Frame"), {
+		AnchorPoint = Vector2.new(0, 1),
+		Position = UDim2.new(0, 22, 1, -18),
+		Size = UDim2.fromOffset(210, 34),
+		BackgroundTransparency = 1,
+		Parent = hudRoot,
+	})
+	ringsIcon = makeAtlasIcon(ringsHolder, ICON.Ring, UDim2.fromOffset(30, 30), Color3.new(1, 1, 1))
+	ringsIcon.AnchorPoint = Vector2.new(0, 0.5)
+	ringsIcon.Position = UDim2.new(0, 0, 0.5, 0)
+	ringsLabel = UI.label({
+		Position = UDim2.fromOffset(38, 0),
+		Size = UDim2.new(1, -38, 1, 0),
+		Text = "RINGS: 10",
+		TextSize = 22,
+		Font = UI.FontMono,
+		TextColor3 = CRIMSON_TEXT,
+		TextStrokeColor3 = Color3.fromRGB(8, 2, 4),
+		TextStrokeTransparency = 0.25,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Parent = ringsHolder,
+	})
 
-	killerStealthBadge = UI.badge({
-		AnchorPoint = Vector2.new(1, 0),
-		Position = UDim2.new(1, 0, 0, 0),
-		Size = UDim2.fromOffset(104, 22),
-		Text = "STEALTH",
-		TextColor3 = Colors.Text,
-		Visible = false,
-		Parent = abilityDock,
-	}, Color3.fromRGB(90, 28, 130))
-
-	-- Showdown Super Form Bar & 3 Super Ability Slots (bottom center)
-	superBarPanel = UI.apply(Instance.new("Frame"), {
+	-- 4. BOTTOM-CENTER: Auto-fading ultra-thin crimson STM bar (NO BORDER / NO FRAME!)
+	stmHolder = UI.apply(Instance.new("Frame"), {
 		AnchorPoint = Vector2.new(0.5, 1),
-		Position = UDim2.new(0.5, 0, 1, -16),
-		Size = UDim2.fromOffset(380, 114),
+		Position = UDim2.new(0.5, 0, 1, -24),
+		Size = UDim2.fromOffset(296, 18),
+		BackgroundTransparency = 1,
+		Parent = hudRoot,
+	})
+	stmText = UI.label({
+		Position = UDim2.fromOffset(0, 0),
+		Size = UDim2.fromOffset(36, 18),
+		Text = "STM",
+		TextSize = 13,
+		Font = UI.FontMono,
+		TextColor3 = CRIMSON_TEXT,
+		TextStrokeColor3 = Color3.fromRGB(8, 2, 4),
+		TextStrokeTransparency = 1,
+		TextTransparency = 1,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Parent = stmHolder,
+	})
+	stmTrack = UI.apply(Instance.new("Frame"), {
+		AnchorPoint = Vector2.new(0, 0.5),
+		Position = UDim2.new(0, 42, 0.5, 0),
+		Size = UDim2.new(1, -42, 0, 6),
+		BackgroundColor3 = Color3.fromRGB(72, 14, 20),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		ClipsDescendants = true,
+		Parent = stmHolder,
+	})
+	UI.corner(stmTrack, 2)
+	stmFill = UI.apply(Instance.new("Frame"), {
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor3 = CRIMSON,
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		Parent = stmTrack,
+	})
+	UI.corner(stmFill, 2)
+
+	-- 5. BOTTOM-RIGHT: Delicate glowing crimson outline ability icons (NO HEAVY FRAMES!)
+	abilityRow = UI.apply(Instance.new("Frame"), {
+		AnchorPoint = Vector2.new(1, 1),
+		Position = UDim2.new(1, -18, 1, -14),
+		Size = UDim2.fromOffset(224, 86),
+		BackgroundTransparency = 1,
+		Parent = hudRoot,
+	})
+	local abLayout = UI.list(abilityRow, 10, Enum.FillDirection.Horizontal)
+	abLayout.HorizontalAlignment = Enum.HorizontalAlignment.Right
+	abLayout.VerticalAlignment = Enum.VerticalAlignment.Bottom
+
+	abilitySlot1 = createMinimalAbilitySlot(abilityRow, 1)
+	abilitySlot2 = createMinimalAbilitySlot(abilityRow, 2)
+	abilitySlot3 = createMinimalAbilitySlot(abilityRow, 3)
+
+	stealthWhisper = UI.label({
+		AnchorPoint = Vector2.new(1, 1),
+		Position = UDim2.new(1, -22, 1, -104),
+		Size = UDim2.fromOffset(140, 18),
+		Text = "◈ STEALTH",
+		TextSize = 12,
+		Font = UI.FontMono,
+		TextColor3 = Color3.fromRGB(186, 118, 255),
+		TextXAlignment = Enum.TextXAlignment.Right,
+		Visible = false,
+		Parent = hudRoot,
+	})
+
+	-- 6. Minimalist Showdown Super Rings Strip (bottom-center, zero box, zero clipping!)
+	superStrip = UI.apply(Instance.new("Frame"), {
+		AnchorPoint = Vector2.new(0.5, 1),
+		Position = UDim2.new(0.5, 0, 1, -22),
+		Size = UDim2.fromOffset(300, 28),
 		BackgroundTransparency = 1,
 		Visible = false,
 		Parent = hudRoot,
 	})
-	local _, sFill = UI.bar({ Position = UDim2.fromOffset(0, 0), Size = UDim2.new(1, 0, 0, 14), Parent = superBarPanel }, Colors.Gold)
-	superFill = sFill
-	superRingsLabel = UI.label({
-		Position = UDim2.fromOffset(0, 16),
-		Size = UDim2.new(1, 0, 0, 18),
+	superLabel = UI.label({
+		Position = UDim2.fromOffset(0, 0),
+		Size = UDim2.new(1, 0, 0, 16),
+		Text = "★ SUPER  60 / 60",
 		TextSize = 14,
 		Font = UI.FontMono,
-		TextColor3 = Colors.Gold,
-		Parent = superBarPanel,
+		TextColor3 = GOLD_SUPER,
+		TextStrokeColor3 = Color3.fromRGB(8, 4, 2),
+		TextStrokeTransparency = 0.2,
+		Parent = superStrip,
 	})
-	superAbilityDock = UI.apply(Instance.new("Frame"), {
-		Position = UDim2.fromOffset(0, 42),
-		Size = UDim2.new(1, 0, 0, 68),
+	local superTrack = UI.apply(Instance.new("Frame"), {
+		Position = UDim2.fromOffset(0, 20),
+		Size = UDim2.new(1, 0, 0, 6),
+		BackgroundColor3 = Color3.fromRGB(38, 24, 14),
+		BackgroundTransparency = 0.35,
+		BorderSizePixel = 0,
+		ClipsDescendants = true,
+		Parent = superStrip,
+	})
+	UI.corner(superTrack, 2)
+	superFill = UI.apply(Instance.new("Frame"), {
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor3 = GOLD_SUPER,
+		BorderSizePixel = 0,
+		Parent = superTrack,
+	})
+	UI.corner(superFill, 2)
+
+	-- 7. Minimalist 1v1 Duel Boss HP Line (top-center, ultra-thin crimson, zero heavy box)
+	duelStrip = UI.apply(Instance.new("Frame"), {
+		AnchorPoint = Vector2.new(0.5, 0),
+		Position = UDim2.new(0.5, 0, 0, 16),
+		Size = UDim2.fromOffset(340, 26),
 		BackgroundTransparency = 1,
 		Visible = false,
-		Parent = superBarPanel,
+		Parent = hudRoot,
 	})
-	UI.list(superAbilityDock, 10, Enum.FillDirection.Horizontal)
-	superHomingSlot = UI.cooldownSlot(superAbilityDock, "LMB", "Homing Strike", Colors.Gold)
-	superBurstSlot = UI.cooldownSlot(superAbilityDock, "Q", "Chaos Burst", Colors.Gold)
-	superDashSlot = UI.cooldownSlot(superAbilityDock, "E", "Aura Dash (-3)", Colors.Gold)
+	duelLabel = UI.label({
+		Position = UDim2.fromOffset(0, 0),
+		Size = UDim2.new(1, 0, 0, 16),
+		Text = "EXE  300 / 300",
+		TextSize = 13,
+		Font = UI.FontMono,
+		TextColor3 = CRIMSON_TEXT,
+		TextStrokeColor3 = Color3.fromRGB(8, 2, 4),
+		TextStrokeTransparency = 0.2,
+		Parent = duelStrip,
+	})
+	local duelTrack = UI.apply(Instance.new("Frame"), {
+		Position = UDim2.fromOffset(0, 19),
+		Size = UDim2.new(1, 0, 0, 5),
+		BackgroundColor3 = Color3.fromRGB(58, 12, 18),
+		BackgroundTransparency = 0.32,
+		BorderSizePixel = 0,
+		ClipsDescendants = true,
+		Parent = duelStrip,
+	})
+	UI.corner(duelTrack, 2)
+	duelFill = UI.apply(Instance.new("Frame"), {
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor3 = CRIMSON,
+		BorderSizePixel = 0,
+		Parent = duelTrack,
+	})
+	UI.corner(duelFill, 2)
 
 	-- Center intro countdown (only during 5s start)
 	introLabel = UI.label({
@@ -421,20 +687,21 @@ local function buildHUD()
 		Size = UDim2.fromOffset(500, 64),
 		TextSize = 44,
 		Font = UI.FontMono,
+		TextColor3 = CRIMSON_TEXT,
 		Visible = false,
 		Parent = hudRoot,
 	})
 
-	-- Toasts (top right, transient events only)
+	-- Toasts (top-left below TopBar, so they never overlap the top-right team icons)
 	toastList = UI.apply(Instance.new("Frame"), {
-		AnchorPoint = Vector2.new(1, 0),
-		Position = UDim2.new(1, -16, 0, 16),
-		Size = UDim2.fromOffset(380, 140),
+		AnchorPoint = Vector2.new(0, 0),
+		Position = UDim2.new(0, 22, 0, 68),
+		Size = UDim2.fromOffset(380, 120),
 		BackgroundTransparency = 1,
 		Parent = gui,
 	})
 	local toastLayout = UI.list(toastList, 2)
-	toastLayout.HorizontalAlignment = Enum.HorizontalAlignment.Right
+	toastLayout.HorizontalAlignment = Enum.HorizontalAlignment.Left
 
 	-- Signal Jam static flicker overlay
 	noiseOverlay = UI.apply(Instance.new("Frame"), {
@@ -463,7 +730,7 @@ local function buildHUD()
 			AnchorPoint = Vector2.new(0.5, 0.5),
 			Position = UDim2.new(0.5, math.cos(angle) * 88, 0.5, math.sin(angle) * 88),
 			Size = UDim2.fromOffset(112, 30),
-			BackgroundColor3 = Colors.Panel,
+			BackgroundColor3 = Color3.fromRGB(16, 8, 12),
 			BackgroundTransparency = 0.25,
 			Text = PING_LABELS[pingType] or pingType,
 			TextSize = 13,
@@ -472,85 +739,84 @@ local function buildHUD()
 			ZIndex = 31,
 			Parent = pingWheel,
 		})
-		UI.corner(option, 6)
-		UI.stroke(option, PING_COLORS[pingType] or Colors.BorderDim, 1.5, 0.35)
+		UI.corner(option, 4)
+		UI.stroke(option, PING_COLORS[pingType] or CRIMSON, 1.4, 0.25)
 		pingOptionLabels[pingType] = option
 	end
 end
 
 --------------------------------------------------------------------------------
--- DBD-Style Left Survivor Sidebar
+-- Top-Right Ultra-Compact Real-Avatar + Pixel-Icon Team Column (ZERO TEXT!)
 --------------------------------------------------------------------------------
 
-local function refreshCard(card: SurvivorCard)
-	local targetPlayer = Players:GetPlayerByUserId(card.UserId)
-	local stateColor = STATE_COLORS[card.State] or Colors.Text
-	local showChosen = not isKiller() and chosenUserId == card.UserId
+local function refreshTeamRow(row: TeamRow)
+	local showChosen = not isKiller() and chosenUserId == row.UserId
+	row.ChosenStar.Visible = showChosen
+	row.AvatarStroke.Color = if showChosen
+		then GOLD_SUPER
+		elseif row.State == "Eliminated" then Color3.fromRGB(70, 72, 80)
+		elseif row.State == "Cocooned" then Color3.fromRGB(185, 85, 255)
+		elseif row.State == "Injured" or row.State == "Downed" then CRIMSON
+		else Color3.fromRGB(155, 160, 172)
+	row.AvatarStroke.Thickness = if showChosen then 2.2 else 1.5
+	row.AvatarImage.ImageTransparency = if row.State == "Eliminated" then 0.52 else 0
 
-	card.ChosenStar.Visible = showChosen
-	card.AvatarStroke.Color = if showChosen then Colors.Chosen else stateColor
-	card.AvatarStroke.Thickness = if showChosen then 2.5 else 1.5
-	card.CardStroke.Color = if showChosen then Colors.Chosen else Colors.BorderDim
-	card.CardStroke.Transparency = if showChosen then 0.05 else 0.55
-
-	card.NameLabel.Text = nameOf(card.UserId)
-	card.NameLabel.TextColor3 = if showChosen then Colors.Chosen else Colors.Text
-
-	-- Health state + cocoon countdown
-	local stateText = card.State
-	if card.State == "Cocooned" and card.CocoonEndsAt > 0 then
-		local left = math.max(0, card.CocoonEndsAt - serverNow())
-		stateText = `COCOON {math.ceil(left)}s`
-		card.CocoonBarBg.Visible = true
-		local ratio = math.clamp(left / GameConfigs.Health.CocoonStageSeconds, 0, 1)
-		card.CocoonBarFill.Size = UDim2.fromScale(ratio, 1)
+	if row.State == "Healthy" then
+		setAtlasCell(row.StatusIcon, ICON.HeartFull)
+	elseif row.State == "Injured" then
+		setAtlasCell(row.StatusIcon, ICON.HeartCracked)
+	elseif row.State == "Downed" then
+		setAtlasCell(row.StatusIcon, ICON.HeartDowned)
+	elseif row.State == "Cocooned" then
+		setAtlasCell(row.StatusIcon, ICON.Cage)
+	elseif row.State == "Eliminated" then
+		setAtlasCell(row.StatusIcon, ICON.Skull)
+	elseif row.State == "Escaped" then
+		setAtlasCell(row.StatusIcon, ICON.Escaped)
 	else
-		card.CocoonBarBg.Visible = false
+		setAtlasCell(row.StatusIcon, ICON.HeartFull)
 	end
-	card.StateLabel.Text = string.upper(stateText)
-	card.StateLabel.TextColor3 = stateColor
 
-	-- Ring count (visible to BOTH Survivors and Killer)
-	local ringsVal = if targetPlayer then targetPlayer:GetAttribute("Rings") else 0
-	local ringCount = if type(ringsVal) == "number" then ringsVal else 0
-	if card.State == "Eliminated" or card.State == "Escaped" then
-		card.RingsLabel.Text = "-"
-		card.RingsLabel.TextColor3 = Colors.TextDim
+	-- Ultra-thin silent cocoon progress hair-line beneath the cage icon (zero text)
+	if row.State == "Cocooned" and row.CocoonEndsAt > 0 then
+		local left = math.max(0, row.CocoonEndsAt - serverNow())
+		local ratio = math.clamp(left / GameConfigs.Health.CocoonStageSeconds, 0, 1)
+		row.CocoonLineBg.Visible = true
+		row.CocoonLineFill.Size = UDim2.fromScale(ratio, 1)
 	else
-		card.RingsLabel.Text = `O {ringCount}`
-		card.RingsLabel.TextColor3 = if ringCount > 0 then Colors.Gold else Colors.Bad
+		row.CocoonLineBg.Visible = false
 	end
 end
 
 local function rebuildTeam()
-	for _, card in teamCards do
-		card.Root:Destroy()
+	for _, row in teamRows do
+		row.Root:Destroy()
 	end
-	table.clear(teamCards)
+	table.clear(teamRows)
 
 	for order, userId in survivorUserIds do
 		local target = Players:GetPlayerByUserId(userId)
 		local initialState = if target then tostring(target:GetAttribute("HealthState") or "Healthy") else "Healthy"
 
-		local root = UI.panel({
+		local root = UI.apply(Instance.new("Frame"), {
 			LayoutOrder = order,
-			Size = UDim2.new(1, 0, 0, 54),
-			BackgroundTransparency = 0.16,
+			Size = UDim2.fromOffset(78, 38),
+			BackgroundTransparency = 1,
 			Parent = teamList,
 		})
-		local cardStroke = UI.stroke(root, Colors.BorderDim, 1.5, 0.55)
 
-		-- DBD Portrait Box
+		-- Real Roblox Player Avatar in crisp dark pixel-framed square
 		local avatarFrame = UI.apply(Instance.new("Frame"), {
-			Position = UDim2.fromOffset(6, 5),
-			Size = UDim2.fromOffset(44, 44),
-			BackgroundColor3 = Colors.Background,
+			Position = UDim2.fromOffset(0, 1),
+			Size = UDim2.fromOffset(36, 36),
+			BackgroundColor3 = Color3.fromRGB(12, 12, 18),
+			BackgroundTransparency = 0.15,
 			BorderSizePixel = 0,
 			ClipsDescendants = true,
 			Parent = root,
 		})
-		UI.corner(avatarFrame, 5)
-		local avatarStroke = UI.stroke(avatarFrame, Colors.Good, 1.5)
+		UI.corner(avatarFrame, 3)
+		local avatarStroke = UI.stroke(avatarFrame, Color3.fromRGB(155, 160, 172), 1.5, 0.15)
 
 		local avatarImg = UI.apply(Instance.new("ImageLabel"), {
 			Size = UDim2.fromScale(1, 1),
@@ -560,75 +826,47 @@ local function rebuildTeam()
 		})
 		loadThumbnailAsync(userId, avatarImg)
 
-		-- Golden Star Badge on icon corner (ONLY visible to Survivors for the Chosen!)
-		local chosenStar = UI.badge({
-			Position = UDim2.fromOffset(2, 2),
-			Size = UDim2.fromOffset(18, 18),
-			Text = "★",
-			TextSize = 13,
-			TextColor3 = Colors.Background,
-			Visible = false,
-			ZIndex = 4,
-			Parent = avatarFrame,
-		}, Colors.Chosen)
+		-- Tiny golden pixel star ONLY for alive Survivors when this player is Chosen (zero text!)
+		local chosenStar = makeAtlasIcon(avatarFrame, ICON.ChosenStar, UDim2.fromOffset(14, 14), Color3.new(1, 1, 1))
+		chosenStar.Position = UDim2.fromOffset(1, 1)
+		chosenStar.Visible = false
+		chosenStar.ZIndex = 4
 
-		local nameLabel = UI.label({
-			Position = UDim2.fromOffset(58, 6),
-			Size = UDim2.new(1, -114, 0, 18),
-			Text = nameOf(userId),
-			TextSize = 14,
-			TextTruncate = Enum.TextTruncate.AtEnd,
-			TextXAlignment = Enum.TextXAlignment.Left,
-			Parent = root,
-		})
+		-- Crisp 32x32 pixel status symbol right beside the avatar (Heart / Cracked / Cage / Skull)
+		local statusIcon = makeAtlasIcon(root, ICON.HeartFull, UDim2.fromOffset(32, 32), Color3.new(1, 1, 1))
+		statusIcon.Position = UDim2.fromOffset(44, 3)
 
-		local stateLabel = UI.label({
-			Position = UDim2.fromOffset(58, 25),
-			Size = UDim2.new(1, -114, 0, 16),
-			Text = "HEALTHY",
-			TextSize = 11,
-			Font = UI.FontMono,
-			TextXAlignment = Enum.TextXAlignment.Left,
-			Parent = root,
-		})
-
-		local ringsLabel = UI.label({
-			AnchorPoint = Vector2.new(1, 0.5),
-			Position = UDim2.new(1, -8, 0.5, 0),
-			Size = UDim2.fromOffset(46, 24),
-			Text = "O 10",
-			TextSize = 14,
-			Font = UI.FontMono,
-			TextColor3 = Colors.Gold,
-			TextXAlignment = Enum.TextXAlignment.Right,
-			Parent = root,
-		})
-
-		local cocoonBg, cocoonFill = UI.bar({
-			Position = UDim2.fromOffset(58, 44),
-			Size = UDim2.new(1, -66, 0, 5),
+		-- Silent 3px cocoon decay line right below the cage icon
+		local cBg = UI.apply(Instance.new("Frame"), {
+			Position = UDim2.fromOffset(44, 35),
+			Size = UDim2.fromOffset(32, 3),
+			BackgroundColor3 = Color3.fromRGB(28, 12, 38),
+			BorderSizePixel = 0,
 			Visible = false,
 			Parent = root,
-		}, STATE_COLORS.Cocooned)
+		})
+		local cFill = UI.apply(Instance.new("Frame"), {
+			Size = UDim2.fromScale(1, 1),
+			BackgroundColor3 = Color3.fromRGB(190, 82, 255),
+			BorderSizePixel = 0,
+			Parent = cBg,
+		})
 
-		local card: SurvivorCard = {
+		local row: TeamRow = {
 			UserId = userId,
 			Root = root,
-			CardStroke = cardStroke,
 			AvatarFrame = avatarFrame,
 			AvatarStroke = avatarStroke,
 			AvatarImage = avatarImg,
 			ChosenStar = chosenStar,
-			NameLabel = nameLabel,
-			StateLabel = stateLabel,
-			RingsLabel = ringsLabel,
-			CocoonBarBg = cocoonBg,
-			CocoonBarFill = cocoonFill,
+			StatusIcon = statusIcon,
+			CocoonLineBg = cBg,
+			CocoonLineFill = cFill,
 			State = initialState,
 			CocoonEndsAt = 0,
 		}
-		teamCards[userId] = card
-		refreshCard(card)
+		teamRows[userId] = row
+		refreshTeamRow(row)
 	end
 end
 
@@ -708,8 +946,8 @@ local function setChosen(userId: number?)
 		end
 	end
 
-	for _, card in teamCards do
-		refreshCard(card)
+	for _, row in teamRows do
+		refreshTeamRow(row)
 	end
 end
 
@@ -890,7 +1128,6 @@ local function clearClassAuras()
 	clearCocoonAuras()
 end
 
--- DBD-style Void Cocoon aura through walls (Survivors ONLY; suppressed during Signal Jam)
 local function updateCocoonAuras()
 	if not inMatch() or isKiller() or matchState == "Ended" then
 		clearCocoonAuras()
@@ -972,7 +1209,6 @@ local function updateClassAuras()
 
 	local survivorClass = player:GetAttribute("SurvivorClass")
 
-	-- Scanner passive: detect uncompleted altars
 	if survivorClass == "Scanner" and matchState == "InProgress" then
 		local myChar = player.Character
 		local myRoot = if myChar then myChar:FindFirstChild("HumanoidRootPart") else nil
@@ -992,9 +1228,9 @@ local function updateClassAuras()
 							scannerHighlights[altar] = UI.apply(Instance.new("Highlight"), {
 								Name = "ScannerAltarAura",
 								Adornee = altar,
-								FillColor = Colors.Emerald,
+								FillColor = CRIMSON,
 								FillTransparency = 0.72,
-								OutlineColor = Colors.Emerald,
+								OutlineColor = CRIMSON,
 								DepthMode = Enum.HighlightDepthMode.AlwaysOnTop,
 								Parent = altar,
 							})
@@ -1016,7 +1252,6 @@ local function updateClassAuras()
 		end
 	end
 
-	-- Controller passive: permanent Aura Link to the Chosen (Survivors only)
 	if survivorClass == "Controller" and chosenUserId ~= nil and chosenUserId ~= player.UserId then
 		local chosenPlayer = Players:GetPlayerByUserId(chosenUserId)
 		local chosenChar = if chosenPlayer then chosenPlayer.Character else nil
@@ -1127,7 +1362,7 @@ local function showResults(results: { [string]: unknown })
 end
 
 --------------------------------------------------------------------------------
--- State Updates & Per-Frame Sync
+-- State Updates & Per-Frame Minimalist Sync
 --------------------------------------------------------------------------------
 
 local function resetMatchView()
@@ -1135,22 +1370,19 @@ local function resetMatchView()
 	scenario = nil
 	superMaxRings = 0
 	duelMaxHP = 0
+	stmAlpha = 0
+	objAlpha = 0
+	objRevealUntil = 0
+	objPinned = false
 	setChosen(nil)
 	clearClassAuras()
 	survivorUserIds = {}
 	rebuildTeam()
 end
 
-local function updateEmeralds()
-	for index, icon in emeraldIcons do
-		icon.Visible = index <= emeraldsRequired
-		icon.BackgroundColor3 = if index <= emeraldsRestored then Colors.Emerald else Color3.fromRGB(28, 34, 34)
-	end
-	altarCountLabel.Text = `ALTARS {emeraldsRestored} / {emeraldsRequired}`
-	altarCountLabel.TextColor3 = if emeraldsRestored >= emeraldsRequired then Colors.Emerald else Colors.TextDim
-end
-
 local function onMatchState(payload: { [string]: any })
+	local prevState = matchState
+	local prevRestored = emeraldsRestored
 	local newState = tostring(payload.State)
 	local firstPayload = matchState == "None" or matchState == "Ended"
 	matchState = newState
@@ -1177,8 +1409,10 @@ local function onMatchState(payload: { [string]: any })
 	end
 
 	local newScenario = payload.Scenario
+	local scenarioChanged = false
 	if type(newScenario) == "string" and newScenario ~= scenario then
 		scenario = newScenario
+		scenarioChanged = true
 		if newScenario == "Evacuation" then
 			UI.flash(
 				gui,
@@ -1187,17 +1421,24 @@ local function onMatchState(payload: { [string]: any })
 				3.5
 			)
 		elseif newScenario == "Duel" then
-			UI.flash(gui, "FINAL DUEL — PORTALS LOCKED", Colors.Killer, 3.5)
+			UI.flash(gui, "FINAL DUEL — PORTALS LOCKED", CRIMSON, 3.5)
+		end
+	end
+
+	refreshObjectiveText()
+	if firstPayload or newState ~= prevState or emeraldsRestored ~= prevRestored or scenarioChanged then
+		if newState == "InProgress" or newState == "Showdown" then
+			revealObjectives(4.8)
 		end
 	end
 
 	if newState == "Ended" then
-		superBarPanel.Visible = false
-		duelPanel.Visible = false
+		superStrip.Visible = false
+		duelStrip.Visible = false
 	end
 end
 
-local function updateFrame()
+local function updateFrame(dt: number)
 	local visible = inMatch()
 	hudRoot.Visible = visible
 	if not visible then
@@ -1206,7 +1447,7 @@ local function updateFrame()
 		return
 	end
 
-	-- Intro countdown
+	local clock = os.clock()
 	local introLeft = introEndsAt - serverNow()
 	introLabel.Visible = introLeft > 0
 	if introLeft > 0 then
@@ -1216,133 +1457,173 @@ local function updateFrame()
 	local killerRole = isKiller()
 	local isSuper = player:GetAttribute("IsSuper") == true
 
-	-- Left DBD Survivor Cards: keep rings + cocoon timers fresh for BOTH roles
-	for _, card in teamCards do
-		refreshCard(card)
+	-- 1. Top-Right Team Icons (real Roblox avatars + zero-text pixel icons)
+	for _, row in teamRows do
+		refreshTeamRow(row)
 	end
 
-	-- Bottom-Left Vitals (Survivors ONLY) & Bottom-Right Ability Slots
-	if killerRole then
-		survivorVitalPanel.Visible = false
-		survivorSkillSlot.Root.Visible = false
-		survivorPassiveCard.Visible = false
+	-- 2. Left-Middle Auto-Hiding Objectives (smooth alpha fade; empty when idle)
+	local wantObj = objPinned or (clock < objRevealUntil)
+	local targetObj = if wantObj then 1 else 0
+	objAlpha += (targetObj - objAlpha) * math.min(1, dt * (if wantObj then 7 else 2.6))
+	if objAlpha < 0.01 then
+		objAlpha = 0
+		objHolder.Visible = false
+	else
+		objHolder.Visible = true
+		local tTrans = 1 - objAlpha
+		local sTrans = 0.22 + 0.78 * tTrans
+		objLine1.TextTransparency = tTrans
+		objLine1.TextStrokeTransparency = sTrans
+		objLine2.TextTransparency = tTrans
+		objLine2.TextStrokeTransparency = sTrans
+	end
 
+	-- 3. Bottom-Left Rings & Bottom-Center Auto-Fading STM Bar
+	local showSuperStrip = superMaxRings > 0 and matchState == "Showdown"
+	local showSurvivorVitals = (not killerRole) and (not isSuper)
+	ringsHolder.Visible = showSurvivorVitals
+	if showSurvivorVitals then
+		local ringsVal = player:GetAttribute("Rings")
+		local ringCount = if type(ringsVal) == "number" then ringsVal else 0
+		ringsLabel.Text = `RINGS: {ringCount}`
+		ringsLabel.TextColor3 = if ringCount > 0 then CRIMSON_TEXT else Color3.fromRGB(165, 42, 48)
+		ringsIcon.ImageTransparency = if ringCount > 0 then 0 else 0.45
+
+		local stamina, maxStamina = MovementController.GetStamina()
+		local exhausted = MovementController.IsExhausted()
+		local isUsingStm = MovementController.IsSprinting() or stamina < (maxStamina - 0.5) or exhausted
+		local wantStm = if isUsingStm and not showSuperStrip then 1 else 0
+		stmAlpha += (wantStm - stmAlpha) * math.min(1, dt * (if wantStm > 0 then 9 else 3.2))
+		stmFill.Size = UDim2.fromScale(math.clamp(stamina / maxStamina, 0, 1), 1)
+		stmFill.BackgroundColor3 = if exhausted then Color3.fromRGB(150, 22, 32) else CRIMSON
+	else
+		stmAlpha += (0 - stmAlpha) * math.min(1, dt * 6)
+	end
+
+	if stmAlpha < 0.01 then
+		stmAlpha = 0
+		stmHolder.Visible = false
+	else
+		stmHolder.Visible = true
+		stmText.TextTransparency = 1 - stmAlpha
+		stmText.TextStrokeTransparency = 0.25 + 0.75 * (1 - stmAlpha)
+		stmTrack.BackgroundTransparency = 1 - (stmAlpha * 0.55)
+		stmFill.BackgroundTransparency = 1 - stmAlpha
+	end
+
+	-- 4. Bottom-Right Delicate Glowing Crimson Ability Icons
+	abilitySlot1.Root.Visible = false
+	abilitySlot2.Root.Visible = false
+	abilitySlot3.Root.Visible = false
+	stealthWhisper.Visible = false
+
+	if killerRole then
 		local killerId = tostring(player:GetAttribute("KillerId") or "")
 		local pair = GameConfigs.KillerAbilities[killerId]
 		if pair ~= nil then
-			killerPrimarySlot.Root.Visible = true
-			killerSecondarySlot.Root.Visible = true
-			killerPrimarySlot.SetCooldown(
+			local ic1 = killerIconFor(killerId, "Primary")
+			local ic2 = killerIconFor(killerId, "Secondary")
+			abilitySlot1.SetState(
 				MovementController.GetAbilityCooldownRemaining("Primary"),
 				pair.Primary.CooldownSeconds,
 				pair.Primary.DisplayName,
-				Colors.Killer
+				"Q",
+				ic1[1], ic1[2],
+				CRIMSON
 			)
-			killerSecondarySlot.SetCooldown(
+			abilitySlot2.SetState(
 				MovementController.GetAbilityCooldownRemaining("Secondary"),
 				pair.Secondary.CooldownSeconds,
 				pair.Secondary.DisplayName,
-				Colors.Killer
+				"R",
+				ic2[1], ic2[2],
+				CRIMSON
 			)
-		else
-			killerPrimarySlot.Root.Visible = false
-			killerSecondarySlot.Root.Visible = false
 		end
-		killerStealthBadge.Visible = player:GetAttribute("KillerStealth") == true
+		stealthWhisper.Visible = player:GetAttribute("KillerStealth") == true
+	elseif isSuper then
+		abilitySlot1.SetState(
+			MovementController.GetSuperCooldownRemaining("HomingStrike"),
+			GameConfigs.Super.HomingStrikeCooldownSeconds,
+			"HOMING",
+			"LMB",
+			ICON.Speedo[1], ICON.Speedo[2],
+			GOLD_SUPER
+		)
+		abilitySlot2.SetState(
+			MovementController.GetSuperCooldownRemaining("ChaosBurst"),
+			GameConfigs.Super.ChaosBurstCooldownSeconds,
+			"BURST",
+			"Q",
+			ICON.Burst[1], ICON.Burst[2],
+			GOLD_SUPER
+		)
+		abilitySlot3.SetState(
+			MovementController.GetSuperCooldownRemaining("AuraDash"),
+			GameConfigs.Super.AuraDashCooldownSeconds,
+			"DASH",
+			"E",
+			ICON.Dash[1], ICON.Dash[2],
+			GOLD_SUPER
+		)
 	else
-		killerPrimarySlot.Root.Visible = false
-		killerSecondarySlot.Root.Visible = false
-		killerStealthBadge.Visible = false
-
-		-- Own Rings + Stamina (hidden only when Super takes over bottom-center)
-		survivorVitalPanel.Visible = not isSuper
-		if not isSuper then
-			local ringsVal = player:GetAttribute("Rings")
-			local ringCount = if type(ringsVal) == "number" then ringsVal else 0
-			ownRingsLabel.Text = `O  {ringCount} RINGS`
-			ownRingsLabel.TextColor3 = if ringCount > 0 then Colors.Gold else Colors.Bad
-
-			local stamina, maxStamina = MovementController.GetStamina()
-			staminaFill.Size = UDim2.fromScale(stamina / maxStamina, 1)
-			staminaFill.BackgroundColor3 = if MovementController.IsExhausted() then Colors.Bad else Colors.Stamina
+		local className = tostring(player:GetAttribute("SurvivorClass") or "")
+		if className == "Stunner" then
+			local spec = GameConfigs.ClassAbilities.Stunner
+			abilitySlot1.SetState(
+				MovementController.GetAbilityCooldownRemaining("Class"),
+				spec.CooldownSeconds,
+				"BASH",
+				"F",
+				ICON.Bolt[1], ICON.Bolt[2],
+				CRIMSON
+			)
+		elseif className == "Controller" then
+			local spec = GameConfigs.ClassAbilities.Controller
+			abilitySlot1.SetState(
+				MovementController.GetAbilityCooldownRemaining("Class"),
+				spec.CooldownSeconds,
+				"PSYCHIC",
+				"F",
+				ICON.Eye[1], ICON.Eye[2],
+				CRIMSON
+			)
+		elseif className == "Scanner" then
+			abilitySlot1.SetState(0, 1, "SCANNER", "PSV", ICON.Eye[1], ICON.Eye[2], CRIMSON)
+		elseif className == "Runner" then
+			abilitySlot1.SetState(0, 1, "RUNNER", "PSV", ICON.Speedo[1], ICON.Speedo[2], CRIMSON)
 		end
-
-		-- Class Ability Slot (normal survivor phase)
-		if isSuper then
-			survivorSkillSlot.Root.Visible = false
-			survivorPassiveCard.Visible = false
-		else
-			local className = tostring(player:GetAttribute("SurvivorClass") or "")
-			if className == "Stunner" or className == "Controller" then
-				local spec = if className == "Stunner"
-					then GameConfigs.ClassAbilities.Stunner
-					else GameConfigs.ClassAbilities.Controller
-				survivorSkillSlot.Root.Visible = true
-				survivorPassiveCard.Visible = false
-				survivorSkillSlot.SetCooldown(
-					MovementController.GetAbilityCooldownRemaining("Class"),
-					spec.CooldownSeconds,
-					spec.DisplayName,
-					if className == "Stunner" then Colors.Gold else Colors.AccentCyan
-				)
-			elseif className == "Scanner" or className == "Runner" then
-				survivorSkillSlot.Root.Visible = false
-				survivorPassiveCard.Visible = true
-				survivorPassiveLabel.Text = if className == "Scanner"
-					then "SCANNER PASSIVE\nAltar Aura & Fast Solo"
-					else "RUNNER PASSIVE\nFast Stamina & Vault"
-				survivorPassiveLabel.TextColor3 = if className == "Scanner" then Colors.Emerald else Colors.Survivor
-			else
-				survivorSkillSlot.Root.Visible = false
-				survivorPassiveCard.Visible = false
-			end
-		end
+		-- Team Ping icon always available to Survivors on [G]
+		abilitySlot2.SetState(0, 1, "PING", "G", ICON.Ping[1], ICON.Ping[2], CRIMSON)
 	end
 
-	-- Showdown Super Form panel
-	if superMaxRings > 0 and matchState == "Showdown" then
-		superBarPanel.Visible = true
-		superFill.Size = UDim2.fromScale(math.clamp(superRings / superMaxRings, 0, 1), 1)
-		superRingsLabel.Text = `SUPER RINGS  {superRings} / {superMaxRings}`
-		superAbilityDock.Visible = isSuper
-		if isSuper then
-			superHomingSlot.SetCooldown(
-				MovementController.GetSuperCooldownRemaining("HomingStrike"),
-				GameConfigs.Super.HomingStrikeCooldownSeconds,
-				"Homing Strike",
-				Colors.Gold
-			)
-			superBurstSlot.SetCooldown(
-				MovementController.GetSuperCooldownRemaining("ChaosBurst"),
-				GameConfigs.Super.ChaosBurstCooldownSeconds,
-				"Chaos Burst",
-				Colors.Gold
-			)
-			superDashSlot.SetCooldown(
-				MovementController.GetSuperCooldownRemaining("AuraDash"),
-				GameConfigs.Super.AuraDashCooldownSeconds,
-				`Aura Dash (-{GameConfigs.Super.AuraDashRingCost})`,
-				Colors.Gold
-			)
-		end
+	-- 5. Minimalist Showdown Super Rings Strip & 1v1 Duel Boss Bar
+	if showSuperStrip then
+		superStrip.Visible = true
+		local ratio = math.clamp(superRings / superMaxRings, 0, 1)
+		superFill.Size = UDim2.fromScale(ratio, 1)
+		local lowRings = superRings <= 15
+		local col = if lowRings then CRIMSON else GOLD_SUPER
+		superFill.BackgroundColor3 = col
+		superLabel.TextColor3 = col
+		superLabel.Text = `★ SUPER  {superRings} / {superMaxRings}`
 	else
-		superBarPanel.Visible = false
+		superStrip.Visible = false
 	end
 
-	-- 1v1 Duel HP bar
 	if duelMaxHP > 0 and scenario == "Duel" and matchState ~= "Ended" then
-		duelPanel.Visible = true
+		duelStrip.Visible = true
 		duelFill.Size = UDim2.fromScale(math.clamp(duelHP / duelMaxHP, 0, 1), 1)
 		duelLabel.Text = `EXE  {math.ceil(duelHP)} / {duelMaxHP}`
 	else
-		duelPanel.Visible = false
+		duelStrip.Visible = false
 	end
 
-	-- Class Auras (Scanner altars & Controller Chosen link) & DBD Void Cocoon rescue auras
+	-- 6. Class Auras, Void Cocoon Auras & Signal Jam flicker
 	updateClassAuras()
 	updateCocoonAuras()
 
-	-- Signal Jam HUD jitter (honors Settings ReduceGlitch)
 	local noise = workspace:GetAttribute("MatchEvent_HUDNoiseIntensity")
 	local intensity = if type(noise) == "number" then noise else 0
 	if intensity > 0 and not SettingsController.GetBool("ReduceGlitch", false) then
@@ -1354,7 +1635,6 @@ local function updateFrame()
 		noiseOverlay.BackgroundTransparency = 1
 	end
 
-	-- Ping wheel highlight
 	if pingWheelOpen then
 		local selected = selectedPing()
 		for pingType, option in pingOptionLabels do
@@ -1372,22 +1652,26 @@ function HUDController.Start()
 		return
 	end
 	started = true
+	-- Disable default CoreGui PlayerList so it never overlaps top-right team icons or swallows [Tab]
+	pcall(function()
+		StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.PlayerList, false)
+	end)
 	buildHUD()
-	updateEmeralds()
+	refreshObjectiveText()
 
 	local events = Remotes.Events
 
 	events.MatchStateChanged.OnClientEvent:Connect(function(payload: unknown)
 		if type(payload) == "table" then
 			onMatchState(payload :: { [string]: any })
-			updateEmeralds()
 		end
 	end)
 
 	events.AltarProgress.OnClientEvent:Connect(function(_altarId: unknown, _progress: unknown, restored: unknown)
-		if type(restored) == "number" then
+		if type(restored) == "number" and restored ~= emeraldsRestored then
 			emeraldsRestored = restored
-			updateEmeralds()
+			refreshObjectiveText()
+			revealObjectives(4.8)
 		end
 	end)
 
@@ -1400,13 +1684,13 @@ function HUDController.Start()
 		if type(userId) ~= "number" or type(state) ~= "string" then
 			return
 		end
-		local card = teamCards[userId]
-		if card ~= nil then
-			card.State = state
+		local row = teamRows[userId]
+		if row ~= nil then
+			row.State = state
 			if state ~= "Cocooned" then
-				card.CocoonEndsAt = 0
+				row.CocoonEndsAt = 0
 			end
-			refreshCard(card)
+			refreshTeamRow(row)
 		end
 		if userId == player.UserId and state == "Eliminated" then
 			UI.flash(gui, "ELIMINATED", Colors.Bad, 3)
@@ -1419,11 +1703,11 @@ function HUDController.Start()
 		if type(userId) ~= "number" then
 			return
 		end
-		local card = teamCards[userId]
-		if card ~= nil then
-			card.State = "Cocooned"
-			card.CocoonEndsAt = if type(endsAt) == "number" then endsAt else 0
-			refreshCard(card)
+		local row = teamRows[userId]
+		if row ~= nil then
+			row.State = "Cocooned"
+			row.CocoonEndsAt = if type(endsAt) == "number" then endsAt else 0
+			refreshTeamRow(row)
 		end
 	end)
 
@@ -1441,9 +1725,8 @@ function HUDController.Start()
 		end
 	end)
 
-	-- Transient banner when a dynamic event triggers (minimalist: no persistent clock on HUD)
 	events.MatchEventTriggered.OnClientEvent:Connect(function(eventId: unknown)
-		UI.flash(gui, string.upper(eventName(eventId)), Colors.Gold, 3, 0.2)
+		UI.flash(gui, string.upper(eventName(eventId)), CRIMSON_TEXT, 3, 0.2)
 	end)
 
 	events.PingBroadcast.OnClientEvent:Connect(function(fromUserId: unknown, pingType: unknown, position: unknown)
@@ -1479,11 +1762,22 @@ function HUDController.Start()
 	player:GetAttributeChangedSignal("InMatch"):Connect(function()
 		if not inMatch() then
 			resetMatchView()
+		else
+			refreshObjectiveText()
+			revealObjectives(4.8)
 		end
 	end)
 
 	UserInputService.InputBegan:Connect(function(input: InputObject, gameProcessed: boolean)
-		if not gameProcessed and input.KeyCode == Enum.KeyCode.G then
+		if (input.KeyCode == Enum.KeyCode.Tab or (not gameProcessed and input.KeyCode == Enum.KeyCode.J)) and inMatch() then
+			objPinned = not objPinned
+			refreshObjectiveText()
+			return
+		end
+		if gameProcessed then
+			return
+		end
+		if input.KeyCode == Enum.KeyCode.G then
 			openPingWheel()
 		end
 	end)

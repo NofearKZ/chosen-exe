@@ -19,6 +19,7 @@ local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local GameConfigs = require(ReplicatedStorage.Shared.Configs.GameConfigs)
+local WorldMoods = require(ReplicatedStorage.Shared.Configs.WorldMoods)
 local Remotes = require(ReplicatedStorage.Shared.Remotes)
 
 local ImpactTracker = require(script.Parent.ImpactTracker)
@@ -274,6 +275,25 @@ local function runMatch(info: MatchInfo)
 	local timer = MatchTimer.new(GameConfigs.Match.TimeLimitSeconds, getRecipients)
 	local showdown: ShowdownCombat.ShowdownCombat? = nil
 
+	-- World mood: the arena slides from Day toward Corrupted with match time and restored
+	-- emeralds (whichever is further along), and goes fully Corrupted in the Showdown.
+	local function publishCorruption(elapsedSeconds: number)
+		local value
+		if state == "Showdown" then
+			value = 1
+		else
+			local byTime = elapsedSeconds / GameConfigs.Match.TimeLimitSeconds
+			local byEmeralds = emeraldsRestored / GameConfigs.Match.EmeraldsRequired
+			value = math.clamp(math.max(byTime, byEmeralds), 0, 1) * WorldMoods.MaxProgressCorruption
+		end
+		value = math.floor(value * 1000 + 0.5) / 1000
+		if workspace:GetAttribute(WorldMoods.CorruptionAttribute) ~= value then
+			workspace:SetAttribute(WorldMoods.CorruptionAttribute, value)
+		end
+	end
+	local lastElapsed = 0
+	publishCorruption(0)
+
 	local function broadcastVFX(effectType: string, position: Vector3, extra: any?)
 		for _, recipient in getRecipients() do
 			Remotes.Events.GameVFX:FireClient(recipient, effectType, position, extra)
@@ -483,6 +503,7 @@ local function runMatch(info: MatchInfo)
 		handicap:Destroy()
 		events:Destroy()
 		timer:Destroy()
+		workspace:SetAttribute(WorldMoods.CorruptionAttribute, 0)
 
 		for _, player in participants do
 			if player.Parent ~= nil then
@@ -728,6 +749,7 @@ local function runMatch(info: MatchInfo)
 	end)
 	altars.AltarCompleted:Connect(function(_altarId: string, restored: number)
 		emeraldsRestored = restored
+		publishCorruption(lastElapsed)
 		broadcastState()
 		broadcastVFX("AltarCompleted", Vector3.zero)
 		if restored >= GameConfigs.Match.EmeraldsRequired and state == "InProgress" then
@@ -736,6 +758,8 @@ local function runMatch(info: MatchInfo)
 	end)
 
 	timer.Tick:Connect(function(elapsed: number)
+		lastElapsed = elapsed
+		publishCorruption(elapsed)
 		events:Update(elapsed)
 		local killerRoot = if killer then getRoot(killer) else nil
 		local positions: { [Player]: Vector3 } = {}
@@ -780,6 +804,7 @@ local function runMatch(info: MatchInfo)
 		end
 		state = "Showdown"
 		altars:Stop()
+		publishCorruption(lastElapsed)
 		broadcastState({ Scenario = "Evacuation" })
 
 		-- The Chosen may be mid-reassignment: wait briefly.
@@ -818,20 +843,37 @@ local function runMatch(info: MatchInfo)
 		newShowdown.SurvivorEscaped:Connect(function(player: Player, wasSuper: boolean)
 			if wasSuper then
 				impact:RecordSuperEscape(player)
+				broadcastState({ SuperActive = false })
 			end
+		end)
+		newShowdown.SuperReverted:Connect(function(_player: Player)
+			broadcastState({ SuperActive = false })
 		end)
 		newShowdown.DuelFinished:Connect(function(winner: ShowdownCombat.DuelWinner)
 			endMatch("Duel", if winner == "Survivors" then "Survivors" else "Killer")
 		end)
 
 		newShowdown:Start(current)
-		if current ~= nil then
-			local superRoot = getRoot(current)
+		local superPlayer = newShowdown:GetSuper()
+		if superPlayer ~= nil then
+			local superRoot = getRoot(superPlayer)
 			if superRoot ~= nil then
 				broadcastVFX("SuperTransform", superRoot.Position)
 			end
 		end
-		broadcastState({ SuperUserId = if current then current.UserId else 0 })
+		local superStyleId = if superPlayer ~= nil then (styleOf[superPlayer] or "") else ""
+		local superStyle = if superStyleId ~= "" then GameConfigs.Styles[superStyleId] else nil
+		local superHeroId = if superPlayer ~= nil
+			then (heroOf[superPlayer] or (if superStyle ~= nil then superStyle.Hero else ""))
+			else ""
+		local superRarity = if superStyle ~= nil then superStyle.Rarity else ""
+		broadcastState({
+			SuperActive = superPlayer ~= nil,
+			SuperUserId = if superPlayer ~= nil then superPlayer.UserId else 0,
+			SuperStyleId = superStyleId,
+			SuperHeroId = superHeroId,
+			SuperRarity = superRarity,
+		})
 	end
 
 	----------------------------------------------------------------------------

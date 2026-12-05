@@ -6,6 +6,7 @@
 	  Setting_MusicVolume   (0..1, default 0.7)
 	  Setting_SFXVolume     (0..1, default 0.85)
 	  Setting_TerrorVolume  (0..1, default 0.85)
+	  Setting_ShakeStrength (0..1, default 1.0)
 	  Setting_ReduceGlitch  (boolean, default false)
 	  Setting_LowVFX        (boolean, default false)
 ]]
@@ -162,6 +163,7 @@ function SettingsController.Start()
 	setDefault("Setting_MusicVolume", 0.7)
 	setDefault("Setting_SFXVolume", 0.85)
 	setDefault("Setting_TerrorVolume", 0.85)
+	setDefault("Setting_ShakeStrength", 1.0)
 	setDefault("Setting_ReduceGlitch", false)
 	setDefault("Setting_LowVFX", false)
 
@@ -194,7 +196,7 @@ function SettingsController.Start()
 	modal = UI.glitchPanel({
 		AnchorPoint = Vector2.new(0.5, 0.5),
 		Position = UDim2.fromScale(0.5, 0.5),
-		Size = UDim2.fromOffset(440, 355),
+		Size = UDim2.fromOffset(440, 408),
 		BackgroundTransparency = 0.04,
 		Visible = false,
 		ZIndex = 36,
@@ -237,8 +239,9 @@ function SettingsController.Start()
 	makeStepRow(body, 1, "Music Volume", "MusicVolume")
 	makeStepRow(body, 2, "SFX Volume", "SFXVolume")
 	makeStepRow(body, 3, "Terror Heartbeat", "TerrorVolume")
-	makeToggleRow(body, 4, "Reduce Glitch Flashes", "ReduceGlitch")
-	makeToggleRow(body, 5, "Low VFX Mode", "LowVFX")
+	makeStepRow(body, 4, "Camera Shake", "ShakeStrength")
+	makeToggleRow(body, 5, "Reduce Glitch Flashes", "ReduceGlitch")
+	makeToggleRow(body, 6, "Low VFX Mode", "LowVFX")
 end
 
 return SettingsController

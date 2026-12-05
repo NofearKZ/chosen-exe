@@ -106,13 +106,22 @@ local function swapCharacterToFolderModel(player: Player, folderName: string, mo
 		morph:Destroy()
 		return nil
 	end
+	local savedHipHeight = humanoid.HipHeight
+	humanoid.AutomaticScalingEnabled = false
 	if morph.PrimaryPart == nil then
 		morph.PrimaryPart = root
 	end
 	for _, descendant in morph:GetDescendants() do
 		if descendant:IsA("BasePart") then
 			descendant.Anchored = false
+			if descendant.Name == "Detail" then
+				descendant.CanCollide = false
+				descendant.Massless = true
+			end
 		end
+	end
+	if morph:FindFirstChildOfClass("Motor6D", true) == nil then
+		humanoid:BuildRigFromAttachments()
 	end
 
 	local oldCharacter = player.Character
@@ -135,9 +144,18 @@ local function swapCharacterToFolderModel(player: Player, folderName: string, mo
 
 	morph.Name = player.Name
 	morph.Parent = workspace
+	humanoid.AutomaticScalingEnabled = false
+	humanoid.HipHeight = savedHipHeight
 	player.Character = morph
-	if oldCharacter ~= nil then
-		oldCharacter:Destroy()
+	pcall(function()
+		root:SetNetworkOwner(player)
+	end)
+	if oldCharacter ~= nil and oldCharacter ~= morph then
+		task.defer(function()
+			if oldCharacter.Parent ~= nil then
+				oldCharacter:Destroy()
+			end
+		end)
 	end
 	return morph
 end

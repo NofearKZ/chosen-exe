@@ -1,22 +1,25 @@
 --!strict
 --[[
 	WorldAnimator (client)
-	Brings the Broken Cartridge Arena and 3D Lobby Hub alive purely on the client:
-	  - Levitates & spins all 10 Emerald Altar crystals; spin rate & glow scale with Progress
-	    (0 -> 100%) and shows a clean world-space progress bar while charging.
+	Brings the Mist Cliff Arena and 3D Lobby Hub alive purely on the client:
+	  - Levitates & spins all 10 Crimson Shrine/Altar crystals; spin rate, light glow,
+	    rising crimson embers, dark shrine mist, and spatial ambient hum scale smoothly
+	    with Progress (0 -> 100%) and Completed state.
 	  - Portal beacons (vertical Beams + swirling particles) when PortalState == "Open" / "Locked".
-	  - Drifts floating sky voxels & rotates the Central Broken Cartridge monolith.
-	  - Spins the Gacha crystal in LobbyHub & dresses the 3D Wardrobe DisplayMannequin with
-	    the player's currently equipped style accessories from ReplicatedStorage.StylePreviews.
+	  - Drifts floating sky voxels & rotates the LobbyHub Gacha crystal.
+	  - Dresses the 3D Wardrobe DisplayMannequin with the player's equipped style accessories.
 ]]
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
+local SoundService = game:GetService("SoundService")
 
 local GameConfigs = require(ReplicatedStorage.Shared.Configs.GameConfigs)
 local UI = require(script.Parent.Parent.Util.UI)
 local SettingsController = require(script.Parent.SettingsController)
+
+local ALTAR_HUM_SOUND_ID = "rbxassetid://84275134698349" -- CHOSEN_SFX_AltarHum_Loop
 
 local player = Players.LocalPlayer
 
@@ -26,6 +29,10 @@ type AltarAnim = {
 	BaseCFrame: CFrame,
 	Phase: number,
 	Light: PointLight?,
+	Embers: ParticleEmitter,
+	Smoke: ParticleEmitter,
+	Hum: Sound,
+	WasCompleted: boolean,
 	ProgressGui: BillboardGui,
 	ProgressFill: Frame,
 	ProgressText: TextLabel,
@@ -56,6 +63,18 @@ local registeredFloaters: { [BasePart]: boolean } = {}
 local portals: { PortalVFX } = {}
 local registeredPortals: { [Instance]: boolean } = {}
 local mannequinAccessories: { Instance } = {}
+
+local function getAmbienceBus(): SoundGroup?
+	local master = SoundService:FindFirstChild("Master")
+	if master ~= nil then
+		local amb = master:FindFirstChild("Ambience")
+		if amb ~= nil and amb:IsA("SoundGroup") then
+			return amb
+		end
+	end
+	local direct = SoundService:FindFirstChild("Ambience")
+	return if direct ~= nil and direct:IsA("SoundGroup") then direct else nil
+end
 
 local function registerAltar(child: Instance, idx: number)
 	if registeredAltars[child] then
@@ -94,12 +113,82 @@ local function registerAltar(child: Instance, idx: number)
 		Parent = bb,
 	})
 
+	-- Rising glowing crimson embers
+	local embers = Instance.new("ParticleEmitter")
+	embers.Name = "AltarCrimsonEmbers"
+	embers.Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 85, 65)),
+		ColorSequenceKeypoint.new(0.5, Color3.fromRGB(220, 28, 42)),
+		ColorSequenceKeypoint.new(1, Color3.fromRGB(110, 12, 24)),
+	})
+	embers.LightEmission = 0.85
+	embers.Size = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 0.16),
+		NumberSequenceKeypoint.new(0.5, 0.26),
+		NumberSequenceKeypoint.new(1, 0),
+	})
+	embers.Transparency = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 0.15),
+		NumberSequenceKeypoint.new(0.75, 0.4),
+		NumberSequenceKeypoint.new(1, 1),
+	})
+	embers.Lifetime = NumberRange.new(1.2, 2.4)
+	embers.Speed = NumberRange.new(1.5, 4.2)
+	embers.Acceleration = Vector3.new(0, 2.8, 0)
+	embers.SpreadAngle = Vector2.new(35, 35)
+	embers.Rate = 5
+	embers.Parent = core
+
+	-- Subtle dark crimson-charcoal shrine smoke
+	local smoke = Instance.new("ParticleEmitter")
+	smoke.Name = "AltarShrineMist"
+	smoke.Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0, Color3.fromRGB(70, 16, 24)),
+		ColorSequenceKeypoint.new(1, Color3.fromRGB(18, 18, 24)),
+	})
+	smoke.LightEmission = 0.12
+	smoke.Size = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 1.4),
+		NumberSequenceKeypoint.new(0.6, 3.0),
+		NumberSequenceKeypoint.new(1, 4.2),
+	})
+	smoke.Transparency = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 0.72),
+		NumberSequenceKeypoint.new(0.5, 0.82),
+		NumberSequenceKeypoint.new(1, 1),
+	})
+	smoke.Lifetime = NumberRange.new(1.8, 3.2)
+	smoke.Speed = NumberRange.new(0.6, 1.8)
+	smoke.Acceleration = Vector3.new(0, 1.2, 0)
+	smoke.SpreadAngle = Vector2.new(55, 55)
+	smoke.RotSpeed = NumberRange.new(-25, 25)
+	smoke.Rate = 3
+	smoke.Parent = core
+
+	-- Spatial crimson shrine ambient hum (routed into Ambience SoundGroup)
+	local hum = Instance.new("Sound")
+	hum.Name = "AltarAmbientHum"
+	hum.SoundId = ALTAR_HUM_SOUND_ID
+	hum.Looped = true
+	hum.Volume = 0.18
+	hum.PlaybackSpeed = 0.94 + (idx % 4) * 0.03
+	hum.RollOffMode = Enum.RollOffMode.InverseTapered
+	hum.RollOffMinDistance = 6
+	hum.RollOffMaxDistance = 58
+	hum.SoundGroup = getAmbienceBus()
+	hum.Parent = core
+	hum:Play()
+
 	table.insert(altars, {
 		Model = child,
 		Core = core,
 		BaseCFrame = core.CFrame,
 		Phase = idx * 0.7,
 		Light = core:FindFirstChildOfClass("PointLight"),
+		Embers = embers,
+		Smoke = smoke,
+		Hum = hum,
+		WasCompleted = child:GetAttribute("Completed") == true,
 		ProgressGui = bb,
 		ProgressFill = fill,
 		ProgressText = lbl,
@@ -299,25 +388,51 @@ function WorldAnimator.Start()
 			setupFloaters()
 		end
 		local lowVFX = SettingsController.GetBool("LowVFX", false)
+		local ambBus = getAmbienceBus()
 
-		-- 1. Levitating & accelerating Emerald Altar crystals + world progress bar
+		-- 1. Levitating & accelerating Shrine crystals + crimson embers + spatial hum + world progress bar
 		for _, a in altars do
 			if a.Core.Parent ~= nil then
 				local prog = a.Model:GetAttribute("Progress")
 				local pct = if type(prog) == "number" then math.clamp(prog, 0, 100) else 0
+				local frac = pct / 100
 				local completed = a.Model:GetAttribute("Completed") == true
-				local spinSpeed = if completed then 2.4 else (0.7 + (pct / 100) * 3.0)
+				local spinSpeed = if completed then 2.4 else (0.7 + frac * 3.0)
 				local bob = math.sin(t * 2.2 + a.Phase) * 0.4
 				a.Core.CFrame = a.BaseCFrame * CFrame.new(0, bob, 0) * CFrame.Angles(0, t * spinSpeed, 0)
 
 				if a.Light ~= nil then
-					a.Light.Brightness = if completed then 2.8 else (1.0 + (pct / 100) * 1.6)
+					a.Light.Brightness = if completed then 3.0 else (1.0 + frac * 1.8)
 				end
+
+				-- Embers & mist scale smoothly with charging progress
+				a.Embers.Enabled = not lowVFX
+				a.Smoke.Enabled = not lowVFX
+				if not lowVFX then
+					a.Embers.Rate = if completed then 16 else (4 + frac * 14)
+					a.Smoke.Rate = if completed then 6 else (2.5 + frac * 6.5)
+					if completed and not a.WasCompleted then
+						a.Embers.Color = ColorSequence.new({
+							ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 225, 110)),
+							ColorSequenceKeypoint.new(0.5, Color3.fromRGB(235, 45, 55)),
+							ColorSequenceKeypoint.new(1, Color3.fromRGB(90, 10, 20)),
+						})
+						a.Embers:Emit(28)
+					end
+				end
+				a.WasCompleted = completed
+
+				-- Spatial shrine hum routed to Ambience bus
+				if ambBus ~= nil and a.Hum.SoundGroup ~= ambBus then
+					a.Hum.SoundGroup = ambBus
+				end
+				a.Hum.Volume = if completed then 0.28 else (0.16 + frac * 0.24)
+				a.Hum.PlaybackSpeed = if completed then 1.15 else (0.94 + frac * 0.22)
 
 				local showWorldBar = player:GetAttribute("InMatch") == true and pct > 0 and not completed
 				a.ProgressGui.Enabled = showWorldBar
 				if showWorldBar then
-					a.ProgressFill.Size = UDim2.fromScale(pct / 100, 1)
+					a.ProgressFill.Size = UDim2.fromScale(frac, 1)
 					a.ProgressText.Text = `{math.floor(pct)}%`
 				end
 			end

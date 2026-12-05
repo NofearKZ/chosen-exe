@@ -80,6 +80,8 @@ export type StyleConfig = {
 	Accessories: { string },
 	-- Model name of the Super Morph used in the final phase.
 	SuperMorph: string,
+	-- Optional custom Super form music rbxassetid:// (highest priority during Showdown/Duel).
+	SuperTheme: string?,
 }
 
 export type KillerConfig = {
@@ -163,7 +165,7 @@ local Matchmaking = {
 
 local Match = {
 	KillerCount = 1,
-	MinSurvivors = 4,
+	MinSurvivors = 2, -- TEMP for a 3-player friends test; restore to 4 before release
 	MaxSurvivors = 6,
 	TimeLimitSeconds = 1800, -- 30:00 hard limit, resolved by ImpactTracker (no automatic Killer win)
 	AltarCountMin = 9,
@@ -391,14 +393,14 @@ local Styles: { [string]: StyleConfig } = {
 
 local KillerClasses: { KillerClass } = { "Chaser", "Stealth", "Controller", "Juggernaut" }
 
--- DuelMaxHP from the GDD; BaseWalkSpeed is a PLACEHOLDER.
+-- DuelMaxHP from the GDD; BaseWalkSpeed is a PLACEHOLDER (about 1.1x Survivor walk, below sprint).
 local Killers: { [string]: KillerConfig } = {
 	OriginalX = {
 		DisplayName = "Original X",
 		PrimaryClass = "Chaser",
 		SecondaryClass = "Stealth",
 		DuelMaxHP = 300,
-		BaseWalkSpeed = 18,
+		BaseWalkSpeed = 24.5,
 		Morph = "Morph_Killer_OriginalX",
 		Accessories = { "Acc_Killer_OriginalX_Head" },
 	},
@@ -407,7 +409,7 @@ local Killers: { [string]: KillerConfig } = {
 		PrimaryClass = "Controller",
 		SecondaryClass = "Juggernaut",
 		DuelMaxHP = 360,
-		BaseWalkSpeed = 16.5,
+		BaseWalkSpeed = 22.5,
 		Morph = "Morph_Killer_AncientX",
 		Accessories = { "Acc_Killer_AncientX_Head" },
 	},
@@ -416,7 +418,7 @@ local Killers: { [string]: KillerConfig } = {
 		PrimaryClass = "Stealth",
 		SecondaryClass = "Controller",
 		DuelMaxHP = 280,
-		BaseWalkSpeed = 17.5,
+		BaseWalkSpeed = 23.5,
 		Morph = "Morph_Killer_CursedPlush",
 		Accessories = { "Acc_Killer_CursedPlush_Head" },
 	},
@@ -425,7 +427,7 @@ local Killers: { [string]: KillerConfig } = {
 		PrimaryClass = "Stealth",
 		SecondaryClass = "Chaser",
 		DuelMaxHP = 290,
-		BaseWalkSpeed = 17.5,
+		BaseWalkSpeed = 23.5,
 		Morph = "Morph_Killer_Mimic",
 		Accessories = { "Acc_Killer_Mimic_Head" },
 	},
@@ -449,6 +451,12 @@ local Ranked = {
 	Tiers = RankTiers,
 	StartingMMR = 500, -- PLACEHOLDER
 	MinMMR = 0,
+	-- Only low ranks receive beginner noise-warning text hints (e.g. QTE fail noise reminder);
+	-- medium & high ranks (B, A, S, X) get clean minimal feedback without hand-holding text.
+	BeginnerHintRanks = {
+		D = true,
+		C = true,
+	},
 	-- Hidden Impact Score modifier applied on top of the base win/loss delta.
 	ImpactModifierMin = -10,
 	ImpactModifierMax = 12,
@@ -543,7 +551,7 @@ local Health = {
 }
 
 local Rings = {
-	MaxMapRings = 25,
+	MaxMapRings = 45,
 	PickupLifetimeSeconds = 90,
 	ScatterLifetimeSeconds = 10,
 	ScatterRadius = 8,
@@ -570,7 +578,7 @@ local Super = {
 	ChaosBurstDuelDamage = 18,
 	AuraDashCooldownSeconds = 2,
 	AuraDashInvulnerableSeconds = 0.5,
-	SuperWalkSpeed = 30,
+	SuperWalkSpeed = 52,
 	PortalTouchRange = 8,
 }
 
@@ -721,8 +729,21 @@ local Altars = {
 }
 
 local Movement = {
-	SurvivorWalkSpeed = 16,
+	-- Speedster-platformer pace (Roblox default is 16 / jump 7.2). Killers scale with this.
+	SurvivorWalkSpeed = 22,
 	SprintMultiplier = 1.5,
+	-- Momentum: the first step starts at this share of the target speed and builds up.
+	RunStartFraction = 0.6,
+	RunAccelRate = 5,
+	SuperRunStartFraction = 0.45,
+	SuperRunAccelRate = 3.2,
+	-- Jump heights in studs. Barriers stay closed to Killers: BarrierGuard puts a
+	-- Killer-only collision cap on top of each one, so only Survivors get over them.
+	SurvivorJumpHeight = 7.5,
+	KillerJumpHeight = 6,
+	SuperJumpHeight = 13,
+	JumpCutMultiplier = 0.5, -- releasing Space while rising keeps this share (short hop)
+	BarrierCapHeight = 16,
 	StaminaMax = 100,
 	StaminaDrainPerSecond = 12,
 	StaminaRegenPerSecond = 10,
@@ -730,11 +751,13 @@ local Movement = {
 	StaminaRegenDelaySeconds = 0.8,
 	ExhaustionSeconds = 2, -- no sprint after stamina hits 0
 	SpeedBoostMultiplier = 1.35, -- after a hit while Healthy
-	DownedWalkSpeed = 4,
+	DownedWalkSpeed = 5,
 	VaultRange = 4.5,
 	VaultSeconds = 0.45,
 	RunnerVaultSeconds = 0.3, -- Runner: faster vaulting
 	SpringLaunchSpeed = 90, -- default; a spring part can override with attribute LaunchSpeed
+	BoostPadDefaultSpeed = 76,
+	BoostPadDurationSeconds = 0.85,
 	SuperHoverLift = 0.92, -- share of gravity cancelled while hovering
 }
 
@@ -744,7 +767,7 @@ local Pings = {
 	Types = PingTypes,
 	LifetimeSeconds = 5,
 	CooldownSeconds = 1,
-	MaxDistance = 600,
+	MaxDistance = 2000,
 }
 
 local MatchFlow = {
@@ -774,7 +797,7 @@ local ClassAbilities = {
 		ChosenLinkEnabled = true,
 	},
 	Scanner = {
-		AltarAuraRange = 120,
+		AltarAuraRange = 420,
 	},
 }
 
@@ -876,20 +899,41 @@ local Economy = {
 }
 
 local Audio = {
-	BaseTerrorRadius = 56, -- studs, scaled by MatchEvent_TerrorRadiusMultiplier (BloodFog)
+	BaseTerrorRadius = 64, -- studs, scaled by MatchEvent_TerrorRadiusMultiplier (BloodFog)
 	AmbientNoiseIntervalSeconds = 11,
-	AmbientNoiseRange = 95,
-	-- Paste your own uploaded Roblox Audio rbxassetid:// strings here;
-	-- AudioVFXController automatically crossfades between states and honors Settings Music Volume.
+	AmbientNoiseRange = 140,
+	-- Uploaded Roblox Audio rbxassetid:// strings;
+	-- AudioVFXController crossfades smoothly between states, keeps shared tracks playing
+	-- without restarting (Menu -> Lobby), falls back cleanly on empty optional slots, and
+	-- honors Settings Music Volume.
 	Music = {
-		Menu = "",
-		Lobby = "",
-		MatchAmbient = "",
-		Chase = "",
-		Showdown = "",
-		Duel = "",
-		Victory = "",
-		Defeat = "",
+		Menu = "rbxassetid://102565625241970", -- Track 1: assets/audio/01_menu_lobby.mp3
+		Lobby = "rbxassetid://102565625241970", -- Track 1: assets/audio/01_menu_lobby.mp3 (shared with Menu, seamless)
+		MatchAmbient = "rbxassetid://117612153709579", -- Track 2: assets/audio/02_match_ambient.mp3
+		Chase = "", -- Optional chase override; falls back to MatchAmbient when empty
+		SuperDefault = "rbxassetid://78825293794738", -- Track 3: assets/audio/03_super_default.mp3 (all non-Mythic Super forms)
+		Showdown = "", -- Optional fallback alias if SuperDefault is empty
+		Duel = "", -- Optional non-Mythic 1v1 Duel override; falls back to SuperDefault when empty
+		Victory = "", -- Optional one-shot; skipped when empty
+		Defeat = "", -- Optional one-shot; skipped when empty
+	},
+	-- Dedicated Super themes for Mythic forms (always take priority over SuperDefault & Duel).
+	-- Looked up by StyleId first, then by HeroId (Mythic trio: Speedster / Project50 / Overdrive).
+	MythicSuperThemes = {
+		Speedster = "", -- Mythic Speedster Super theme
+		Project50 = "", -- Mythic Project 50 Super theme
+		Overdrive = "", -- Mythic Overdrive Super theme
+	} :: { [string]: string },
+	-- Per-category base music volume before Settings MusicVolume scaling.
+	MusicVolumes = {
+		Menu = 0.55,
+		Lobby = 0.55,
+		MatchAmbient = 0.48,
+		Chase = 0.58,
+		SuperDefault = 0.50,
+		MythicSuper = 0.55,
+		Duel = 0.54,
+		Result = 0.55,
 	},
 }
 
@@ -974,6 +1018,8 @@ local World = {
 	RingSpawns = "RingSpawns",
 	Barriers = "Barriers",
 	Springs = "Springs",
+	BoostPads = "BoostPads",
+	Loops = "Loops",
 	SurvivorSpawns = "SurvivorSpawns",
 	KillerSpawns = "KillerSpawns",
 	LobbyHub = "LobbyHub",

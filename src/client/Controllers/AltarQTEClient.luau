@@ -11,6 +11,10 @@
 	[ZoneStart, ZoneStart + GreatSize]. The server clamps the claim to what its clock
 	allows and answers with QTEOutcome(id, "Great" | "Good" | "Fail").
 	No press before the needle reaches the end = Fail (server timeout).
+
+	Rank-aware feedback: beginner "(the Killer heard you)" hint is shown ONLY on low
+	ranks (GameConfigs.Ranked.BeginnerHintRanks: D / C). Medium and higher ranks (B+)
+	receive clean minimal penalty feedback only.
 ]]
 
 local ContextActionService = game:GetService("ContextActionService")
@@ -36,7 +40,7 @@ type Prompt = {
 local QTE_ACTION = "ChosenAltarQTE"
 -- Above the vault binding so Space never jumps or vaults during a skill-check.
 local QTE_PRIORITY = Enum.ContextActionPriority.High.Value + 10
-local BAR_WIDTH = 420
+local BAR_WIDTH = 440
 
 local AltarQTEClient = {}
 
@@ -44,13 +48,21 @@ local started = false
 local current: Prompt? = nil
 local gui: ScreenGui? = nil
 local container: Frame? = nil
+local trackFrame: Frame? = nil
 local zoneFrame: Frame? = nil
 local greatFrame: Frame? = nil
 local needle: Frame? = nil
 local hintLabel: TextLabel? = nil
+local frameStroke: UIStroke? = nil
 
 local function needlePosition(prompt: Prompt): number
 	return (os.clock() - prompt.ReceivedAt - prompt.WarningSeconds) / prompt.NeedleSeconds
+end
+
+local function isLowRank(): boolean
+	local rankId = tostring(Players.LocalPlayer:GetAttribute("SurvivorRank") or "D")
+	local hints = (GameConfigs.Ranked :: any).BeginnerHintRanks
+	return type(hints) == "table" and hints[rankId] == true
 end
 
 local function hide()
@@ -137,11 +149,14 @@ local function showOutcome(result: string)
 	end
 	local AltarConfig = GameConfigs.Altars
 	if result == "Great" then
-		UI.flash(screen, `GREAT! +{AltarConfig.QTEGreatBonusPercent}%`, UI.Colors.Gold, 0.9, 0.62)
+		UI.flash(screen, `GREAT!  +{AltarConfig.QTEGreatBonusPercent}%`, UI.Colors.Gold, 0.95, 0.62)
 	elseif result == "Good" then
-		UI.flash(screen, "GOOD", UI.Colors.Good, 0.7, 0.62)
+		UI.flash(screen, "GOOD", UI.Colors.Good, 0.75, 0.62)
 	else
-		UI.flash(screen, `FAILED -{AltarConfig.QTEFailPenaltyPercent}%  (the Killer heard you)`, UI.Colors.Bad, 1.2, 0.62)
+		local failText = if isLowRank()
+			then `FAILED  -{AltarConfig.QTEFailPenaltyPercent}%  (the Killer heard you)`
+			else `FAILED  -{AltarConfig.QTEFailPenaltyPercent}%`
+		UI.flash(screen, failText, UI.Colors.Bad, 1.15, 0.62)
 	end
 end
 
@@ -160,47 +175,68 @@ function AltarQTEClient.Start()
 
 	local frame = UI.glitchPanel({
 		AnchorPoint = Vector2.new(0.5, 0.5),
-		Position = UDim2.fromScale(0.5, 0.68),
-		Size = UDim2.fromOffset(BAR_WIDTH, 30),
-		BackgroundColor3 = Color3.fromRGB(10, 11, 18),
-		BackgroundTransparency = 0.08,
+		Position = UDim2.fromScale(0.5, 0.69),
+		Size = UDim2.fromOffset(BAR_WIDTH + 24, 68),
+		BackgroundTransparency = 0.06,
 		Visible = false,
 		Parent = screen,
 	}, UI.Colors.AccentCyan)
 	container = frame
+	frameStroke = frame:FindFirstChildOfClass("UIStroke")
+	UI.accentBar(frame, UI.Colors.AccentCyan, 2, 5)
 
-	zoneFrame = UI.apply(Instance.new("Frame"), {
-		BackgroundColor3 = Color3.fromRGB(230, 240, 255),
-		BackgroundTransparency = 0.15,
+	hintLabel = UI.label({
+		Position = UDim2.fromOffset(12, 6),
+		Size = UDim2.new(1, -24, 0, 20),
+		Text = "SKILL CHECK // [SPACE]",
+		TextSize = 14,
+		Font = UI.FontMono,
+		TextColor3 = UI.Colors.AccentCyan,
+		ZIndex = 4,
+		Parent = frame,
+	})
+
+	local track = UI.apply(Instance.new("Frame"), {
+		Position = UDim2.fromOffset(12, 32),
+		Size = UDim2.fromOffset(BAR_WIDTH, 24),
+		BackgroundColor3 = Color3.fromRGB(7, 8, 14),
+		BackgroundTransparency = 0.05,
 		BorderSizePixel = 0,
 		ZIndex = 2,
 		Parent = frame,
 	})
+	UI.corner(track, 4)
+	UI.stroke(track, UI.Colors.BorderDim, 1.2, 0.25)
+	trackFrame = track
+
+	zoneFrame = UI.apply(Instance.new("Frame"), {
+		BackgroundColor3 = Color3.fromRGB(220, 238, 255),
+		BackgroundTransparency = 0.12,
+		BorderSizePixel = 0,
+		ZIndex = 3,
+		Parent = track,
+	})
+	UI.corner(zoneFrame, 3)
+
 	greatFrame = UI.apply(Instance.new("Frame"), {
 		BackgroundColor3 = UI.Colors.Gold,
 		BorderSizePixel = 0,
-		ZIndex = 3,
-		Parent = frame,
+		ZIndex = 4,
+		Parent = track,
 	})
+	UI.corner(greatFrame, 3)
+
 	needle = UI.apply(Instance.new("Frame"), {
 		AnchorPoint = Vector2.new(0.5, 0.5),
 		Position = UDim2.fromScale(0, 0.5),
-		Size = UDim2.new(0, 5, 1, 14),
+		Size = UDim2.new(0, 6, 1, 14),
 		BackgroundColor3 = UI.Colors.AccentCrimson,
 		BorderSizePixel = 0,
-		ZIndex = 4,
-		Parent = frame,
+		ZIndex = 6,
+		Parent = track,
 	})
 	UI.corner(needle, 2)
-	hintLabel = UI.label({
-		AnchorPoint = Vector2.new(0.5, 1),
-		Position = UDim2.new(0.5, 0, 0, -10),
-		Size = UDim2.new(1, 0, 0, 24),
-		Text = "SKILL CHECK // [SPACE]",
-		TextSize = 16,
-		Font = UI.FontMono,
-		Parent = frame,
-	})
+	UI.stroke(needle, Color3.new(1, 1, 1), 1, 0.3)
 
 	Remotes.Events.QTEPrompt.OnClientEvent:Connect(function(payload: unknown)
 		if type(payload) == "table" then
@@ -227,10 +263,10 @@ function AltarQTEClient.Start()
 		local position = needlePosition(prompt)
 		local hint = hintLabel
 		if hint ~= nil then
-			hint.Text = if position < 0 then "⚠ SKILL CHECK INCOMING!" else "HIT [SPACE] IN THE ZONE"
+			hint.Text = if position < 0 then "[!]  SKILL CHECK INCOMING..." else "◈  HIT [SPACE] INSIDE THE ZONE"
 			hint.TextColor3 = if position < 0 then UI.Colors.Gold else UI.Colors.AccentCyan
 		end
-		local stroke = if container ~= nil then container:FindFirstChildOfClass("UIStroke") else nil
+		local stroke = frameStroke
 		if stroke ~= nil then
 			stroke.Color = if position < 0 then UI.Colors.Gold else UI.Colors.AccentCyan
 		end

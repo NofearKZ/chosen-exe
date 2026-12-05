@@ -53,14 +53,20 @@
     "Lighting": {
       "$properties": {
         "Ambient": [
-          0,
-          0,
-          0
+          0.27451,
+          0.29020,
+          0.32941
         ],
-        "Brightness": 2,
+        "OutdoorAmbient": [
+          0.50196,
+          0.54902,
+          0.62745
+        ],
+        "Brightness": 2.6,
+        "ClockTime": 13,
         "GlobalShadows": true,
         "Outlines": false,
-        "Technology": "Voxel"
+        "Technology": "ShadowMap"
       }
     },
     "SoundService": {

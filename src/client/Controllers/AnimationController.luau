@@ -166,7 +166,9 @@ function AnimationController.Start()
 
 		setLoopingTrack("AltarCharge", charging, 1)
 		setLoopingTrack("DownedCrawl", downed, if moving then 1.05 else 0.15)
-		setLoopingTrack("InjuredRun", injured and moving, if MovementController.IsSprinting() then 1.3 else 0.95)
+		-- Stride rate follows ground speed (the clip was tuned for ~17.5 studs/s)
+		local strideRate = math.clamp(MovementController.GetHorizontalSpeed() / 17.5, 0.8, 2)
+		setLoopingTrack("InjuredRun", injured and moving, strideRate)
 		setLoopingTrack("SuperHover", hovering, 1)
 	end)
 end
