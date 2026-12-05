@@ -4,10 +4,13 @@
 	Full audio mixing, spatial atmosphere, surface footsteps & cinematic VFX for CHOSEN.EXE:
 	  - SoundGroup Bus Hierarchy (SoundService):
 	      Master (with gentle CompressorSoundEffect limiter)
-	        ├── Music ── MusicDuck (auto-ducks on heavy impacts, Super, Terror Radius)
+	        ├── Music ── MusicDuck (auto-ducks on heavy impacts, Super)
+	        │              ├── MusicBed (menu / lobby / match / Super tracks, A/B crossfader;
+	        │              │            fades out under the terror music)
+	        │              └── MusicTerror (TerrorMusic: synced Lurk / Chase / Lost loops + stingers)
 	        ├── SFX
 	        ├── Ambience (altitude/speed-reactive StormWind, DistantThunder, Shrine Hums)
-	        ├── Terror (Heartbeat)
+	        ├── Terror (Heartbeat: louder, faster and less muffled as the Killer nears)
 	        └── UI (QTE / clicks)
 	  - Perceptual quadratic volume taper (slider^2, exact 0 at 0%).
 	  - Custom CHOSEN.EXE SFX pack (from uploaded Genesis archive + synthesized atmospheric/surface SFX).
@@ -35,6 +38,7 @@ local MovementController = require(script.Parent.MovementController)
 local CameraFeelController = require(script.Parent.CameraFeelController)
 local WorldMoodController = require(script.Parent.WorldMoodController)
 local WorldMoods = require(ReplicatedStorage.Shared.Configs.WorldMoods)
+local TerrorMusic = require(script.Parent.TerrorMusic)
 
 local player = Players.LocalPlayer
 local AudioConfig = GameConfigs.Audio
@@ -85,6 +89,8 @@ local started = false
 local busMaster: SoundGroup? = nil
 local busMusic: SoundGroup? = nil
 local busMusicDuck: SoundGroup? = nil
+local busMusicBed: SoundGroup? = nil
+local busMusicTerror: SoundGroup? = nil
 local busSFX: SoundGroup? = nil
 local busAmbience: SoundGroup? = nil
 local busTerror: SoundGroup? = nil
@@ -97,6 +103,7 @@ local currentDuckVolume = 1.0
 
 -- Looping ambience & terror sounds
 local heartbeatSound: Sound? = nil
+local heartbeatEQ: EqualizerSoundEffect? = nil
 local stormWindSound: Sound? = nil
 
 -- Screen-space overlays (soft radial vignette + speed lines)
@@ -148,7 +155,6 @@ local matchSuperHeroId = ""
 local matchSuperRarity = ""
 local resultMusicTrack: string? = nil
 local resultMusicUntil = 0
-local inChase = false
 local warnedMissingMythicTheme: { [string]: boolean } = {}
 
 --------------------------------------------------------------------------------
@@ -195,6 +201,8 @@ local function setupAudioBuses()
 	busMaster = master
 	busMusic = ensureSoundGroup("Music", master)
 	busMusicDuck = ensureSoundGroup("MusicDuck", busMusic :: SoundGroup)
+	busMusicBed = ensureSoundGroup("MusicBed", busMusicDuck :: SoundGroup)
+	busMusicTerror = ensureSoundGroup("MusicTerror", busMusicDuck :: SoundGroup)
 	busSFX = ensureSoundGroup("SFX", master)
 	busAmbience = ensureSoundGroup("Ambience", master)
 	busTerror = ensureSoundGroup("Terror", master)
@@ -240,12 +248,9 @@ local function updateMusicDuck(dt: number)
 	if clock >= duckHoldUntil then
 		duckTarget = 1.0
 	end
-	-- Continuous subtle Terror ducking so heartbeat cuts cleanly through the music
-	local terrorDuck = 1 - currentTerrorCloseness * 0.34
-	local finalTarget = math.min(duckTarget, terrorDuck)
-
-	local rate = if finalTarget < currentDuckVolume then 18 else 2.8
-	currentDuckVolume += (finalTarget - currentDuckVolume) * expAlpha(rate, dt)
+	-- (Terror Radius no longer ducks here: TerrorMusic fades the MusicBed out itself.)
+	local rate = if duckTarget < currentDuckVolume then 18 else 2.8
+	currentDuckVolume += (duckTarget - currentDuckVolume) * expAlpha(rate, dt)
 	duck.Volume = currentDuckVolume
 end
 
@@ -304,7 +309,6 @@ local function resetMatchMusicState()
 	matchSuperStyleId = ""
 	matchSuperHeroId = ""
 	matchSuperRarity = ""
-	inChase = false
 end
 
 local function resolveSuperMusic(): (string, number)
@@ -380,12 +384,7 @@ local function resolveDesiredMusic(): (string, boolean, number)
 			return superId, true, superVol
 		end
 	end
-	if inChase then
-		local chaseId = musicTable.Chase or ""
-		if chaseId ~= "" then
-			return chaseId, true, volumes.Chase or 0.58
-		end
-	end
+	-- Chase music is not a bed track: TerrorMusic layers it on top and fades this bed out.
 	return musicTable.MatchAmbient or "", true, volumes.MatchAmbient or 0.48
 end
 
@@ -1205,6 +1204,7 @@ local function updateTerrorAndAmbient(dt: number)
 	local killerRoot: BasePart? = nil
 	local stealthed = false
 	local distance = math.huge
+	local inRadius = false
 
 	if inMatch and isSurvivor and alive and myRoot ~= nil and myRoot:IsA("BasePart") then
 		killer, killerRoot = findActiveKiller()
@@ -1215,6 +1215,7 @@ local function updateTerrorAndAmbient(dt: number)
 			local mult = if type(radiusMult) == "number" and radiusMult > 0 then radiusMult else 1
 			local radius = AudioConfig.BaseTerrorRadius * mult
 			if not stealthed and distance < radius then
+				inRadius = true
 				targetCloseness = math.clamp(1 - (distance / radius), 0, 1)
 			end
 		end
@@ -1222,17 +1223,40 @@ local function updateTerrorAndAmbient(dt: number)
 
 	currentTerrorCloseness += (targetCloseness - currentTerrorCloseness) * expAlpha(6, dt)
 	CameraFeelController.SetTerrorLevel(currentTerrorCloseness)
-	inChase = currentTerrorCloseness >= 0.35
 
-	-- Heartbeat volume & BPM speed (routed to Terror SoundGroup)
-	if currentTerrorCloseness > 0.01 then
-		sound.Volume = 0.08 + currentTerrorCloseness * 0.68
-		sound.PlaybackSpeed = 0.85 + currentTerrorCloseness * 0.65
+	-- Heartbeat: louder, faster and less muffled the closer the Killer is (Terror bus)
+	local c = currentTerrorCloseness
+	if c > 0.01 then
+		sound.Volume = 0.1 + c * 0.85
+		sound.PlaybackSpeed = 0.82 + c * 0.68
+		local eq = heartbeatEQ
+		if eq ~= nil then
+			eq.HighGain = -20 + 20 * c
+			eq.MidGain = -8 + 8 * c
+			eq.LowGain = 3 * c
+		end
 		if not sound.IsPlaying then
 			sound:Play()
 		end
 	else
 		sound.Volume = 0
+	end
+
+	-- Terror radius / chase music layers; the regular match bed fades out under them
+	local resultPlaying = resultMusicTrack ~= nil and os.clock() < resultMusicUntil
+	local superThemePlaying = matchMusicPhase == "Showdown" and matchSuperActive
+	local bedLevel = TerrorMusic.Update(dt, {
+		InMatch = inMatch and isSurvivor,
+		Active = inMatch and isSurvivor and alive and not resultPlaying and not superThemePlaying,
+		Chaseable = state ~= "Downed" and state ~= "Cocooned",
+		Closeness = c,
+		InRadius = inRadius,
+		KillerRoot = if inRadius then killerRoot else nil,
+		MyRoot = if myRoot ~= nil and myRoot:IsA("BasePart") then myRoot else nil,
+	})
+	local bed = busMusicBed
+	if bed ~= nil then
+		bed.Volume = bedLevel
 	end
 
 	-- Soft radial cinematic vignette (subtle dark horror edge in match -> pulsing crimson in Terror Radius / Injured)
@@ -1405,13 +1429,20 @@ function AudioVFXController.Start()
 	hb.SoundGroup = busTerror
 	hb.Parent = SoundService
 	heartbeatSound = hb
+	local hbEQ = Instance.new("EqualizerSoundEffect")
+	hbEQ.Name = "DistanceMuffle"
+	hbEQ.HighGain = -20
+	hbEQ.MidGain = -8
+	hbEQ.LowGain = 0
+	hbEQ.Parent = hb
+	heartbeatEQ = hbEQ
 
 	-- Dual adaptive soundtrack channels (routed through MusicDuck -> Music -> Master)
 	local chA = Instance.new("Sound")
 	chA.Name = "MusicChannelA"
 	chA.Looped = true
 	chA.Volume = 0
-	chA.SoundGroup = busMusicDuck
+	chA.SoundGroup = busMusicBed
 	chA.Parent = SoundService
 	musicChannelA = chA
 
@@ -1419,9 +1450,11 @@ function AudioVFXController.Start()
 	chB.Name = "MusicChannelB"
 	chB.Looped = true
 	chB.Volume = 0
-	chB.SoundGroup = busMusicDuck
+	chB.SoundGroup = busMusicBed
 	chB.Parent = SoundService
 	musicChannelB = chB
+
+	TerrorMusic.Init(busMusicTerror :: SoundGroup)
 
 	-- Screen-space atmosphere overlays: soft radial horror/Terror vignette + high-speed radial lines
 	local gui = UI.screen("AtmosphereGui", 2)

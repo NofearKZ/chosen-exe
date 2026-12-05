@@ -899,7 +899,9 @@ local Economy = {
 }
 
 local Audio = {
-	BaseTerrorRadius = 64, -- studs, scaled by MatchEvent_TerrorRadiusMultiplier (BloodFog)
+	-- Studs, scaled by MatchEvent_TerrorRadiusMultiplier (BloodFog). 64 -> 88 with the
+	-- faster Phase 4 movement, so the warning still arrives about as early in seconds.
+	BaseTerrorRadius = 88,
 	AmbientNoiseIntervalSeconds = 11,
 	AmbientNoiseRange = 140,
 	-- Uploaded Roblox Audio rbxassetid:// strings;
@@ -910,7 +912,7 @@ local Audio = {
 		Menu = "rbxassetid://102565625241970", -- Track 1: assets/audio/01_menu_lobby.mp3
 		Lobby = "rbxassetid://102565625241970", -- Track 1: assets/audio/01_menu_lobby.mp3 (shared with Menu, seamless)
 		MatchAmbient = "rbxassetid://117612153709579", -- Track 2: assets/audio/02_match_ambient.mp3
-		Chase = "", -- Optional chase override; falls back to MatchAmbient when empty
+		-- Chase music is layered on top of this bed by TerrorMusic (see Audio.TerrorMusic).
 		SuperDefault = "rbxassetid://78825293794738", -- Track 3: assets/audio/03_super_default.mp3 (all non-Mythic Super forms)
 		Showdown = "", -- Optional fallback alias if SuperDefault is empty
 		Duel = "", -- Optional non-Mythic 1v1 Duel override; falls back to SuperDefault when empty
@@ -929,11 +931,31 @@ local Audio = {
 		Menu = 0.55,
 		Lobby = 0.55,
 		MatchAmbient = 0.48,
-		Chase = 0.58,
 		SuperDefault = 0.50,
 		MythicSuper = 0.55,
 		Duel = 0.54,
 		Result = 0.55,
+	},
+	-- Terror radius / chase music (client TerrorMusic). Lurk, Chase and Lost are loops of the
+	-- same length that play in lockstep and are only crossfaded, so every switch is seamless.
+	-- Source: assets/audio/CHOSEN_MUS_*.ogg (built from the chase_theme stems).
+	TerrorMusic = {
+		Lurk = "rbxassetid://128032118438084", -- the chase theme heard from afar (inside the radius, no chase)
+		Chase = "rbxassetid://128898082022284", -- full chase loop
+		Lost = "rbxassetid://117222173734430", -- the Killer lost sight of you mid-chase
+		Intro = "rbxassetid://107925213125026", -- stinger when a chase starts
+		End = "rbxassetid://97641906476919", -- stinger when a chase ends
+		LoopSeconds = 7.975,
+		PulsesPerLoop = 8, -- stingers land on this grid (about one per second)
+		IntroLeadSeconds = 1.0, -- the intro's hit sits 1 s into the file
+		Volumes = { Lurk = 0.62, Chase = 0.62, Lost = 0.45, Intro = 0.6, End = 0.55 },
+	},
+	Chase = {
+		StartCloseness = 0.45, -- within 55% of the terror radius ...
+		StartSightSeconds = 0.35, -- ... and seen by the Killer this long
+		LostAfterSeconds = 1.2, -- out of sight this long: "lost vision" layer
+		EndAfterSeconds = 6, -- out of sight this long, or outside the radius: chase over
+		SightCheckSeconds = 0.15,
 	},
 }
 
