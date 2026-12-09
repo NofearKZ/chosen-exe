@@ -24,6 +24,7 @@ local UserInputService = game:GetService("UserInputService")
 local GameConfigs = require(ReplicatedStorage.Shared.Configs.GameConfigs)
 local Remotes = require(ReplicatedStorage.Shared.Remotes)
 local UI = require(script.Parent.Parent.Util.UI)
+local Sfx = require(script.Parent.Parent.Util.Sfx)
 local MovementController = require(script.Parent.MovementController)
 local SettingsController = require(script.Parent.SettingsController)
 
@@ -111,6 +112,7 @@ local PING_COLORS: { [string]: Color3 } = {
 }
 local NOTIFY_TEXT: { [string]: string } = {
 	MatchBusy = "This server is already running a match.",
+	AdminBusy = "Admin: the arena is busy, try again in a moment.",
 	MatchCrashed = "The match failed to start. Back to the lobby.",
 }
 
@@ -167,7 +169,13 @@ local abilityRow: Frame
 local abilitySlot1: MinimalAbilitySlot
 local abilitySlot2: MinimalAbilitySlot
 local abilitySlot3: MinimalAbilitySlot
+local abilitySlot4: MinimalAbilitySlot
 local stealthWhisper: TextLabel
+local passiveStrip: Frame
+local passiveLabel: TextLabel
+local passiveFill: Frame
+local passiveTrack: Frame
+local ringBoostHint: TextLabel
 
 -- Minimalist Showdown Super rings strip & 1v1 Duel top crimson bar
 local superStrip: Frame
@@ -322,6 +330,8 @@ end
 local function killerIconFor(killerId: string, slot: "Primary" | "Secondary"): { number }
 	if killerId == "OriginalX" then
 		return if slot == "Primary" then ICON.Claw else ICON.Veil
+	elseif killerId == "ClassicX" then
+		return if slot == "Primary" then ICON.Dash else ICON.Veil
 	elseif killerId == "AncientX" then
 		return if slot == "Primary" then ICON.Shock else ICON.Shell
 	elseif killerId == "CursedPlush" then
@@ -533,6 +543,20 @@ local function buildHUD()
 		TextXAlignment = Enum.TextXAlignment.Left,
 		Parent = ringsHolder,
 	})
+	ringBoostHint = UI.label({
+		AnchorPoint = Vector2.new(0, 1),
+		Position = UDim2.new(0, 22, 1, -52),
+		Size = UDim2.fromOffset(250, 18),
+		Text = "",
+		TextSize = 12,
+		Font = UI.FontMono,
+		TextColor3 = Color3.fromRGB(56, 210, 255),
+		TextStrokeColor3 = Color3.fromRGB(4, 2, 6),
+		TextStrokeTransparency = 0.2,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Visible = false,
+		Parent = hudRoot,
+	})
 
 	-- 4. BOTTOM-CENTER: Auto-fading ultra-thin crimson STM bar (NO BORDER / NO FRAME!)
 	stmHolder = UI.apply(Instance.new("Frame"), {
@@ -575,14 +599,29 @@ local function buildHUD()
 	})
 	UI.corner(stmFill, 2)
 
-	-- 5. BOTTOM-RIGHT: Delicate glowing crimson outline ability icons (NO HEAVY FRAMES!)
+	-- 5. BOTTOM-RIGHT: Delicate glowing crimson outline ability icons (up to 4 slots: Q / E / F / C!)
 	abilityRow = UI.apply(Instance.new("Frame"), {
 		AnchorPoint = Vector2.new(1, 1),
 		Position = UDim2.new(1, -18, 1, -14),
-		Size = UDim2.fromOffset(224, 86),
+		Size = UDim2.fromOffset(304, 86),
 		BackgroundTransparency = 1,
 		Parent = hudRoot,
 	})
+	local abilityScale = Instance.new("UIScale")
+	abilityScale.Parent = abilityRow
+	local function syncMobileHUDScale()
+		local cam = workspace.CurrentCamera
+		if cam == nil then
+			return
+		end
+		local vp = cam.ViewportSize
+		local compact = vp.Y < 460 or vp.X < 840
+		abilityScale.Scale = if compact then 0.72 else 1.0
+	end
+	syncMobileHUDScale()
+	if workspace.CurrentCamera ~= nil then
+		workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(syncMobileHUDScale)
+	end
 	local abLayout = UI.list(abilityRow, 10, Enum.FillDirection.Horizontal)
 	abLayout.HorizontalAlignment = Enum.HorizontalAlignment.Right
 	abLayout.VerticalAlignment = Enum.VerticalAlignment.Bottom
@@ -590,11 +629,12 @@ local function buildHUD()
 	abilitySlot1 = createMinimalAbilitySlot(abilityRow, 1)
 	abilitySlot2 = createMinimalAbilitySlot(abilityRow, 2)
 	abilitySlot3 = createMinimalAbilitySlot(abilityRow, 3)
+	abilitySlot4 = createMinimalAbilitySlot(abilityRow, 4)
 
 	stealthWhisper = UI.label({
 		AnchorPoint = Vector2.new(1, 1),
-		Position = UDim2.new(1, -22, 1, -104),
-		Size = UDim2.fromOffset(140, 18),
+		Position = UDim2.new(1, -22, 1, -134),
+		Size = UDim2.fromOffset(180, 18),
 		Text = "◈ STEALTH",
 		TextSize = 12,
 		Font = UI.FontMono,
@@ -603,6 +643,45 @@ local function buildHUD()
 		Visible = false,
 		Parent = hudRoot,
 	})
+
+	-- Minimalist Killer Bloodlust / Mimic Beast Timer / SpinJump Passive strip above ability icons
+	passiveStrip = UI.apply(Instance.new("Frame"), {
+		AnchorPoint = Vector2.new(1, 1),
+		Position = UDim2.new(1, -20, 1, -106),
+		Size = UDim2.fromOffset(184, 22),
+		BackgroundTransparency = 1,
+		Visible = false,
+		Parent = hudRoot,
+	})
+	passiveLabel = UI.label({
+		Position = UDim2.fromOffset(0, 0),
+		Size = UDim2.new(1, 0, 0, 14),
+		Text = "",
+		TextSize = 11,
+		Font = UI.FontMono,
+		TextColor3 = CRIMSON_TEXT,
+		TextStrokeColor3 = Color3.fromRGB(6, 2, 4),
+		TextStrokeTransparency = 0.2,
+		TextXAlignment = Enum.TextXAlignment.Right,
+		Parent = passiveStrip,
+	})
+	passiveTrack = UI.apply(Instance.new("Frame"), {
+		Position = UDim2.fromOffset(0, 16),
+		Size = UDim2.new(1, 0, 0, 5),
+		BackgroundColor3 = Color3.fromRGB(48, 12, 18),
+		BackgroundTransparency = 0.3,
+		BorderSizePixel = 0,
+		ClipsDescendants = true,
+		Parent = passiveStrip,
+	})
+	UI.corner(passiveTrack, 2)
+	passiveFill = UI.apply(Instance.new("Frame"), {
+		Size = UDim2.fromScale(0, 1),
+		BackgroundColor3 = CRIMSON,
+		BorderSizePixel = 0,
+		Parent = passiveTrack,
+	})
+	UI.corner(passiveFill, 2)
 
 	-- 6. Minimalist Showdown Super Rings Strip (bottom-center, zero box, zero clipping!)
 	superStrip = UI.apply(Instance.new("Frame"), {
@@ -616,7 +695,7 @@ local function buildHUD()
 	superLabel = UI.label({
 		Position = UDim2.fromOffset(0, 0),
 		Size = UDim2.new(1, 0, 0, 16),
-		Text = "★ SUPER  60 / 60",
+		Text = "★ SUPER HP  150 / 150",
 		TextSize = 14,
 		Font = UI.FontMono,
 		TextColor3 = GOLD_SUPER,
@@ -831,6 +910,25 @@ local function rebuildTeam()
 		chosenStar.Position = UDim2.fromOffset(1, 1)
 		chosenStar.Visible = false
 		chosenStar.ZIndex = 4
+
+		-- Tiny Hero Emblem badge in bottom-right corner of survivor avatar
+		local heroId = if target then tostring(target:GetAttribute("HeroId") or "") else ""
+		local emblemId = GameConfigs.Emblems[heroId]
+		if type(emblemId) == "string" and emblemId ~= "" then
+			UI.apply(Instance.new("ImageLabel"), {
+				Name = "HeroEmblem",
+				AnchorPoint = Vector2.new(1, 1),
+				Position = UDim2.new(1, -1, 1, -1),
+				Size = UDim2.fromOffset(15, 15),
+				BackgroundColor3 = Color3.fromRGB(10, 10, 14),
+				BackgroundTransparency = 0.25,
+				BorderSizePixel = 0,
+				Image = emblemId,
+				ScaleType = Enum.ScaleType.Fit,
+				ZIndex = 4,
+				Parent = avatarFrame,
+			})
+		end
 
 		-- Crisp 32x32 pixel status symbol right beside the avatar (Heart / Cracked / Cage / Skull)
 		local statusIcon = makeAtlasIcon(root, ICON.HeartFull, UDim2.fromOffset(32, 32), Color3.new(1, 1, 1))
@@ -1288,11 +1386,18 @@ local function showResults(results: { [string]: unknown })
 	local outcome = results.Outcome
 	local title = if outcome == "Win" then "VICTORY" elseif outcome == "Loss" then "DEFEAT" else "DRAW"
 	local accent = if outcome == "Win" then Colors.Good elseif outcome == "Loss" then Colors.Bad else Colors.Gold
+	if outcome == "Win" then
+		Sfx.play("UI_QuestComplete")
+	elseif outcome == "Loss" then
+		Sfx.play("UI_Error")
+	else
+		Sfx.play("UI_OpenChannel")
+	end
 
 	local panel = UI.glitchPanel({
 		AnchorPoint = Vector2.new(0.5, 0.5),
 		Position = UDim2.fromScale(0.5, 0.54),
-		Size = UDim2.fromOffset(480, 340),
+		Size = UDim2.fromOffset(490, 390),
 		BackgroundTransparency = 0.04,
 		ZIndex = 40,
 		Parent = gui,
@@ -1301,6 +1406,31 @@ local function showResults(results: { [string]: unknown })
 	resultsPanel = panel
 	UI.padding(panel, 18)
 	UI.list(panel, 8)
+
+	-- Show local player's Hero or Killer Emblem on the Results screen!
+	local charKey = if isKiller()
+		then tostring(player:GetAttribute("KillerId") or "")
+		else tostring(player:GetAttribute("HeroId") or "")
+	local resEmblem = GameConfigs.Emblems[charKey]
+	if type(resEmblem) == "string" and resEmblem ~= "" then
+		local badgeRow = UI.apply(Instance.new("Frame"), {
+			LayoutOrder = 0,
+			Size = UDim2.new(1, 0, 0, 56),
+			BackgroundTransparency = 1,
+			ZIndex = 41,
+			Parent = panel,
+		})
+		UI.apply(Instance.new("ImageLabel"), {
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Position = UDim2.fromScale(0.5, 0.5),
+			Size = UDim2.fromOffset(54, 54),
+			BackgroundTransparency = 1,
+			Image = resEmblem,
+			ScaleType = Enum.ScaleType.Fit,
+			ZIndex = 42,
+			Parent = badgeRow,
+		})
+	end
 
 	local lines: { { Text: string, Size: number, Color: Color3 } } = {
 		{ Text = title, Size = 38, Color = accent },
@@ -1483,11 +1613,31 @@ local function updateFrame(dt: number)
 	local showSuperStrip = superMaxRings > 0 and matchState == "Showdown"
 	local showSurvivorVitals = (not killerRole) and (not isSuper)
 	ringsHolder.Visible = showSurvivorVitals
+	ringBoostHint.Visible = false
 	if showSurvivorVitals then
 		local ringsVal = player:GetAttribute("Rings")
 		local ringCount = if type(ringsVal) == "number" then ringsVal else 0
 		ringsLabel.Text = `RINGS: {ringCount}`
-		ringsLabel.TextColor3 = if ringCount > 0 then CRIMSON_TEXT else Color3.fromRGB(165, 42, 48)
+		local heroId = tostring(player:GetAttribute("HeroId") or "")
+		if heroId == "ModernSpeedster" then
+			local boosting = player:GetAttribute("RingBoostActive") == true
+			ringBoostHint.Visible = true
+			if boosting then
+				ringBoostHint.Text = if ringCount < 10 then "⚡ RING BOOST [NO SHIELD!]" else "⚡ RING BOOST ACTIVE"
+				ringBoostHint.TextColor3 = if ringCount < 10 then Color3.fromRGB(255, 86, 68) else Color3.fromRGB(56, 224, 255)
+				ringsLabel.TextColor3 = Color3.fromRGB(56, 224, 255)
+			elseif ringCount >= 10 then
+				ringBoostHint.Text = "⚡ HOLD [V] RING BOOST (READY)"
+				ringBoostHint.TextColor3 = Color3.fromRGB(255, 218, 56)
+				ringsLabel.TextColor3 = Color3.fromRGB(255, 218, 56)
+			else
+				ringBoostHint.Text = `RING BOOST: {ringCount}/10 RINGS`
+				ringBoostHint.TextColor3 = Color3.fromRGB(175, 92, 98)
+				ringsLabel.TextColor3 = CRIMSON_TEXT
+			end
+		else
+			ringsLabel.TextColor3 = if ringCount > 0 then CRIMSON_TEXT else Color3.fromRGB(165, 42, 48)
+		end
 		ringsIcon.ImageTransparency = if ringCount > 0 then 0 else 0.45
 
 		local stamina, maxStamina = MovementController.GetStamina()
@@ -1512,11 +1662,13 @@ local function updateFrame(dt: number)
 		stmFill.BackgroundTransparency = 1 - stmAlpha
 	end
 
-	-- 4. Bottom-Right Delicate Glowing Crimson Ability Icons
+	-- 4. Bottom-Right Delicate Glowing Ability Icons (Q / E / F / C!)
 	abilitySlot1.Root.Visible = false
 	abilitySlot2.Root.Visible = false
 	abilitySlot3.Root.Visible = false
+	abilitySlot4.Root.Visible = false
 	stealthWhisper.Visible = false
+	passiveStrip.Visible = false
 
 	if killerRole then
 		local killerId = tostring(player:GetAttribute("KillerId") or "")
@@ -1524,21 +1676,69 @@ local function updateFrame(dt: number)
 		if pair ~= nil then
 			local ic1 = killerIconFor(killerId, "Primary")
 			local ic2 = killerIconFor(killerId, "Secondary")
+			local primarySpec = pair.Primary
+			local secondaryTitle = pair.Secondary.ShortLabel or pair.Secondary.DisplayName
+			local primaryAccent = CRIMSON
+			local secondaryAccent = CRIMSON
+
+			if killerId == "OriginalX" then
+				local bl = tonumber(player:GetAttribute("KillerBloodlust")) or 0
+				local ready = bl >= GameConfigs.Passives.Bloodlust.Max
+				passiveStrip.Visible = true
+				passiveTrack.Visible = true
+				passiveFill.Size = UDim2.fromScale(math.clamp(bl / 100, 0, 1), 1)
+				passiveFill.BackgroundColor3 = if ready then Color3.fromRGB(255, 48, 68) else Color3.fromRGB(190, 26, 44)
+				passiveLabel.Text = if ready then "★ BLOODLUST 100% — [Q] PURSUIT!" else `BLOODLUST  {math.floor(bl)}%`
+				passiveLabel.TextColor3 = if ready then Color3.fromRGB(255, 82, 92) else CRIMSON_TEXT
+				if not ready then
+					primaryAccent = Color3.fromRGB(128, 48, 56)
+				end
+			elseif killerId == "Mimic" then
+				local form = tostring(player:GetAttribute("MimicForm") or "Disguise")
+				if form == "TrueForm" then
+					if pair.AlternatePrimary ~= nil then
+						primarySpec = pair.AlternatePrimary
+					end
+					local endsAt = tonumber(player:GetAttribute("MimicBeastEndsAt")) or 0
+					local left = math.max(0, endsAt - serverNow())
+					secondaryTitle = "REVERT"
+					secondaryAccent = Color3.fromRGB(255, 58, 92)
+					passiveStrip.Visible = true
+					passiveTrack.Visible = true
+					passiveFill.Size = UDim2.fromScale(math.clamp(left / GameConfigs.Passives.MimicForm.BeastDurationSeconds, 0, 1), 1)
+					passiveFill.BackgroundColor3 = Color3.fromRGB(238, 28, 64)
+					passiveLabel.Text = string.format("BLACK SUN FORM  %.1fs", left)
+					passiveLabel.TextColor3 = Color3.fromRGB(255, 76, 108)
+				else
+					secondaryTitle = "TRUE FORM"
+					passiveStrip.Visible = true
+					passiveTrack.Visible = false
+					passiveLabel.Text = "DISGUISE  [R] TRANSFORM"
+					passiveLabel.TextColor3 = Color3.fromRGB(98, 178, 255)
+				end
+			elseif killerId == "ClassicX" then
+				local sjCd = MovementController.GetAbilityCooldownRemaining("Passive_SpinJump")
+				passiveStrip.Visible = true
+				passiveTrack.Visible = false
+				passiveLabel.Text = if sjCd > 0.05 then string.format("SPIN JUMP  %.1fs", sjCd) else "[V / 2xSPACE] SPIN JUMP"
+				passiveLabel.TextColor3 = CRIMSON_TEXT
+			end
+
 			abilitySlot1.SetState(
 				MovementController.GetAbilityCooldownRemaining("Primary"),
-				pair.Primary.CooldownSeconds,
-				pair.Primary.DisplayName,
+				primarySpec.CooldownSeconds,
+				primarySpec.ShortLabel or primarySpec.DisplayName,
 				"Q",
 				ic1[1], ic1[2],
-				CRIMSON
+				primaryAccent
 			)
 			abilitySlot2.SetState(
 				MovementController.GetAbilityCooldownRemaining("Secondary"),
 				pair.Secondary.CooldownSeconds,
-				pair.Secondary.DisplayName,
+				secondaryTitle,
 				"R",
 				ic2[1], ic2[2],
-				CRIMSON
+				secondaryAccent
 			)
 		end
 		stealthWhisper.Visible = player:GetAttribute("KillerStealth") == true
@@ -1567,47 +1767,70 @@ local function updateFrame(dt: number)
 			ICON.Dash[1], ICON.Dash[2],
 			GOLD_SUPER
 		)
+		abilitySlot4.SetState(
+			MovementController.GetAbilityCooldownRemaining("Hero_C"),
+			18,
+			"AWAKEN",
+			"C",
+			ICON.Flame[1], ICON.Flame[2],
+			GOLD_SUPER
+		)
 	else
-		local className = tostring(player:GetAttribute("SurvivorClass") or "")
-		if className == "Stunner" then
-			local spec = GameConfigs.ClassAbilities.Stunner
+		local heroId = tostring(player:GetAttribute("HeroId") or "Speedster")
+		if heroId == "Speedster" then
+			local sjCd = MovementController.GetAbilityCooldownRemaining("Passive_SpinJump")
+			passiveStrip.Visible = true
+			passiveTrack.Visible = false
+			passiveLabel.Text = if sjCd > 0.05 then string.format("SPIN JUMP  %.1fs", sjCd) else "[V / 2xSPACE] SPIN JUMP"
+			passiveLabel.TextColor3 = Color3.fromRGB(72, 198, 255)
+		end
+		local kit = GameConfigs.HeroAbilities[heroId] or GameConfigs.HeroAbilities.Speedster
+		if kit ~= nil then
 			abilitySlot1.SetState(
-				MovementController.GetAbilityCooldownRemaining("Class"),
-				spec.CooldownSeconds,
-				"BASH",
+				MovementController.GetAbilityCooldownRemaining("Hero_Q"),
+				kit.Q.CooldownSeconds,
+				kit.Q.ShortLabel,
+				"Q",
+				ICON.Dash[1], ICON.Dash[2],
+				kit.Q.Color
+			)
+			abilitySlot2.SetState(
+				MovementController.GetAbilityCooldownRemaining("Hero_E"),
+				kit.E.CooldownSeconds,
+				kit.E.ShortLabel,
+				"E",
+				ICON.Ward[1], ICON.Ward[2],
+				kit.E.Color
+			)
+			abilitySlot3.SetState(
+				MovementController.GetAbilityCooldownRemaining("Hero_F"),
+				kit.F.CooldownSeconds,
+				kit.F.ShortLabel,
 				"F",
 				ICON.Bolt[1], ICON.Bolt[2],
-				CRIMSON
+				kit.F.Color
 			)
-		elseif className == "Controller" then
-			local spec = GameConfigs.ClassAbilities.Controller
-			abilitySlot1.SetState(
-				MovementController.GetAbilityCooldownRemaining("Class"),
-				spec.CooldownSeconds,
-				"PSYCHIC",
-				"F",
-				ICON.Eye[1], ICON.Eye[2],
-				CRIMSON
-			)
-		elseif className == "Scanner" then
-			abilitySlot1.SetState(0, 1, "SCANNER", "PSV", ICON.Eye[1], ICON.Eye[2], CRIMSON)
-		elseif className == "Runner" then
-			abilitySlot1.SetState(0, 1, "RUNNER", "PSV", ICON.Speedo[1], ICON.Speedo[2], CRIMSON)
 		end
-		-- Team Ping icon always available to Survivors on [G]
-		abilitySlot2.SetState(0, 1, "PING", "G", ICON.Ping[1], ICON.Ping[2], CRIMSON)
+		local awakenReady = player:GetAttribute("AwakenReady") == true
+		if awakenReady then
+			abilitySlot4.SetState(0, 1, "AWAKEN!", "C", ICON.Flame[1], ICON.Flame[2], GOLD_SUPER)
+		elseif chosenUserId == player.UserId then
+			abilitySlot4.SetState(0, 1, "7/7", "C", ICON.Flame[1], ICON.Flame[2], Color3.fromRGB(130, 108, 42))
+		else
+			abilitySlot4.SetState(0, 1, "PING", "G", ICON.Ping[1], ICON.Ping[2], CRIMSON)
+		end
 	end
 
-	-- 5. Minimalist Showdown Super Rings Strip & 1v1 Duel Boss Bar
+	-- 5. Minimalist Showdown Super HP Strip & 1v1 Duel Boss Bar
 	if showSuperStrip then
 		superStrip.Visible = true
 		local ratio = math.clamp(superRings / superMaxRings, 0, 1)
 		superFill.Size = UDim2.fromScale(ratio, 1)
-		local lowRings = superRings <= 15
-		local col = if lowRings then CRIMSON else GOLD_SUPER
+		local lowHP = superRings <= 45
+		local col = if lowHP then CRIMSON else GOLD_SUPER
 		superFill.BackgroundColor3 = col
 		superLabel.TextColor3 = col
-		superLabel.Text = `★ SUPER  {superRings} / {superMaxRings}`
+		superLabel.Text = `★ SUPER HP  {math.ceil(superRings)} / {math.ceil(superMaxRings)}`
 	else
 		superStrip.Visible = false
 	end
@@ -1753,9 +1976,33 @@ function HUDController.Start()
 		end
 	end)
 
+	events.AbilityFeedback.OnClientEvent:Connect(function(payload: unknown)
+		if type(payload) ~= "table" then
+			return
+		end
+		local err = (payload :: { [string]: any }).Error
+		if err == "NeedBloodlust" then
+			toast("BLOODLUST MUST REACH 100% FOR CRIMSON PURSUIT!", CRIMSON_TEXT)
+			Sfx.play("UI_Error")
+		elseif err == "NoTargetLoS" then
+			toast("NO SURVIVOR IN LINE OF SIGHT (15-65 STUDS)", Color3.fromRGB(255, 168, 72))
+			Sfx.play("UI_Error")
+		elseif err == "Need10Rings" then
+			toast("NEED AT LEAST 10 RINGS TO IGNITE RING BOOST!", Color3.fromRGB(255, 210, 64))
+			Sfx.play("UI_Error")
+		end
+	end)
+
 	events.MatchResults.OnClientEvent:Connect(function(results: unknown)
 		if type(results) == "table" then
 			showResults(results :: { [string]: unknown })
+		end
+	end)
+
+	player:GetAttributeChangedSignal("AwakenReady"):Connect(function()
+		if player:GetAttribute("AwakenReady") == true then
+			UI.flash(gui, "★ PRESS [C] TO AWAKEN — UNLEASH CHAOS!", GOLD_SUPER, 4.5, 0.24)
+			Sfx.play("ABL_Awaken", 0.75)
 		end
 	end)
 
@@ -1786,6 +2033,8 @@ function HUDController.Start()
 			closePingWheel()
 		end
 	end)
+
+	-- Dev/test tools live in AdminPanelController (right side, arena only).
 
 	RunService.RenderStepped:Connect(updateFrame)
 end

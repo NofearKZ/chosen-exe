@@ -17,7 +17,7 @@
 		local health = HealthSystem.new(survivors, classes)
 		health.Eliminated:Connect(function(player, reason) end)
 		health:Start()
-		health:Hit(survivor, killer)
+		health:ApplyHit(survivor, killer)
 		health:Destroy()
 ]]
 
@@ -408,7 +408,7 @@ function HealthSystem.GetCocoonPositions(self: HealthSystem): { Vector3 }
 end
 
 -- Applies one Killer hit. Returns what happened, or nil if the hit was ignored.
-function HealthSystem.Hit(self: HealthSystem, player: Player, attacker: Player?): HitResult?
+function HealthSystem.ApplyHit(self: HealthSystem, player: Player, attacker: Player?): HitResult?
 	local record = self._records[player]
 	if record == nil or self._destroyed then
 		return nil
@@ -418,22 +418,89 @@ function HealthSystem.Hit(self: HealthSystem, player: Player, attacker: Player?)
 		return nil
 	end
 
+	-- Energy Shield / Kinetic Barrier / Guardian Counter Guard absorbs 1 incoming Killer hit with zero ring loss!
+	if record.State == "Healthy" or record.State == "Injured" then
+		local shieldUntil = player:GetAttribute("EnergyShieldUntil")
+		local shieldHits = player:GetAttribute("EnergyShieldHits")
+		if type(shieldUntil) == "number" and serverNow() < shieldUntil and type(shieldHits) == "number" and shieldHits > 0 then
+			record.LastHitAt = now
+			local remaining = shieldHits - 1
+			if remaining <= 0 then
+				player:SetAttribute("EnergyShieldUntil", nil)
+				player:SetAttribute("EnergyShieldHits", nil)
+			else
+				player:SetAttribute("EnergyShieldHits", remaining)
+			end
+			local counterUntil = player:GetAttribute("CounterGuardUntil")
+			local isCounterParry = type(counterUntil) == "number" and serverNow() < counterUntil
+			if isCounterParry then
+				player:SetAttribute("CounterGuardUntil", nil)
+			end
+			player:SetAttribute("SpeedBoostUntil", serverNow() + (if isCounterParry then 1.8 else 1.2))
+			local root = getRoot(player)
+			if root ~= nil then
+				Remotes.Events.GameVFX:FireAllClients(
+					if isCounterParry then "CounterParry" else "ShieldBlock",
+					root.Position,
+					{ UserId = player.UserId }
+				)
+				if attacker ~= nil and attacker.Parent ~= nil then
+					local aRoot = getRoot(attacker)
+					local unstop = attacker:GetAttribute("UnstoppableUntil")
+					local isUnstop = type(unstop) == "number" and serverNow() < unstop
+					local heavyRes = if attacker:GetAttribute("KillerId") == "AncientX"
+						then GameConfigs.Passives.HeavyPresence.StunResistance
+						else 0
+					if isCounterParry then
+						local stunDur = 2.2 * (1 - heavyRes) * (if isUnstop then 0.35 else 1.0)
+						attacker:SetAttribute("StunnedUntil", serverNow() + stunDur)
+					end
+					if aRoot ~= nil and (not isUnstop or isCounterParry) then
+						local away = Vector3.new(aRoot.Position.X - root.Position.X, 0, aRoot.Position.Z - root.Position.Z)
+						local dir = if away.Magnitude > 0.05 then away.Unit else -root.CFrame.LookVector
+						local kbForce = if isCounterParry then 72 else 38
+						if isUnstop then
+							kbForce *= 0.4
+						elseif heavyRes > 0 then
+							kbForce *= (1 - GameConfigs.Passives.HeavyPresence.KnockbackResistance)
+						end
+						Remotes.Events.ApplyKnockback:FireClient(attacker, dir * kbForce + Vector3.new(0, if isCounterParry then 20 else 12, 0))
+					end
+				end
+			end
+			return nil
+		end
+	end
+
 	local result: HitResult? = nil
 	if record.State == "Healthy" then
 		record.LastHitAt = now
-		local scattered = math.min(record.Rings, HealthConfig.ScatteredRingsOnHit)
-		record.Rings = 0
+		local ringsPerHit = HealthConfig.RingsLostPerHit or 10
 		local boost = if record.Class == "Stunner"
 			then HealthConfig.StunnerSpeedBoostSeconds
 			else HealthConfig.HealthyHitSpeedBoostSeconds
 		if player.Parent ~= nil then
 			player:SetAttribute("SpeedBoostUntil", serverNow() + boost)
 		end
+
 		local root = getRoot(player)
-		if root ~= nil and scattered > 0 then
-			self.RingsScattered:Fire(root.Position, scattered)
+		if record.Rings >= ringsPerHit then
+			-- Ring-shield absorbs the blow: -10 rings, scatter pickups, stay Healthy!
+			record.Rings -= ringsPerHit
+			local scattered = math.min(ringsPerHit, HealthConfig.ScatteredRingsOnHit)
+			if root ~= nil and scattered > 0 then
+				self.RingsScattered:Fire(root.Position, scattered)
+			end
+			self:_publish(record)
+		else
+			-- Fewer than 10 rings remaining: drop remaining rings and transition to Injured!
+			local scattered = math.min(record.Rings, HealthConfig.ScatteredRingsOnHit)
+			record.Rings = 0
+			if root ~= nil and scattered > 0 then
+				self.RingsScattered:Fire(root.Position, scattered)
+			end
+			self:_setState(record, "Injured")
 		end
-		self:_setState(record, "Injured")
 		result = "RingHit"
 	elseif record.State == "Injured" then
 		record.LastHitAt = now
@@ -461,11 +528,38 @@ function HealthSystem.AddRings(self: HealthSystem, player: Player, amount: numbe
 		return
 	end
 	record.Rings += math.floor(amount)
-	if record.State == "Injured" and record.Rings > 0 then
+	local healNeeded = HealthConfig.RingsToHealInjured or 1
+	if record.State == "Injured" and record.Rings >= healNeeded then
 		self:_setState(record, "Healthy")
 	else
 		self:_publish(record)
 	end
+end
+
+-- Spends rings (used by ModernSpeedster Ring Boost). Returns actual rings spent.
+function HealthSystem.SpendRings(self: HealthSystem, player: Player, amount: number): number
+	local record = self._records[player]
+	if record == nil or amount <= 0 then
+		return 0
+	end
+	local spend = math.min(record.Rings, amount)
+	if spend <= 0 then
+		return 0
+	end
+	record.Rings = math.max(0, record.Rings - spend)
+	self:_publish(record)
+	return spend
+end
+
+-- Restores an Injured survivor back to Healthy (used by Rabbit Heal Pulse).
+function HealthSystem.HealToHealthy(self: HealthSystem, player: Player): boolean
+	local record = self._records[player]
+	if record == nil or record.State ~= "Injured" then
+		return false
+	end
+	record.Rings = math.max(record.Rings, 1)
+	self:_setState(record, "Healthy")
+	return true
 end
 
 -- Starts/stops a rescuer holding the interaction on a cocooned teammate.

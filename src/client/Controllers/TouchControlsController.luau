@@ -35,7 +35,12 @@ local killerGroup: Frame
 -- Dynamic buttons
 local sprintBtn: TextButton
 local interactBtn: TextButton
+local skillQBtn: TextButton
+local skillEBtn: TextButton
 local classSkillBtn: TextButton
+local awakenBtn: TextButton
+local superCBtn: TextButton
+local attackBtn: TextButton
 local kickBtn: TextButton
 
 local function makeTouchButton(parent: Instance, text: string, pos: UDim2, size: UDim2, accent: Color3): TextButton
@@ -94,11 +99,27 @@ function TouchControlsController.Start()
 	gui = UI.screen("TouchControlsGui", 15)
 	rootFrame = UI.apply(Instance.new("Frame"), {
 		Name = "TouchRoot",
+		AnchorPoint = Vector2.new(1, 1),
+		Position = UDim2.fromScale(1, 1),
 		Size = UDim2.fromScale(1, 1),
 		BackgroundTransparency = 1,
 		Visible = false,
 		Parent = gui,
 	})
+	local touchScale = Instance.new("UIScale")
+	touchScale.Parent = rootFrame
+	local function syncTouchScale()
+		local cam = workspace.CurrentCamera
+		if cam == nil then
+			return
+		end
+		local vp = cam.ViewportSize
+		touchScale.Scale = if vp.Y < 460 or vp.X < 840 then 0.74 else 1.0
+	end
+	syncTouchScale()
+	if workspace.CurrentCamera ~= nil then
+		workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(syncTouchScale)
+	end
 
 	-- SURVIVOR TOUCH CLUSTER (right side, above ability dock)
 	survivorGroup = UI.apply(Instance.new("Frame"), {
@@ -133,19 +154,53 @@ function TouchControlsController.Start()
 		UDim2.fromOffset(66, 56),
 		Colors.AccentCyan
 	)
-	vaultBtn.Activated:Connect(function()
+	vaultBtn.MouseButton1Down:Connect(function()
 		MovementController.TriggerVault()
 	end)
 
 	classSkillBtn = makeTouchButton(
 		survivorGroup,
-		"SKILL",
+		"SKILL F",
 		UDim2.new(1, -96, 1, -196),
-		UDim2.fromOffset(66, 56),
+		UDim2.fromOffset(66, 54),
 		Colors.Gold
 	)
-	classSkillBtn.Activated:Connect(function()
-		MovementController.TriggerClassAbility()
+	classSkillBtn.MouseButton1Down:Connect(function()
+		MovementController.TriggerHeroAbility("F")
+	end)
+
+	skillQBtn = makeTouchButton(
+		survivorGroup,
+		"SKILL Q",
+		UDim2.new(1, -172, 1, -118),
+		UDim2.fromOffset(64, 54),
+		Colors.AccentCyan
+	)
+	skillQBtn.MouseButton1Down:Connect(function()
+		MovementController.TriggerHeroAbility("Q")
+	end)
+
+	skillEBtn = makeTouchButton(
+		survivorGroup,
+		"SKILL E",
+		UDim2.new(1, -172, 1, -182),
+		UDim2.fromOffset(64, 54),
+		Colors.Emerald
+	)
+	skillEBtn.MouseButton1Down:Connect(function()
+		MovementController.TriggerHeroAbility("E")
+	end)
+
+	awakenBtn = makeTouchButton(
+		survivorGroup,
+		"★ AWAKEN",
+		UDim2.new(1, -18, 1, -270),
+		UDim2.fromOffset(108, 52),
+		Colors.Chosen
+	)
+	awakenBtn.Visible = false
+	awakenBtn.MouseButton1Down:Connect(function()
+		MovementController.TriggerHeroAbility("C")
 	end)
 
 	-- SUPER FORM TOUCH CLUSTER
@@ -163,7 +218,7 @@ function TouchControlsController.Start()
 		UDim2.fromOffset(76, 76),
 		Colors.Gold
 	)
-	strikeBtn.Activated:Connect(function()
+	strikeBtn.MouseButton1Down:Connect(function()
 		MovementController.TriggerSuperAbility("HomingStrike")
 	end)
 
@@ -174,7 +229,7 @@ function TouchControlsController.Start()
 		UDim2.fromOffset(66, 66),
 		Colors.Gold
 	)
-	burstBtn.Activated:Connect(function()
+	burstBtn.MouseButton1Down:Connect(function()
 		MovementController.TriggerSuperAbility("ChaosBurst")
 	end)
 
@@ -185,18 +240,29 @@ function TouchControlsController.Start()
 		UDim2.fromOffset(66, 56),
 		Colors.AccentCyan
 	)
-	dashBtn.Activated:Connect(function()
+	dashBtn.MouseButton1Down:Connect(function()
 		MovementController.TriggerSuperAbility("AuraDash")
 	end)
 
 	local hoverBtn = makeTouchButton(
 		superGroup,
-		"HOVER",
+		"FLY ▲",
 		UDim2.new(1, -96, 1, -196),
 		UDim2.fromOffset(66, 56),
 		Colors.Chosen
 	)
 	bindHold(hoverBtn, MovementController.SetTouchHover, Colors.Chosen)
+
+	superCBtn = makeTouchButton(
+		superGroup,
+		"AWAKEN C",
+		UDim2.new(1, -172, 1, -118),
+		UDim2.fromOffset(72, 56),
+		Colors.Gold
+	)
+	superCBtn.MouseButton1Down:Connect(function()
+		MovementController.TriggerHeroAbility("C")
+	end)
 
 	-- KILLER TOUCH CLUSTER
 	killerGroup = UI.apply(Instance.new("Frame"), {
@@ -206,15 +272,24 @@ function TouchControlsController.Start()
 		Visible = false,
 		Parent = rootFrame,
 	})
-	local attackBtn = makeTouchButton(
+	attackBtn = makeTouchButton(
 		killerGroup,
 		"ATTACK",
 		UDim2.new(1, -18, 1, -118),
-		UDim2.fromOffset(82, 82),
+		UDim2.fromOffset(86, 86),
 		Colors.Killer
 	)
-	attackBtn.Activated:Connect(function()
-		InteractionController.TriggerKillerAttack()
+	attackBtn.MouseButton1Down:Connect(function()
+		if InteractionController.TriggerKillerAttack() then
+			attackBtn.BackgroundColor3 = Colors.Killer
+			attackBtn.TextColor3 = Colors.Background
+			task.delay(0.14, function()
+				if attackBtn.Parent ~= nil then
+					attackBtn.BackgroundColor3 = Colors.Panel
+					attackBtn.TextColor3 = Colors.Text
+				end
+			end)
+		end
 	end)
 
 	local qBtn = makeTouchButton(
@@ -224,7 +299,7 @@ function TouchControlsController.Start()
 		UDim2.fromOffset(66, 62),
 		Colors.Killer
 	)
-	qBtn.Activated:Connect(function()
+	qBtn.MouseButton1Down:Connect(function()
 		MovementController.TriggerKillerAbility("Primary")
 	end)
 
@@ -235,7 +310,7 @@ function TouchControlsController.Start()
 		UDim2.fromOffset(66, 58),
 		Colors.Killer
 	)
-	rBtn.Activated:Connect(function()
+	rBtn.MouseButton1Down:Connect(function()
 		MovementController.TriggerKillerAbility("Secondary")
 	end)
 
@@ -246,7 +321,7 @@ function TouchControlsController.Start()
 		UDim2.fromOffset(70, 56),
 		Colors.Gold
 	)
-	kickBtn.Activated:Connect(function()
+	kickBtn.MouseButton1Down:Connect(function()
 		InteractionController.SetTouchInteract(true)
 		task.defer(function()
 			InteractionController.SetTouchInteract(false)
@@ -271,10 +346,20 @@ function TouchControlsController.Start()
 			interactBtn.Visible = targetKind == "Altar" or targetKind == "Cocoon"
 			interactBtn.Text = if targetKind == "Cocoon" then "HOLD\nRESCUE" else "HOLD\nCHARGE"
 
-			local class = player:GetAttribute("SurvivorClass")
-			classSkillBtn.Visible = class == "Stunner" or class == "Controller"
+			skillQBtn.Visible = true
+			skillEBtn.Visible = true
+			classSkillBtn.Visible = true
+			awakenBtn.Visible = player:GetAttribute("AwakenReady") == true
 		elseif killerGroup.Visible then
 			kickBtn.Visible = InteractionController.GetTargetKind() == "Kick"
+			local cd = InteractionController.GetAttackCooldownRemaining()
+			if cd > 0.05 then
+				attackBtn.Text = string.format("ATTACK\n%.1fs", cd)
+				attackBtn.BackgroundTransparency = 0.55
+			else
+				attackBtn.Text = "ATTACK"
+				attackBtn.BackgroundTransparency = 0.24
+			end
 		end
 	end)
 end

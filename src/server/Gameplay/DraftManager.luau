@@ -1,28 +1,21 @@
 --!strict
 --[[
 	DraftManager (server, Ranked only, one instance per match)
-	30-second draft over the fixed Tournament Pool (gacha styles are disabled in Ranked):
+	32-second Ranked Style-Ban Draft (NO TournamentPool — all 26 Styles & all 4 Killers participate!):
 
-	  Ban (10 s):    the Killer bans 1 survivor hero; survivors vote to ban 1 killer
-	                 (most votes wins, ties are random, no votes = no ban).
-	  Pick (15 s):   survivors pick unique heroes (first come, no duplicates, not banned);
-	                 the Killer picks blind (hidden from survivors until the reveal).
-	  Reveal (5 s):  everything is shown. Players who did not pick get a random valid choice.
-
-	Each player gets a tailored DraftStateChanged payload, so nothing hidden leaks:
-	survivors never see the Killer's ban choice or pick before it is locked/revealed,
-	and the Killer never sees the survivors' vote.
-
-	Usage:
-		local draft = DraftManager.new(killer, survivors, announcement)
-		local result = draft:Run() -- yields ~30 s
-		draft:Destroy()
+	  Ban (12 s):    Killer bans up to 2 Survivor Styles from the full Style catalog;
+	                 Survivors vote to ban 1 Killer out of all 4 Killers.
+	  Pick (15 s):   Survivors pick any of their OWNED non-banned Styles (with starter Styles
+	                 always available as fallback if a player's owned styles were banned);
+	                 Killer blind-picks any non-banned Killer.
+	  Reveal (5 s):  Full lineup of Styles and Killer is revealed.
 ]]
 
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local GameConfigs = require(ReplicatedStorage.Shared.Configs.GameConfigs)
 local Remotes = require(ReplicatedStorage.Shared.Remotes)
+local PlayerDataManager = require(script.Parent.Parent.Core.PlayerDataManager)
 local MatchEventsManager = require(script.Parent.MatchEventsManager)
 
 type Announcement = MatchEventsManager.Announcement
@@ -30,14 +23,46 @@ type Announcement = MatchEventsManager.Announcement
 export type Phase = "Ban" | "Pick" | "Reveal"
 
 export type DraftResult = {
+	SurvivorStyles: { [Player]: string },
 	SurvivorHeroes: { [Player]: string },
 	KillerId: string,
-	BannedSurvivorHero: string?,
+	BannedStyles: { string },
 	BannedKiller: string?,
 }
 
 local DraftConfig = GameConfigs.Draft
-local POOL = DraftConfig.TournamentPool
+local MAX_STYLE_BANS = (DraftConfig :: any).KillerBansStyles or 2
+
+local RARITY_RANK: { [string]: number } = {
+	Mythic = 5,
+	Legendary = 4,
+	Epic = 3,
+	Rare = 2,
+	Common = 1,
+}
+
+local ALL_STYLES: { string } = {}
+for styleId in GameConfigs.Styles do
+	table.insert(ALL_STYLES, styleId)
+end
+table.sort(ALL_STYLES, function(a, b)
+	local sa = GameConfigs.Styles[a]
+	local sb = GameConfigs.Styles[b]
+	local ra = if sa then (RARITY_RANK[sa.Rarity] or 0) else 0
+	local rb = if sb then (RARITY_RANK[sb.Rarity] or 0) else 0
+	if ra ~= rb then
+		return ra > rb
+	end
+	return a < b
+end)
+
+local ALL_KILLERS: { string } = {}
+for killerId in GameConfigs.Killers do
+	table.insert(ALL_KILLERS, killerId)
+end
+table.sort(ALL_KILLERS)
+
+local FALLBACK_STYLES = { "TwinTail_Default", "Hammer_Default", "Rabbit_Default" }
 
 local DraftManager = {}
 DraftManager.__index = DraftManager
@@ -46,12 +71,13 @@ type DraftFields = {
 	Killer: Player?,
 	Survivors: { Player },
 	Announcement: Announcement?,
+	_ownedByPlayer: { [Player]: { string } },
 	_phase: Phase,
-	_phaseEndsAt: number, -- server time
-	_killerBan: string?,
+	_phaseEndsAt: number,
+	_killerBans: { string },
 	_survivorVotes: { [Player]: string },
 	_bannedKiller: string?,
-	_picks: { [Player]: string },
+	_picks: { [Player]: string }, -- survivor -> styleId
 	_killerPick: string?,
 	_random: Random,
 	_connections: { RBXScriptConnection },
@@ -64,14 +90,45 @@ local function serverNow(): number
 	return workspace:GetServerTimeNow()
 end
 
+local function collectOwnedStyles(player: Player): { string }
+	PlayerDataManager.WaitForProfile(player, 4)
+	local profile = PlayerDataManager.GetProfile(player)
+	local ownedSet: { [string]: boolean } = {}
+	if profile ~= nil and type(profile.OwnedStyles) == "table" then
+		for styleId, owned in profile.OwnedStyles do
+			if owned == true and GameConfigs.Styles[styleId] ~= nil then
+				ownedSet[styleId] = true
+			end
+		end
+	end
+	-- Always ensure at least 3 starter styles are available so 2 bans can NEVER lock a player out!
+	for _, fallbackId in FALLBACK_STYLES do
+		if GameConfigs.Styles[fallbackId] ~= nil then
+			ownedSet[fallbackId] = true
+		end
+	end
+	local list: { string } = {}
+	for _, styleId in ALL_STYLES do
+		if ownedSet[styleId] then
+			table.insert(list, styleId)
+		end
+	end
+	return list
+end
+
 function DraftManager.new(killer: Player?, survivors: { Player }, announcement: Announcement?): DraftManager
+	local ownedMap: { [Player]: { string } } = {}
+	for _, surv in survivors do
+		ownedMap[surv] = collectOwnedStyles(surv)
+	end
 	return setmetatable({
 		Killer = killer,
 		Survivors = table.clone(survivors),
 		Announcement = announcement,
+		_ownedByPlayer = ownedMap,
 		_phase = "Ban",
 		_phaseEndsAt = 0,
-		_killerBan = nil,
+		_killerBans = {},
 		_survivorVotes = {},
 		_bannedKiller = nil,
 		_picks = {},
@@ -82,28 +139,27 @@ function DraftManager.new(killer: Player?, survivors: { Player }, announcement: 
 	} :: DraftFields, DraftManager)
 end
 
---------------------------------------------------------------------------------
--- Rules
---------------------------------------------------------------------------------
-
 function DraftManager._isSurvivor(self: DraftManager, player: Player): boolean
 	return table.find(self.Survivors, player) ~= nil
 end
 
-function DraftManager._isHeroTaken(self: DraftManager, heroId: string, except: Player?): boolean
-	for player, picked in self._picks do
-		if picked == heroId and player ~= except then
-			return true
-		end
-	end
-	return false
+function DraftManager._isStyleBanned(self: DraftManager, styleId: string): boolean
+	return table.find(self._killerBans, styleId) ~= nil
 end
 
-function DraftManager._availableHeroes(self: DraftManager, except: Player?): { string }
+function DraftManager._availableStylesFor(self: DraftManager, survivor: Player): { string }
+	local owned = self._ownedByPlayer[survivor] or FALLBACK_STYLES
 	local list: { string } = {}
-	for _, heroId in POOL.Survivors do
-		if heroId ~= self._killerBan and not self:_isHeroTaken(heroId, except) then
-			table.insert(list, heroId)
+	for _, styleId in owned do
+		if not self:_isStyleBanned(styleId) then
+			table.insert(list, styleId)
+		end
+	end
+	if #list == 0 then
+		for _, styleId in ALL_STYLES do
+			if not self:_isStyleBanned(styleId) then
+				table.insert(list, styleId)
+			end
 		end
 	end
 	return list
@@ -111,7 +167,7 @@ end
 
 function DraftManager._availableKillers(self: DraftManager): { string }
 	local list: { string } = {}
-	for _, killerId in POOL.Killers do
+	for _, killerId in ALL_KILLERS do
 		if killerId ~= self._bannedKiller then
 			table.insert(list, killerId)
 		end
@@ -131,13 +187,12 @@ function DraftManager._resolveVote(self: DraftManager)
 		return
 	end
 	local tied: { string } = {}
-	for _, killerId in POOL.Killers do
+	for _, killerId in ALL_KILLERS do
 		if counts[killerId] == top then
 			table.insert(tied, killerId)
 		end
 	end
 	self._bannedKiller = tied[self._random:NextInteger(1, #tied)]
-	-- Never ban the last selectable killer.
 	if #self:_availableKillers() == 0 then
 		self._bannedKiller = nil
 	end
@@ -145,18 +200,19 @@ end
 
 function DraftManager._autoPick(self: DraftManager)
 	for _, survivor in self.Survivors do
-		if self._picks[survivor] == nil then
-			local options = self:_availableHeroes(survivor)
-			if #options == 0 then
-				-- More survivors than unique heroes: allow a duplicate rather than leaving them empty.
-				options = table.clone(POOL.Survivors)
+		if self._picks[survivor] == nil or self:_isStyleBanned(self._picks[survivor]) then
+			local eq = PlayerDataManager.GetEquippedStyle(survivor)
+			if eq ~= nil and GameConfigs.Styles[eq] ~= nil and not self:_isStyleBanned(eq) then
+				self._picks[survivor] = eq
+			else
+				local options = self:_availableStylesFor(survivor)
+				self._picks[survivor] = options[self._random:NextInteger(1, #options)] or "Speedster_Default"
 			end
-			self._picks[survivor] = options[self._random:NextInteger(1, #options)]
 		end
 	end
-	if self._killerPick == nil then
+	if self._killerPick == nil or self._killerPick == self._bannedKiller then
 		local options = self:_availableKillers()
-		self._killerPick = options[self._random:NextInteger(1, #options)]
+		self._killerPick = options[self._random:NextInteger(1, #options)] or "OriginalX"
 	end
 end
 
@@ -168,21 +224,30 @@ function DraftManager._handleAction(self: DraftManager, player: Player, action: 
 	end
 
 	if self._phase == "Ban" and action == "Ban" then
-		if isKiller and table.find(POOL.Survivors, id) then
-			self._killerBan = id
-		elseif isSurvivor and table.find(POOL.Killers, id) then
+		if isKiller and GameConfigs.Styles[id] ~= nil then
+			local existingIdx = table.find(self._killerBans, id)
+			if existingIdx ~= nil then
+				table.remove(self._killerBans, existingIdx)
+			else
+				if #self._killerBans >= MAX_STYLE_BANS then
+					table.remove(self._killerBans, 1)
+				end
+				table.insert(self._killerBans, id)
+			end
+		elseif isSurvivor and GameConfigs.Killers[id] ~= nil then
 			self._survivorVotes[player] = id
 		else
 			return
 		end
 	elseif self._phase == "Pick" and action == "Pick" then
 		if isKiller then
-			if not table.find(POOL.Killers, id) or id == self._bannedKiller then
+			if GameConfigs.Killers[id] == nil or id == self._bannedKiller then
 				return
 			end
 			self._killerPick = id
 		else
-			if not table.find(POOL.Survivors, id) or id == self._killerBan or self:_isHeroTaken(id, player) then
+			local owned = self._ownedByPlayer[player] or FALLBACK_STYLES
+			if table.find(owned, id) == nil or self:_isStyleBanned(id) then
 				return
 			end
 			self._picks[player] = id
@@ -193,31 +258,30 @@ function DraftManager._handleAction(self: DraftManager, player: Player, action: 
 	self:_broadcast()
 end
 
---------------------------------------------------------------------------------
--- Payloads (tailored per player)
---------------------------------------------------------------------------------
-
 function DraftManager._payloadFor(self: DraftManager, player: Player): { [string]: any }
 	local isKiller = player == self.Killer
 	local reveal = self._phase == "Reveal"
 	local banLocked = self._phase ~= "Ban"
 
 	local picks: { [string]: string } = {}
-	for survivor, heroId in self._picks do
-		picks[tostring(survivor.UserId)] = heroId
+	for survivor, styleId in self._picks do
+		picks[tostring(survivor.UserId)] = styleId
 	end
+
+	-- Killer sees ALL 26 styles to ban from; Survivors see ALL 26 styles during Ban (with Owned tagged)
+	-- and can pick from their Owned non-banned styles during Pick!
+	local ownedStyles = if isKiller then {} else (self._ownedByPlayer[player] or FALLBACK_STYLES)
 
 	local payload: { [string]: any } = {
 		Phase = self._phase,
 		EndsAt = self._phaseEndsAt,
 		Role = if isKiller then "Killer" else "Survivor",
-		Pool = { Survivors = POOL.Survivors, Killers = POOL.Killers },
+		MaxStyleBans = MAX_STYLE_BANS,
+		Pool = { Styles = ALL_STYLES, OwnedStyles = ownedStyles, Killers = ALL_KILLERS },
 		SurvivorPicks = picks,
 		KillerUserId = if self.Killer then self.Killer.UserId else 0,
-		-- The Killer's survivor ban: only the Killer sees it before the ban phase ends.
-		BannedSurvivorHero = if isKiller or banLocked then self._killerBan else nil,
+		BannedStyles = if isKiller or banLocked then table.clone(self._killerBans) else {},
 		BannedKiller = if banLocked then self._bannedKiller else nil,
-		-- Blind Killer pick: hidden from survivors until the reveal.
 		KillerPick = if isKiller or reveal then self._killerPick else nil,
 		Event = self.Announcement,
 	}
@@ -245,21 +309,20 @@ function DraftManager._broadcast(self: DraftManager)
 	end
 end
 
---------------------------------------------------------------------------------
--- Flow
---------------------------------------------------------------------------------
-
-function DraftManager._runPhase(self: DraftManager, phase: Phase, seconds: number)
+function DraftManager._runPhase(self: DraftManager, phase: Phase, durationSeconds: number)
+	if self._destroyed then
+		return
+	end
 	self._phase = phase
-	self._phaseEndsAt = serverNow() + seconds
+	self._phaseEndsAt = serverNow() + durationSeconds
 	self:_broadcast()
-	local endsAt = os.clock() + seconds
-	while os.clock() < endsAt and not self._destroyed do
+
+	local deadline = os.clock() + durationSeconds
+	while not self._destroyed and os.clock() < deadline do
 		task.wait(0.25)
 	end
 end
 
--- Runs the whole draft (yields TotalSeconds) and returns the final picks.
 function DraftManager.Run(self: DraftManager): DraftResult
 	table.insert(
 		self._connections,
@@ -276,19 +339,28 @@ function DraftManager.Run(self: DraftManager): DraftResult
 	self:_autoPick()
 	self:_runPhase("Reveal", DraftConfig.RevealSeconds)
 
-	local heroes: { [Player]: string } = {}
-	for survivor, heroId in self._picks do
-		heroes[survivor] = heroId
+	local survivorStyles: { [Player]: string } = {}
+	local survivorHeroes: { [Player]: string } = {}
+	for _, survivor in self.Survivors do
+		local sid = self._picks[survivor] or "Speedster_Default"
+		local sDef = GameConfigs.Styles[sid]
+		survivorStyles[survivor] = sid
+		survivorHeroes[survivor] = if sDef then sDef.Hero else "Speedster"
 	end
+
 	return {
-		SurvivorHeroes = heroes,
-		KillerId = self._killerPick or POOL.Killers[1],
-		BannedSurvivorHero = self._killerBan,
+		SurvivorStyles = survivorStyles,
+		SurvivorHeroes = survivorHeroes,
+		KillerId = self._killerPick or "OriginalX",
+		BannedStyles = table.clone(self._killerBans),
 		BannedKiller = self._bannedKiller,
 	}
 end
 
 function DraftManager.Destroy(self: DraftManager)
+	if self._destroyed then
+		return
+	end
 	self._destroyed = true
 	for _, connection in self._connections do
 		connection:Disconnect()

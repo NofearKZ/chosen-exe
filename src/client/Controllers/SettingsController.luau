@@ -13,16 +13,20 @@
 
 local Players = game:GetService("Players")
 local UI = require(script.Parent.Parent.Util.UI)
+local Sfx = require(script.Parent.Parent.Util.Sfx)
 
 local player = Players.LocalPlayer
 local Colors = UI.Colors
 
 local SettingsController = {}
 
+local startLowVFX: () -> ()
+
 local started = false
 local gui: ScreenGui
 local modal: Frame
 local gearBtn: TextButton
+local fitScale: UIScale? = nil
 
 local function setDefault(attr: string, value: any)
 	if player:GetAttribute(attr) == nil then
@@ -43,8 +47,22 @@ end
 function SettingsController.Open()
 	if modal ~= nil then
 		modal.Visible = true
-		modal.Position = UDim2.new(0.5, 0, 0.52, 0)
-		UI.tween(modal, 0.16, { Position = UDim2.new(0.5, 0, 0.5, 0) })
+		if fitScale ~= nil then
+			-- Fit phone screens (the panel is 440x408 at full size).
+			local vp = workspace.CurrentCamera.ViewportSize
+			fitScale.Scale = math.min(1, (vp.Y - 70) / 408, vp.X * 0.92 / 440)
+		end
+		-- Centre in the space below Roblox's top bar (matters on phones).
+		modal.Position = UDim2.new(0.5, 0, 0.52, 30)
+		UI.tween(modal, 0.16, { Position = UDim2.new(0.5, 0, 0.5, 30) })
+	end
+end
+
+function SettingsController.Toggle()
+	if modal ~= nil and modal.Visible then
+		SettingsController.Close()
+	else
+		SettingsController.Open()
 	end
 end
 
@@ -107,11 +125,13 @@ local function makeStepRow(parent: Instance, order: number, title: string, attrN
 	minus.Activated:Connect(function()
 		local cur = SettingsController.GetNumber(attrName, 0.8)
 		player:SetAttribute(`Setting_{attrName}`, math.clamp(math.round((cur - 0.1) * 10) / 10, 0, 1))
+		Sfx.play("UI_Click")
 		refresh()
 	end)
 	plus.Activated:Connect(function()
 		local cur = SettingsController.GetNumber(attrName, 0.8)
 		player:SetAttribute(`Setting_{attrName}`, math.clamp(math.round((cur + 0.1) * 10) / 10, 0, 1))
+		Sfx.play("UI_Click")
 		refresh()
 	end)
 	refresh()
@@ -149,9 +169,79 @@ local function makeToggleRow(parent: Instance, order: number, title: string, att
 	end
 	btn.Activated:Connect(function()
 		player:SetAttribute(`Setting_{attrName}`, not SettingsController.GetBool(attrName, false))
+		Sfx.play("UI_Click")
 		refresh()
 	end)
 	refresh()
+end
+
+--[[
+	Low VFX mode: no bloom / sun rays / depth of field, no light shadows and
+	40% particle rates. Every change is remembered in attributes and restored
+	when the mode is switched off.
+]]
+local function lowVFXInstance(d: Instance, low: boolean)
+	if d:IsA("Light") then
+		if low and d:GetAttribute("LowVFXShadows") == nil then
+			d:SetAttribute("LowVFXShadows", d.Shadows)
+			d.Shadows = false
+		elseif not low and d:GetAttribute("LowVFXShadows") ~= nil then
+			d.Shadows = d:GetAttribute("LowVFXShadows") == true
+			d:SetAttribute("LowVFXShadows", nil)
+		end
+	elseif d:IsA("ParticleEmitter") then
+		if low and d:GetAttribute("LowVFXRate") == nil then
+			d:SetAttribute("LowVFXRate", d.Rate)
+			d.Rate *= 0.4
+		elseif not low and d:GetAttribute("LowVFXRate") ~= nil then
+			d.Rate = d:GetAttribute("LowVFXRate") :: number
+			d:SetAttribute("LowVFXRate", nil)
+		end
+	elseif d:IsA("BloomEffect") or d:IsA("SunRaysEffect") or d:IsA("DepthOfFieldEffect") then
+		if low then
+			if d:GetAttribute("LowVFXEnabled") == nil then
+				d:SetAttribute("LowVFXEnabled", d.Enabled)
+			end
+			d.Enabled = false
+		elseif d:GetAttribute("LowVFXEnabled") ~= nil then
+			d.Enabled = d:GetAttribute("LowVFXEnabled") == true
+			d:SetAttribute("LowVFXEnabled", nil)
+		end
+	end
+end
+
+startLowVFX = function()
+	local Lighting = game:GetService("Lighting")
+	local function isLow(): boolean
+		return SettingsController.GetBool("LowVFX", false)
+	end
+	local function sweep()
+		local low = isLow()
+		for _, d in Lighting:GetChildren() do
+			lowVFXInstance(d, low)
+		end
+		for _, d in workspace:GetDescendants() do
+			lowVFXInstance(d, low)
+		end
+	end
+	player:GetAttributeChangedSignal("Setting_LowVFX"):Connect(sweep)
+	workspace.DescendantAdded:Connect(function(d: Instance)
+		if isLow() and (d:IsA("Light") or d:IsA("ParticleEmitter")) then
+			task.defer(lowVFXInstance, d, true)
+		end
+	end)
+	task.spawn(function()
+		sweep()
+		-- Mood controllers may re-enable post effects; keep them off.
+		while true do
+			task.wait(2)
+			if isLow() then
+				for _, d in Lighting:GetChildren() do
+					lowVFXInstance(d, true)
+				end
+			end
+		end
+	end)
 end
 
 function SettingsController.Start()
@@ -165,7 +255,13 @@ function SettingsController.Start()
 	setDefault("Setting_TerrorVolume", 0.85)
 	setDefault("Setting_ShakeStrength", 1.0)
 	setDefault("Setting_ReduceGlitch", false)
-	setDefault("Setting_LowVFX", false)
+	-- The OSD and HUD are built for landscape; keep phones from rotating to portrait.
+	local playerGui = player:WaitForChild("PlayerGui") :: PlayerGui
+	playerGui.ScreenOrientation = Enum.ScreenOrientation.LandscapeSensor
+
+	-- Phones and tablets start in Low VFX mode (it can be switched off in settings).
+	local UIS = game:GetService("UserInputService")
+	setDefault("Setting_LowVFX", UIS.TouchEnabled and not UIS.KeyboardEnabled)
 
 	gui = UI.screen("SettingsGui", 35)
 
@@ -181,16 +277,20 @@ function SettingsController.Start()
 	UI.stroke(gearBtn, Colors.BorderDim, 1.5)
 	gearBtn.Activated:Connect(function()
 		if modal.Visible then
+			Sfx.play("UI_Click")
 			SettingsController.Close()
 		else
+			Sfx.play("UI_OpenChannel")
 			SettingsController.Open()
 		end
 	end)
 
 	local function syncGearVisibility()
-		gearBtn.Visible = player:GetAttribute("InMainMenu") ~= true
+		-- In the lobby the OSD channel 06 SETTINGS replaces the gear.
+		gearBtn.Visible = player:GetAttribute("InMainMenu") ~= true and player:GetAttribute("LobbyOSD") ~= true
 	end
 	player:GetAttributeChangedSignal("InMainMenu"):Connect(syncGearVisibility)
+	player:GetAttributeChangedSignal("LobbyOSD"):Connect(syncGearVisibility)
 	syncGearVisibility()
 
 	modal = UI.glitchPanel({
@@ -211,11 +311,11 @@ function SettingsController.Start()
 	})
 	UI.label({
 		Size = UDim2.new(1, -40, 1, 0),
-		Text = "CHOSEN.EXE  //  SETTINGS",
+		Text = "CH 07 · SETTINGS",
 		TextSize = 19,
 		Font = UI.FontMono,
 		TextXAlignment = Enum.TextXAlignment.Left,
-		TextColor3 = Colors.AccentCyan,
+		TextColor3 = Color3.fromRGB(240, 240, 245),
 		Parent = header,
 	})
 	local closeBtn = UI.button({
@@ -226,7 +326,10 @@ function SettingsController.Start()
 		BackgroundColor3 = Color3.fromRGB(70, 28, 38),
 		Parent = header,
 	})
-	closeBtn.Activated:Connect(SettingsController.Close)
+	closeBtn.Activated:Connect(function()
+		Sfx.play("UI_Click")
+		SettingsController.Close()
+	end)
 
 	local body = UI.apply(Instance.new("Frame"), {
 		Position = UDim2.fromOffset(0, 42),
@@ -242,6 +345,22 @@ function SettingsController.Start()
 	makeStepRow(body, 4, "Camera Shake", "ShakeStrength")
 	makeToggleRow(body, 5, "Reduce Glitch Flashes", "ReduceGlitch")
 	makeToggleRow(body, 6, "Low VFX Mode", "LowVFX")
+
+	-- Same "screen inside a screen" look as the lobby channels.
+	modal.BackgroundColor3 = Color3.new(0, 0, 0)
+	modal.BackgroundTransparency = 0.18
+	for _, child in modal:GetChildren() do
+		if child:IsA("UIStroke") then
+			child.Color = Color3.fromRGB(240, 240, 245)
+			child.Transparency = 0.45
+		end
+	end
+	UI.osdify(modal)
+	local fit = Instance.new("UIScale")
+	fit.Parent = modal
+	fitScale = fit
+
+	startLowVFX()
 end
 
 return SettingsController

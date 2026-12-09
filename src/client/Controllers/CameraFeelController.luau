@@ -194,13 +194,31 @@ function CameraFeelController.Start()
 	end)
 
 	-- Combat & world VFX trauma hooks
-	Remotes.Events.GameVFX.OnClientEvent:Connect(function(effectType: unknown, position: unknown)
+	Remotes.Events.GameVFX.OnClientEvent:Connect(function(effectType: unknown, position: unknown, extra: unknown)
 		if type(effectType) ~= "string" or typeof(position) ~= "Vector3" then
 			return
 		end
+		if effectType == "SuperTransformStart" then
+			local distStart = distanceToLocal(position)
+			local isMe = type(extra) == "table" and (extra :: { [string]: any }).UserId == player.UserId
+			if isMe or distStart <= 75 then
+				local dur = if type(extra) == "table" and type((extra :: { [string]: any }).Duration) == "number"
+					then (extra :: { [string]: any }).Duration
+					else 1.75
+				task.spawn(function()
+					local t0 = os.clock()
+					while os.clock() - t0 < dur do
+						local p = math.clamp((os.clock() - t0) / dur, 0, 1)
+						CameraFeelController.AddTrauma((if isMe then 0.08 else 0.04) + p * (if isMe then 0.14 else 0.08))
+						task.wait(0.14)
+					end
+				end)
+			end
+			return
+		end
 		if effectType == "SuperTransform" then
-			CameraFeelController.AddTrauma(0.84)
-			CameraFeelController.TriggerMicroPunch(1.35)
+			CameraFeelController.AddTrauma(0.88)
+			CameraFeelController.TriggerMicroPunch(1.45)
 			return
 		end
 		local dist = distanceToLocal(position)
@@ -271,11 +289,16 @@ function CameraFeelController.Start()
 		local isLooping = MovementController.IsLooping()
 		local isBoosting = MovementController.IsBoosting()
 		local isSuper = player:GetAttribute("IsSuper") == true
+		local transformPhase = player:GetAttribute("SuperTransformPhase")
 		local isSprinting = MovementController.IsSprinting()
 		local hSpeed = MovementController.GetHorizontalSpeed()
 
 		local targetFOV = BASE_FOV
-		if isLooping then
+		if transformPhase == "Curl" then
+			targetFOV = 62 -- dramatic inward focus while 7 Emeralds spiral in
+		elseif transformPhase == "Reveal" then
+			targetFOV = 95 -- explosive golden reveal widen!
+		elseif isLooping then
 			targetFOV = LOOP_FOV
 		elseif isBoosting then
 			targetFOV = BOOST_FOV
@@ -284,7 +307,7 @@ function CameraFeelController.Start()
 		elseif hasBuff then
 			targetFOV = BUFF_FOV
 		elseif isSprinting then
-			targetFOV = SPRINT_FOV + math.clamp((hSpeed - 24) * 0.25, 0, 5)
+			targetFOV = SPRINT_FOV + math.clamp((hSpeed - 28) * 0.25, 0, 5)
 		else
 			-- Downhill momentum slight widen OR Terror Radius claustrophobic tighten
 			local slopeWiden = MovementController.GetSlopeBonus() * 24
@@ -384,8 +407,8 @@ function CameraFeelController.Start()
 				if lp >= 0 then
 					targetBankRoll = math.sin(lp * math.pi * 2) * math.rad(3.2)
 				end
-			elseif hSpeed > 20 then
-				local speedFactor = math.clamp((hSpeed - 20) / 36, 0, 1)
+			elseif hSpeed > 26 then
+				local speedFactor = math.clamp((hSpeed - 26) / 36, 0, 1)
 				local turn = MovementController.GetTurnRate()
 				targetBankRoll = math.clamp(turn * 0.015 * speedFactor, -math.rad(MAX_BANK_ROLL_DEG), math.rad(MAX_BANK_ROLL_DEG))
 			end

@@ -120,15 +120,23 @@ local Remotes = {
 		MatchEventAnnounced = event("MatchEventAnnounced"), -- S->C (eventId, triggerAtSeconds) Ranked only
 		MatchEventTriggered = event("MatchEventTriggered"), -- S->C (eventId, durationSeconds)
 
-		-- Class & Killer abilities + VFX/SFX broadcast
-		ClassAbility = event("ClassAbility"), -- C->S () survivor active skill (Stunner / Controller)
+		-- Class, Hero & Killer abilities + VFX/SFX broadcast
+		ClassAbility = event("ClassAbility"), -- C->S () legacy alias -> HeroAbility("F")
+		HeroAbility = event("HeroAbility"), -- C->S (slot: "Q" | "E" | "F" | "C") survivor hero skill / Chosen Awaken
 		KillerAbility = event("KillerAbility"), -- C->S (slot: "Primary" | "Secondary")
-		AbilityFeedback = event("AbilityFeedback"), -- S->C (payload: {Key, CooldownSeconds, AbilityId, CasterUserId})
+		PassiveAction = event("PassiveAction"), -- C->S (action: "SpinJump" | "RingBoostStart" | "RingBoostStop")
+		AbilityFeedback = event("AbilityFeedback"), -- S->C (payload: {Key, CooldownSeconds, AbilityId, CasterUserId, StaminaRestore?})
 		GameVFX = event("GameVFX"), -- S->C (effectType: string, position: Vector3, extra: any?)
 
 		-- Team pings (survivors -> survivors only)
 		PingRequest = event("PingRequest"), -- C->S (pingType: string, position: Vector3)
 		PingBroadcast = event("PingBroadcast"), -- S->C (fromUserId, pingType, position)
+
+		-- Studio-only solo dev testing (strictly ignored outside RunService:IsStudio())
+		StudioDevAction = event("StudioDevAction"), -- C->S (action: string, payload: any?)
+
+		-- Arena admin panel (server checks AdminAccess.IsAdmin on every call)
+		AdminAction = event("AdminAction"), -- C->S (action: "Restart" | "SpawnDummy" | "TriggerSuper" | "EndMatch", payload: any?)
 	},
 
 	Functions = {
@@ -143,6 +151,9 @@ local Remotes = {
 
 		-- Daily Quests (DailyQuestsManager)
 		ClaimQuest = func("ClaimQuest"), -- C->S (questId: string) -> (true, rewardTable) | (false, errorCode)
+
+		-- TimeTrial Global Leaderboard (TimeTrial)
+		GetTimeTrialLeaderboard = func("GetTimeTrialLeaderboard"), -- C->S () -> { Global: {...}, BestLap: number? }
 	},
 }
 

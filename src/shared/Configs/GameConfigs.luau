@@ -28,7 +28,8 @@ export type SuperAbility = "HomingStrike" | "ChaosBurst" | "AuraDash"
 export type PingType = "Help" | "KillerHere" | "Altar" | "OnMyWay" | "Danger"
 export type HandicapRule = "AltarQTEChance" | "RingSpawnInterval" | "AmbientNoiseHints"
 export type KillerAbilitySlot = "Primary" | "Secondary"
-export type LobbyTab = "Play" | "Gacha" | "Wardrobe" | "Mastery" | "Quests"
+export type HeroAbilitySlot = "Q" | "E" | "F" | "C"
+export type LobbyTab = "Play" | "Gacha" | "Wardrobe" | "Mastery" | "Quests" | "Dossier"
 
 export type DailyQuestDef = {
 	Id: string,
@@ -43,16 +44,19 @@ export type DailyQuestDef = {
 export type KillerAbilitySpec = {
 	Id: string,
 	DisplayName: string,
+	ShortLabel: string?,
 	Description: string,
 	CooldownSeconds: number,
 	DurationSeconds: number?,
 	Range: number?,
 	SpeedMultiplier: number?,
+	RequiresBloodlust: boolean?,
 }
 
 export type KillerAbilityPair = {
 	Primary: KillerAbilitySpec,
 	Secondary: KillerAbilitySpec,
+	AlternatePrimary: KillerAbilitySpec?, -- Mimic TrueForm Q override (BlackSunPounce)
 }
 
 export type HandicapRuleConfig = {
@@ -65,9 +69,58 @@ export type SurvivorClassInfo = {
 	Description: string,
 }
 
+export type DossierStats = {
+	Speed: number, -- 1..5
+	Utility: number, -- 1..5
+	Control: number, -- 1..5
+}
+
+export type AuraConfig = {
+	Primary: Color3,
+	Secondary: Color3,
+	Rate: number,
+	LightBrightness: number,
+	Style: "Sparks" | "Embers" | "Wisps" | "Pulse" | "Void",
+}
+
+export type HeroAbilitySpec = {
+	Id: string,
+	DisplayName: string,
+	ShortLabel: string,
+	Description: string,
+	Sfx: string,
+	CooldownSeconds: number,
+	DurationSeconds: number?,
+	Range: number?,
+	SpeedMultiplier: number?,
+	StaminaRestore: number?,
+	DashDistance: number?,
+	LiftSpeed: number?,
+	SlowMultiplier: number?,
+	KnockbackSpeed: number?,
+	StunSeconds: number?,
+	ShieldHits: number?,
+	RevealSeconds: number?,
+	RingBonus: number?,
+	Color: Color3,
+}
+
+export type HeroAbilityKit = {
+	Q: HeroAbilitySpec,
+	E: HeroAbilitySpec,
+	F: HeroAbilitySpec,
+	C: HeroAbilitySpec,
+}
+
 export type SurvivorHeroConfig = {
 	DisplayName: string,
 	Class: SurvivorClass,
+	Rarity: Rarity,
+	Title: string,
+	Lore: string,
+	Stats: DossierStats,
+	Passive: string?, -- Optional signature passive ("SpinJump" | "RingBoost")
+	PassiveDescription: string?,
 }
 
 export type StyleConfig = {
@@ -82,6 +135,10 @@ export type StyleConfig = {
 	SuperMorph: string,
 	-- Optional custom Super form music rbxassetid:// (highest priority during Showdown/Duel).
 	SuperTheme: string?,
+	-- Optional GamePass key from GameConfigs.GamePasses (excluded from Gacha rolls when set).
+	GamePassKey: string?,
+	-- Optional Super aura preset override ("Hyper" | "Dark").
+	AuraOverride: string?,
 }
 
 export type KillerConfig = {
@@ -89,9 +146,17 @@ export type KillerConfig = {
 	-- Hybrid archetypes; Class Mastery points are split 50/50 between them.
 	PrimaryClass: KillerClass,
 	SecondaryClass: KillerClass,
+	Rarity: Rarity,
+	Title: string,
+	Lore: string,
+	Stats: DossierStats,
 	DuelMaxHP: number, -- HP bar in the 1v1 Last Man Standing duel
 	BaseWalkSpeed: number, -- studs/s (Roblox default Humanoid.WalkSpeed is 16)
 	Morph: string, -- Full rigged R15 model name in ServerStorage.KillerMorphs
+	AlternateMorph: string?, -- Secondary form model (Mimic TrueForm)
+	Passive: string?, -- Optional killer passive ("Bloodlust" | "SpinJump" | "WeightlessGlide" | "Metamorphosis" | "HeavyPresence")
+	PassiveDescription: string?,
+	TerrorRadiusMultiplier: number?, -- Optional per-killer base terror radius multiplier
 	Accessories: { string }, -- fallback accessory names in ServerStorage.StyleAccessories
 }
 
@@ -121,15 +186,28 @@ export type MatchEventConfig = {
 
 -- Set both to the real place ids before publishing.
 local LOBBY_PLACE_ID = 134888536739708 -- Public hub (start place)
-local MATCH_PLACE_ID = 0 -- PLACEHOLDER: create private arena sub-place in universe 10781046712 (ReserveServer only)
+-- Arena sub-place: matches only, on reserved servers. In Studio, press Play there to test a match.
+local MATCH_PLACE_ID = 131761986460291
 
 local GamePasses = {
 	ChosenBlessing = 0, -- PLACEHOLDER: game pass id
+	HyperSuper = 0, -- PLACEHOLDER: Classic Speedster Hyper (White) Super skin GamePass
+	DarkSuper = 0, -- PLACEHOLDER: Classic Speedster Dark (Black) Super skin GamePass
 }
 
 --------------------------------------------------------------------------------
 -- Servers & matchmaking
 --------------------------------------------------------------------------------
+
+-- Arena admin panel (right side of the screen in the match place).
+-- Always granted: Studio playtests and the experience owner (user, or group rank >= MinGroupRank).
+-- Add extra Roblox UserIds here to give them the panel on live servers.
+local Admin = {
+	UserIds = {} :: { number },
+	MinGroupRank = 254,
+	ActionCooldownSeconds = 0.75,
+	RestartWaitSeconds = 15, -- max wait for a finishing match before an admin restart gives up
+}
 
 local Lobby = {
 	-- Informational: the real server size is set in Game Settings.
@@ -149,8 +227,15 @@ local Matchmaking = {
 	RankedRequireExactRank = true,
 	TickSeconds = 1,
 	-- A match starts at once with Match.MaxSurvivors, or with at least Match.MinSurvivors
-	-- after the oldest player in the group has waited this long. PLACEHOLDER.
-	FillWaitSeconds = 20,
+	-- after the oldest player in the group has waited FillWaitSeconds and nobody joined
+	-- for QueueSettleSeconds (friends pressing PLAY a few seconds apart stay together).
+	-- FillWaitMaxSeconds starts it anyway.
+	FillWaitSeconds = 15,
+	QueueSettleSeconds = 6,
+	FillWaitMaxSeconds = 40,
+	-- Casual only: if nobody queued as Killer (or everyone did) for this long, the server
+	-- picks a random Survivor to be the Killer (or moves extra Killers to Survivor).
+	RoleFillSeconds = 10,
 	ReserveRetryAttempts = 3,
 	TeleportRetryAttempts = 3,
 	MatchInfoFetchAttempts = 5,
@@ -161,11 +246,14 @@ local Matchmaking = {
 	StudioTestFillWaitSeconds = 3,
 	-- A lone queued Survivor starts a match without a Killer (to test altars, HUD, showdown solo).
 	StudioTestAllowSoloSurvivor = true,
+	-- Studio, arena place: idle players present this long are queued automatically
+	-- (the first to join is the Killer when two or more are waiting).
+	StudioArenaGatherSeconds = 6,
 }
 
 local Match = {
 	KillerCount = 1,
-	MinSurvivors = 2, -- TEMP for a 3-player friends test; restore to 4 before release
+	MinSurvivors = 1, -- small friend groups: 1 Killer + 1 Survivor can play; raise once the game has a crowd
 	MaxSurvivors = 6,
 	TimeLimitSeconds = 1800, -- 30:00 hard limit, resolved by ImpactTracker (no automatic Killer win)
 	AltarCountMin = 9,
@@ -200,190 +288,222 @@ local SurvivorClassInfo: { [SurvivorClass]: SurvivorClassInfo } = {
 }
 
 local SurvivorHeroes: { [string]: SurvivorHeroConfig } = {
-	Speedster = { DisplayName = "Speedster", Class = "Runner" },
-	Project50 = { DisplayName = "Project 50", Class = "Runner" },
-	Overdrive = { DisplayName = "Overdrive", Class = "Runner" },
-	Guardian = { DisplayName = "Guardian", Class = "Stunner" },
-	Hammer = { DisplayName = "Hammer", Class = "Stunner" },
-	Crocodile = { DisplayName = "Crocodile", Class = "Stunner" },
-	TwinTail = { DisplayName = "Twin Tail", Class = "Scanner" },
-	Rabbit = { DisplayName = "Rabbit", Class = "Scanner" },
-	Sol = { DisplayName = "Sol", Class = "Scanner" },
-	Psychic = { DisplayName = "Psychic", Class = "Controller" },
-}
-
--- Gacha styles (Casual only; Ranked uses the Tournament Pool).
--- Naming: style id = "<Hero>_<Style>", accessories = "Acc_<StyleId>_<Part>", morph = "Morph_<StyleId>".
--- PLACEHOLDER catalogue: one Common default per hero plus starter premium styles.
-local Styles: { [string]: StyleConfig } = {
-	-- Common (hero defaults)
-	Speedster_Default = {
-		DisplayName = "Speedster",
-		Hero = "Speedster",
+	Speedster = {
+		DisplayName = "Classic Speedster",
 		Class = "Runner",
-		Rarity = "Common",
-		Accessories = { "Acc_Speedster_Default_Head" },
-		SuperMorph = "Morph_Speedster_Default",
+		Rarity = "Mythic",
+		Title = "Blue Blur of the Ruined Valley",
+		Lore = "First to enter the corrupted broadcast. Uses pure kinetic bursts, curled Spin Jumps, and team adrenaline to break chases and draw heat off the Chosen.",
+		Stats = { Speed = 5, Utility = 4, Control = 2 },
+		Passive = "SpinJump",
+		PassiveDescription = "Double-tap [Space] or press [V] to curl into a spinning ball for an ultra-high Spin Jump.",
 	},
-	Project50_Default = {
+	ModernSpeedster = {
+		DisplayName = "Modern Speedster",
+		Class = "Runner",
+		Rarity = "Legendary",
+		Title = "Supersonic Horizon Runner",
+		Lore = "An evolved high-velocity runner who channels collected Rings directly into a blistering Ring Boost—trading ring-shield safety for untouchable escape speed.",
+		Stats = { Speed = 5, Utility = 4, Control = 3 },
+		Passive = "RingBoost",
+		PassiveDescription = "Hold [V] with 10+ Rings to ignite Ring Boost (drains 2.5 Rings/s for 160% speed—dropping below 10 Rings strips ring-shield protection!).",
+	},
+	Project50 = {
 		DisplayName = "Project 50",
-		Hero = "Project50",
 		Class = "Runner",
-		Rarity = "Common",
-		Accessories = { "Acc_Project50_Default_Head" },
-		SuperMorph = "Morph_Project50_Default",
+		Rarity = "Mythic",
+		Title = "Ultimate Chaos Prototype",
+		Lore = "Forged inside a sealed orbital vault. Channels forbidden chaos energy to snap-blink through ambushes and pierce pursuers with golden Chaos Spears.",
+		Stats = { Speed = 5, Utility = 3, Control = 4 },
 	},
-	Overdrive_Default = {
+	Overdrive = {
 		DisplayName = "Overdrive",
-		Hero = "Overdrive",
 		Class = "Runner",
-		Rarity = "Common",
-		Accessories = { "Acc_Overdrive_Default_Head" },
-		SuperMorph = "Morph_Overdrive_Default",
+		Rarity = "Epic",
+		Title = "Neon Velocity Hacker",
+		Lore = "A rogue turbine-driven frame who hijacks the island's static frequency to overclock stamina and manifest kinetic barriers on impact.",
+		Stats = { Speed = 5, Utility = 4, Control = 3 },
 	},
-	Guardian_Default = {
+	Guardian = {
 		DisplayName = "Guardian",
-		Hero = "Guardian",
+		Class = "Stunner",
+		Rarity = "Rare",
+		Title = "Shrine Keeper of the Emeralds",
+		Lore = "Sworn protector of the seven shattered shrines. Stands directly between the Killer and the Chosen with Counter Guard parries and Earthquake Slams.",
+		Stats = { Speed = 3, Utility = 4, Control = 5 },
+	},
+	Hammer = {
+		DisplayName = "Hammer",
 		Class = "Stunner",
 		Rarity = "Common",
-		Accessories = { "Acc_Guardian_Default_Head" },
-		SuperMorph = "Morph_Guardian_Default",
+		Title = "Fearless Shockwave Striker",
+		Lore = "Refuses to leave a single teammate trapped in a Void Cocoon. Swings her signature Piko Hammer to smash pursuers away and vault across chasms.",
+		Stats = { Speed = 3, Utility = 5, Control = 4 },
 	},
+	Crocodile = {
+		DisplayName = "Crocodile",
+		Class = "Stunner",
+		Rarity = "Rare",
+		Title = "Heavy Bass Investigator",
+		Lore = "Tracks signal anomalies across the valley. Uses armored scales to soak hits and blasts low-frequency Bass Drops that rattle Killers.",
+		Stats = { Speed = 3, Utility = 4, Control = 4 },
+	},
+	TwinTail = {
+		DisplayName = "Twin Tail",
+		Class = "Scanner",
+		Rarity = "Common",
+		Title = "Skyline Field Engineer",
+		Lore = "Decodes shrine frequencies faster than anyone alive. Spins twin tails into a rotor lift to reach high ruins and drops emergency Rings for allies.",
+		Stats = { Speed = 4, Utility = 5, Control = 3 },
+	},
+	Rabbit = {
+		DisplayName = "Rabbit",
+		Class = "Scanner",
+		Rarity = "Common",
+		Title = "Hopeful Signal Courier",
+		Lore = "Quiet, swift, and fiercely protective. Pulses warm healing light to mend Injured teammates and glides over danger with nimble ear flaps.",
+		Stats = { Speed = 4, Utility = 5, Control = 2 },
+	},
+	Sol = {
+		DisplayName = "Sol",
+		Class = "Scanner",
+		Rarity = "Epic",
+		Title = "Ember Keeper from Beyond the Rift",
+		Lore = "Crossed from a burning parallel realm to seal the corruption. Unleashes spiraling Fire Tornadoes and blazing Flame Dashes.",
+		Stats = { Speed = 4, Utility = 4, Control = 4 },
+	},
+	Psychic = {
+		DisplayName = "Psychic",
+		Class = "Controller",
+		Rarity = "Legendary",
+		Title = "Temporal Rift Weaver",
+		Lore = "Bound to the Chosen by an unseen telekinetic thread. Levitates above traps and locks Killers inside a crushing Psychic Hold.",
+		Stats = { Speed = 3, Utility = 4, Control = 5 },
+	},
+}
+
+-- Gacha styles: STRICTLY ONE canonical style per Hero in its own Rarity (no duplicate copies!).
+-- Only Classic Speedster & Project 50 are Gacha Mythics; Modern Speedster & Psychic are Legendaries.
+-- All SuperMorphs map directly to our v5 Comic-A Skinned R15 models in ServerStorage.SuperMorphs.
+local Styles: { [string]: StyleConfig } = {
+	-- Common (3)
 	Hammer_Default = {
 		DisplayName = "Hammer",
 		Hero = "Hammer",
 		Class = "Stunner",
 		Rarity = "Common",
-		Accessories = { "Acc_Hammer_Default_Head" },
-		SuperMorph = "Morph_Hammer_Default",
-	},
-	Crocodile_Default = {
-		DisplayName = "Crocodile",
-		Hero = "Crocodile",
-		Class = "Stunner",
-		Rarity = "Common",
-		Accessories = { "Acc_Crocodile_Default_Head" },
-		SuperMorph = "Morph_Crocodile_Default",
+		Accessories = {},
+		SuperMorph = "CHOSEN_v5_Hammer_Super",
 	},
 	TwinTail_Default = {
 		DisplayName = "Twin Tail",
 		Hero = "TwinTail",
 		Class = "Scanner",
 		Rarity = "Common",
-		Accessories = { "Acc_TwinTail_Default_Head", "Acc_TwinTail_Default_Tails" },
-		SuperMorph = "Morph_TwinTail_Default",
+		Accessories = {},
+		SuperMorph = "CHOSEN_v5_TwinTail_Super",
 	},
 	Rabbit_Default = {
 		DisplayName = "Rabbit",
 		Hero = "Rabbit",
 		Class = "Scanner",
 		Rarity = "Common",
-		Accessories = { "Acc_Rabbit_Default_Ears" },
-		SuperMorph = "Morph_Rabbit_Default",
+		Accessories = {},
+		SuperMorph = "CHOSEN_v5_Rabbit_Super",
+	},
+
+	-- Rare (2)
+	Guardian_Default = {
+		DisplayName = "Guardian",
+		Hero = "Guardian",
+		Class = "Stunner",
+		Rarity = "Rare",
+		Accessories = {},
+		SuperMorph = "CHOSEN_v5_Guardian_Super",
+	},
+	Crocodile_Default = {
+		DisplayName = "Crocodile",
+		Hero = "Crocodile",
+		Class = "Stunner",
+		Rarity = "Rare",
+		Accessories = {},
+		SuperMorph = "CHOSEN_v5_Crocodile_Super",
+	},
+
+	-- Epic (2)
+	Overdrive_Default = {
+		DisplayName = "Overdrive",
+		Hero = "Overdrive",
+		Class = "Runner",
+		Rarity = "Epic",
+		Accessories = {},
+		SuperMorph = "CHOSEN_v5_Overdrive_Super",
 	},
 	Sol_Default = {
 		DisplayName = "Sol",
 		Hero = "Sol",
 		Class = "Scanner",
-		Rarity = "Common",
-		Accessories = { "Acc_Sol_Default_Head" },
-		SuperMorph = "Morph_Sol_Default",
+		Rarity = "Epic",
+		Accessories = {},
+		SuperMorph = "CHOSEN_v5_Sol_Super",
+	},
+
+	-- Legendary (2)
+	ModernSpeedster_Default = {
+		DisplayName = "Modern Speedster",
+		Hero = "ModernSpeedster",
+		Class = "Runner",
+		Rarity = "Legendary",
+		Accessories = {},
+		SuperMorph = "CHOSEN_v5_ModernSpeedster_Super",
 	},
 	Psychic_Default = {
 		DisplayName = "Psychic",
 		Hero = "Psychic",
 		Class = "Controller",
-		Rarity = "Common",
-		Accessories = { "Acc_Psychic_Default_Head" },
-		SuperMorph = "Morph_Psychic_Default",
+		Rarity = "Legendary",
+		Accessories = {},
+		SuperMorph = "CHOSEN_v5_Psychic_Super",
 	},
 
-	-- Rare
-	Speedster_Glitch = {
-		DisplayName = "Glitch Runner",
+	-- Mythic (ONLY 2 Gacha Mythics: Classic Speedster & Project 50!)
+	Speedster_Default = {
+		DisplayName = "Classic Speedster",
 		Hero = "Speedster",
 		Class = "Runner",
-		Rarity = "Rare",
-		Accessories = { "Acc_Speedster_Glitch_Head", "Acc_Speedster_Glitch_Back" },
-		SuperMorph = "Morph_Speedster_Glitch",
+		Rarity = "Mythic",
+		Accessories = {},
+		SuperMorph = "CHOSEN_v5_RetroSuper",
 	},
-	Guardian_Static = {
-		DisplayName = "Static Guardian",
-		Hero = "Guardian",
-		Class = "Stunner",
-		Rarity = "Rare",
-		Accessories = { "Acc_Guardian_Static_Head", "Acc_Guardian_Static_Gloves" },
-		SuperMorph = "Morph_Guardian_Static",
-	},
-	TwinTail_Pixel = {
-		DisplayName = "8-Bit Twin Tail",
-		Hero = "TwinTail",
-		Class = "Scanner",
-		Rarity = "Rare",
-		Accessories = { "Acc_TwinTail_Pixel_Head", "Acc_TwinTail_Pixel_Tails" },
-		SuperMorph = "Morph_TwinTail_Pixel",
-	},
-
-	-- Epic
-	Project50_Corrupted = {
-		DisplayName = "Corrupted Unit",
+	Project50_Default = {
+		DisplayName = "Project 50",
 		Hero = "Project50",
 		Class = "Runner",
-		Rarity = "Epic",
-		Accessories = { "Acc_Project50_Corrupted_Head", "Acc_Project50_Corrupted_Shoes" },
-		SuperMorph = "Morph_Project50_Corrupted",
-	},
-	Hammer_Cartridge = {
-		DisplayName = "Cartridge Hammer",
-		Hero = "Hammer",
-		Class = "Stunner",
-		Rarity = "Epic",
-		Accessories = { "Acc_Hammer_Cartridge_Head", "Acc_Hammer_Cartridge_Weapon" },
-		SuperMorph = "Morph_Hammer_Cartridge",
-	},
-	Rabbit_Hollow = {
-		DisplayName = "Hollow Rabbit",
-		Hero = "Rabbit",
-		Class = "Scanner",
-		Rarity = "Epic",
-		Accessories = { "Acc_Rabbit_Hollow_Ears", "Acc_Rabbit_Hollow_Companion" },
-		SuperMorph = "Morph_Rabbit_Hollow",
+		Rarity = "Mythic",
+		Accessories = {},
+		SuperMorph = "CHOSEN_v5_Project50_Super",
 	},
 
-	-- Legendary
-	Overdrive_Vaporwave = {
-		DisplayName = "Vaporwave Overdrive",
-		Hero = "Overdrive",
-		Class = "Runner",
-		Rarity = "Legendary",
-		Accessories = { "Acc_Overdrive_Vaporwave_Head", "Acc_Overdrive_Vaporwave_Back", "Acc_Overdrive_Vaporwave_Shoes" },
-		SuperMorph = "Morph_Overdrive_Vaporwave",
-	},
-	Psychic_NullSignal = {
-		DisplayName = "Null Signal",
-		Hero = "Psychic",
-		Class = "Controller",
-		Rarity = "Legendary",
-		Accessories = { "Acc_Psychic_NullSignal_Head", "Acc_Psychic_NullSignal_Aura" },
-		SuperMorph = "Morph_Psychic_NullSignal",
-	},
-
-	-- Mythic
-	Speedster_FatalError = {
-		DisplayName = "Fatal Error",
+	-- GamePass Exclusive Super Skins for Classic Speedster (excluded from Gacha rolls)
+	Speedster_Hyper = {
+		DisplayName = "Hyper Speedster",
 		Hero = "Speedster",
 		Class = "Runner",
 		Rarity = "Mythic",
-		Accessories = { "Acc_Speedster_FatalError_Head", "Acc_Speedster_FatalError_Back", "Acc_Speedster_FatalError_Aura" },
-		SuperMorph = "Morph_Speedster_FatalError",
+		Accessories = {},
+		SuperMorph = "CHOSEN_v5_Speedster_Hyper",
+		GamePassKey = "HyperSuper",
+		AuraOverride = "Hyper",
 	},
-	Guardian_BrokenCartridge = {
-		DisplayName = "Broken Cartridge",
-		Hero = "Guardian",
-		Class = "Stunner",
+	Speedster_Dark = {
+		DisplayName = "Dark Speedster",
+		Hero = "Speedster",
+		Class = "Runner",
 		Rarity = "Mythic",
-		Accessories = { "Acc_Guardian_BrokenCartridge_Head", "Acc_Guardian_BrokenCartridge_Gloves", "Acc_Guardian_BrokenCartridge_Aura" },
-		SuperMorph = "Morph_Guardian_BrokenCartridge",
+		Accessories = {},
+		SuperMorph = "CHOSEN_v5_Speedster_Dark",
+		GamePassKey = "DarkSuper",
+		AuraOverride = "Dark",
 	},
 }
 
@@ -393,42 +513,87 @@ local Styles: { [string]: StyleConfig } = {
 
 local KillerClasses: { KillerClass } = { "Chaser", "Stealth", "Controller", "Juggernaut" }
 
--- DuelMaxHP from the GDD; BaseWalkSpeed is a PLACEHOLDER (about 1.1x Survivor walk, below sprint).
+-- DuelMaxHP from the GDD; all 5 Killers map to our v5 Skinned R15 models in ServerStorage.KillerMorphs.
 local Killers: { [string]: KillerConfig } = {
 	OriginalX = {
 		DisplayName = "Original X",
 		PrimaryClass = "Chaser",
 		SecondaryClass = "Stealth",
+		Rarity = "Mythic",
+		Title = "The First Broadcast Anomaly",
+		Lore = "Born from a haunted 2011 cartridge signal. Builds Bloodlust through relentless hunts, then takes flight in a terrifying Crimson Pursuit.",
+		Stats = { Speed = 5, Utility = 4, Control = 4 },
 		DuelMaxHP = 300,
-		BaseWalkSpeed = 24.5,
-		Morph = "Morph_Killer_OriginalX",
+		BaseWalkSpeed = 29.5,
+		Morph = "CHOSEN_v5_OriginalX",
+		Passive = "Bloodlust",
+		PassiveDescription = "Land hits (+35%) and sustain visible chases (+5%/s within 45 studs) to reach 100% Bloodlust and unlock [Q] Crimson Pursuit.",
+		TerrorRadiusMultiplier = 1.0,
+		Accessories = { "Acc_Killer_OriginalX_Head" },
+	},
+	ClassicX = {
+		DisplayName = "Classic X",
+		PrimaryClass = "Chaser",
+		SecondaryClass = "Stealth",
+		Rarity = "Epic",
+		Title = "16-Bit Cursed Cartridge",
+		Lore = "A retro-era shadow echoing the first hero's silhouette. Bounds across vertical ruins with a curled Spin Jump and ambushes behind Static Mirages.",
+		Stats = { Speed = 5, Utility = 4, Control = 3 },
+		DuelMaxHP = 295,
+		BaseWalkSpeed = 29.0,
+		Morph = "CHOSEN_v5_ClassicX",
+		Passive = "SpinJump",
+		PassiveDescription = "Double-tap [Space] or press [V] to curl into a crimson spinning ball for a high-altitude Spin Jump.",
+		TerrorRadiusMultiplier = 0.92,
 		Accessories = { "Acc_Killer_OriginalX_Head" },
 	},
 	AncientX = {
 		DisplayName = "Ancient X",
 		PrimaryClass = "Controller",
 		SecondaryClass = "Juggernaut",
-		DuelMaxHP = 360,
-		BaseWalkSpeed = 22.5,
-		Morph = "Morph_Killer_AncientX",
+		Rarity = "Legendary",
+		Title = "Sovereign of the Ruined Signal",
+		Lore = "A towering, battle-scarred incarnation carved with an ancient X across its chest. Shrugs off stuns with Heavy Presence and shatters shrines with Void Shockwaves.",
+		Stats = { Speed = 3, Utility = 4, Control = 5 },
+		DuelMaxHP = 365,
+		BaseWalkSpeed = 27.2,
+		Morph = "CHOSEN_v5_AncientX",
+		Passive = "HeavyPresence",
+		PassiveDescription = "Natural juggernaut frame reduces all incoming stun durations by 35% and knockback by 30%.",
+		TerrorRadiusMultiplier = 1.15,
 		Accessories = { "Acc_Killer_AncientX_Head" },
 	},
 	CursedPlush = {
 		DisplayName = "Cursed Plush",
 		PrimaryClass = "Stealth",
 		SecondaryClass = "Controller",
+		Rarity = "Epic",
+		Title = "The Floating Stitched Vessel",
+		Lore = "A silent, stitched doll guided by a crimson antenna crystal. Glides weightlessly over terrain, ambushing from silence and lacing choke points with Stitch Snares.",
+		Stats = { Speed = 4, Utility = 5, Control = 5 },
 		DuelMaxHP = 280,
-		BaseWalkSpeed = 23.5,
-		Morph = "Morph_Killer_CursedPlush",
+		BaseWalkSpeed = 28.4,
+		Morph = "CHOSEN_v5_CursedPlush",
+		Passive = "WeightlessGlide",
+		PassiveDescription = "Hovers silently with a reduced Terror Radius and glides smoothly across elevation gaps.",
+		TerrorRadiusMultiplier = 0.78,
 		Accessories = { "Acc_Killer_CursedPlush_Head" },
 	},
 	Mimic = {
 		DisplayName = "Mimic",
 		PrimaryClass = "Stealth",
 		SecondaryClass = "Chaser",
-		DuelMaxHP = 290,
-		BaseWalkSpeed = 23.5,
-		Morph = "Morph_Killer_Mimic",
+		Rarity = "Legendary",
+		Title = "Eclipse Faker of the Black Sun",
+		Lore = "Stalks silently in a deceptive hero-like Disguise with a muffled Terror Radius, then violently erupts into its towering Black Sun True Form on command.",
+		Stats = { Speed = 5, Utility = 5, Control = 4 },
+		DuelMaxHP = 310,
+		BaseWalkSpeed = 28.6,
+		Morph = "CHOSEN_v5_Mimic_Disguise",
+		AlternateMorph = "CHOSEN_v5_Mimic_TrueForm",
+		Passive = "Metamorphosis",
+		PassiveDescription = "Press [R] to toggle between stealthy Disguise (55% Terror Radius) and monstrous True Form (faster, longer reach, Black Sun Pounce).",
+		TerrorRadiusMultiplier = 0.55,
 		Accessories = { "Acc_Killer_Mimic_Head" },
 	},
 }
@@ -530,18 +695,20 @@ local Chosen = {
 	ReassignDelaySeconds = 3, -- after the Chosen dies or disconnects
 }
 
--- Healthy (has rings) -> hit -> Injured (no rings) -> hit -> Downed -> Killer seals -> Void Cocoon.
--- Picking up a ring while Injured makes the survivor Healthy again.
+-- Healthy (rings >= 10 -> hit subtracts 10 rings & stays Healthy; rings < 10 -> hit transitions to Injured)
+-- -> hit -> Downed -> Killer seals -> Void Cocoon. Picking up a ring while Injured heals back to Healthy.
 local Health = {
-	StartingRings = 10, -- PLACEHOLDER
+	StartingRings = 10,
+	RingsLostPerHit = 10, -- Healthy hit consumes 10 rings; < 10 rings wounds to Injured
+	RingsToHealInjured = 1, -- 1st ring picked up while Injured restores Healthy
 	HealthyHitSpeedBoostSeconds = 2,
-	StunnerSpeedBoostSeconds = 3.5, -- Stunner: longer speed boost. PLACEHOLDER
+	StunnerSpeedBoostSeconds = 3.5, -- Stunner: longer speed boost
 	ScatteredRingsOnHit = 5, -- pickups dropped around a Healthy survivor when hit
 	-- Stunner hit within NearChosenRadius of the Chosen reveals the Killer's aura to survivors.
 	NearChosenRadius = 20,
 	KillerAuraRevealSeconds = 4,
-	KillerAttackRange = 7,
-	KillerAttackAngleDegrees = 70, -- half-angle of the hit cone in front of the Killer
+	KillerAttackRange = 10.5,
+	KillerAttackAngleDegrees = 80, -- half-angle of the hit cone in front of the Killer
 	KillerAttackCooldownSeconds = 1.6,
 	KillerHitRecoverySeconds = 0.6, -- survivor cannot be hit again during this window
 	CocoonStageCount = 2,
@@ -559,26 +726,24 @@ local Rings = {
 }
 
 local Super = {
-	StartRingsMin = 50,
-	StartRingsMax = 60,
-	RingDrainPerSecond = 1,
-	RingsLostPerKillerHit = 8,
-	SuperRingsPerPickup = 1, -- map rings collected by teammates extend the Super timer
-	AuraDashRingCost = 3,
+	MaxHP = 150,
+	KillerHitDamage = 30, -- 5 clean hits to defeat Super (no passive time drain!)
+	HitInvulnerableSeconds = 0.85,
 	KillerStunSeconds = 1.2, -- Scenario A (evacuation): Killer is stunned, never killed
 	DuelHitStunSeconds = 0.4, -- Scenario B (duel): short flinch on each hit
 	KnockbackSpeed = 70,
-	-- Abilities. PLACEHOLDERS.
-	HomingStrikeRange = 40, -- max distance to lock on
-	HomingStrikeHitRange = 12, -- server accepts the hit within this distance
+	-- Cooldown-based Super abilities (0 HP/ring cost).
+	HomingStrikeRange = 46, -- max distance to lock on
+	HomingStrikeHitRange = 18, -- server accepts the hit within this distance (accounts for rebound + latency)
 	HomingStrikeCooldownSeconds = 1.5,
 	HomingStrikeDuelDamage = 25,
 	ChaosBurstRadius = 16,
 	ChaosBurstCooldownSeconds = 6,
 	ChaosBurstDuelDamage = 18,
-	AuraDashCooldownSeconds = 2,
+	AuraDashCooldownSeconds = 2.2,
 	AuraDashInvulnerableSeconds = 0.5,
-	SuperWalkSpeed = 52,
+	OverdriveCooldownSeconds = 16,
+	SuperWalkSpeed = 62,
 	PortalTouchRange = 8,
 }
 
@@ -598,31 +763,16 @@ local Handicap = {
 }
 
 local Draft = {
-	-- Ranked only. 10s ban + 15s pick + 5s reveal = 30s.
-	TotalSeconds = 30,
-	BanSeconds = 10,
+	-- Ranked only (no TournamentPool: all owned Styles & all Killers participate!).
+	-- 12s style/killer ban + 15s owned-style pick + 5s reveal = 32s.
+	TotalSeconds = 32,
+	BanSeconds = 12,
 	PickSeconds = 15,
 	RevealSeconds = 5,
-	KillerBansSurvivors = 1,
+	KillerBansStyles = 2,
 	SurvivorsVoteBanKillers = 1,
-	UniquePicksPerTeam = true,
+	UniqueStylesPerTeam = false, -- multiple players may use different or owned non-banned styles freely
 	BlindKillerPick = true,
-	-- Fixed Tournament Pool (Ranked disables gacha styles).
-	TournamentPool = {
-		Survivors = {
-			"Speedster",
-			"Project50",
-			"Overdrive",
-			"Guardian",
-			"Hammer",
-			"Crocodile",
-			"TwinTail",
-			"Rabbit",
-			"Sol",
-			"Psychic",
-		},
-		Killers = { "OriginalX", "AncientX", "CursedPlush", "Mimic" },
-	},
 }
 
 -- Event durations and modifiers are PLACEHOLDERS.
@@ -730,8 +880,8 @@ local Altars = {
 
 local Movement = {
 	-- Speedster-platformer pace (Roblox default is 16 / jump 7.2). Killers scale with this.
-	SurvivorWalkSpeed = 22,
-	SprintMultiplier = 1.5,
+	SurvivorWalkSpeed = 26,
+	SprintMultiplier = 1.46,
 	-- Momentum: the first step starts at this share of the target speed and builds up.
 	RunStartFraction = 0.6,
 	RunAccelRate = 5,
@@ -751,14 +901,18 @@ local Movement = {
 	StaminaRegenDelaySeconds = 0.8,
 	ExhaustionSeconds = 2, -- no sprint after stamina hits 0
 	SpeedBoostMultiplier = 1.35, -- after a hit while Healthy
-	DownedWalkSpeed = 5,
+	DownedWalkSpeed = 6,
 	VaultRange = 4.5,
 	VaultSeconds = 0.45,
 	RunnerVaultSeconds = 0.3, -- Runner: faster vaulting
-	SpringLaunchSpeed = 90, -- default; a spring part can override with attribute LaunchSpeed
-	BoostPadDefaultSpeed = 76,
-	BoostPadDurationSeconds = 0.85,
-	SuperHoverLift = 0.92, -- share of gravity cancelled while hovering
+	SpringLaunchSpeed = 132, -- default; a spring part can override with attribute LaunchSpeed
+	BoostPadDefaultSpeed = 88,
+	BoostPadDurationSeconds = 0.72,
+	SuperHoverLift = 1.0,
+	SuperFlightClimbSpeed = 32, -- active upward climb speed when holding Jump in Super form (even mid-fall!)
+	SuperFlightAccelRate = 10.5, -- responsiveness when reversing a fall into climb
+	SuperFlightMaxAltitude = 42, -- fair arena ceiling above ground so Super can reach all decks & bridges
+	SuperGlideMaxFallSpeed = 12, -- gentle controlled glide ceiling
 }
 
 local PingTypes: { PingType } = { "Help", "KillerHere", "Altar", "OnMyWay", "Danger" }
@@ -779,10 +933,17 @@ local MatchFlow = {
 }
 
 local ClassAbilities = {
+	Runner = {
+		DisplayName = "Breakaway Burst",
+		CooldownSeconds = 16,
+		DurationSeconds = 1.8,
+		SpeedMultiplier = 1.40,
+		StaminaRestore = 40,
+	},
 	Stunner = {
 		DisplayName = "Guard Bash",
 		CooldownSeconds = 18,
-		Range = 11,
+		Range = 12,
 		StunSeconds = 1.6,
 		KnockbackSpeed = 65,
 	},
@@ -797,84 +958,605 @@ local ClassAbilities = {
 		ChosenLinkEnabled = true,
 	},
 	Scanner = {
+		DisplayName = "Emerald Link",
+		CooldownSeconds = 18,
 		AltarAuraRange = 420,
+		RevealRange = 135,
+		RevealSeconds = 4.2,
+		DurationSeconds = 2.0,
+		SpeedMultiplier = 1.24,
+	},
+}
+
+-- Shared Chosen Finale [C / Awaken] spec (unlocked ONLY when 7/7 Emeralds restore for the Chosen;
+-- once already Super, [C] unleashes Chaos Overdrive surge).
+local AWAKEN_SPEC: HeroAbilitySpec = {
+	Id = "Awaken",
+	DisplayName = "Awaken: Chaos Finale",
+	ShortLabel = "AWAKEN",
+	Description = "Chosen Finale: Press [C] at 7/7 Emeralds to unleash Super Form (auto-triggers after 5s). While Super, unleashes Chaos Overdrive.",
+	Sfx = "ABL_Awaken",
+	CooldownSeconds = 18,
+	DurationSeconds = 2.4,
+	Range = 22,
+	SpeedMultiplier = 1.25,
+	KnockbackSpeed = 75,
+	Color = Color3.fromRGB(255, 214, 54),
+}
+
+local RUNNER_F_SPEC: HeroAbilitySpec = {
+	Id = "BreakawayBurst",
+	DisplayName = "Breakaway Burst",
+	ShortLabel = "BREAK",
+	Description = "Cleanse slows, recover stamina, and explode forward at 140% speed.",
+	Sfx = "ABL_SpinCharge",
+	CooldownSeconds = 16,
+	DurationSeconds = 1.8,
+	SpeedMultiplier = 1.40,
+	StaminaRestore = 40,
+	Color = Color3.fromRGB(56, 198, 255),
+}
+
+local STUNNER_F_SPEC: HeroAbilitySpec = {
+	Id = "GuardBash",
+	DisplayName = "Guard Bash",
+	ShortLabel = "BASH",
+	Description = "Close-range shockwave that stuns and knocks back the Killer.",
+	Sfx = "ABL_RiftSpear",
+	CooldownSeconds = 18,
+	Range = 12,
+	KnockbackSpeed = 65,
+	Color = Color3.fromRGB(255, 92, 68),
+}
+
+local SCANNER_F_SPEC: HeroAbilitySpec = {
+	Id = "EmeraldLink",
+	DisplayName = "Emerald Link",
+	ShortLabel = "LINK",
+	Description = "Pulse altar resonance: reveals nearby Killer aura to your team and grants brief haste.",
+	Sfx = "ABL_TimeDistortion",
+	CooldownSeconds = 18,
+	DurationSeconds = 2.0,
+	Range = 135,
+	SpeedMultiplier = 1.24,
+	RevealSeconds = 4.2,
+	Color = Color3.fromRGB(64, 240, 148),
+}
+
+local CONTROLLER_F_SPEC: HeroAbilitySpec = {
+	Id = "TelekineticPush",
+	DisplayName = "Telekinetic Push",
+	ShortLabel = "PUSH",
+	Description = "Directional psychokinetic wave pushing and slowing the Killer.",
+	Sfx = "ABL_KineticBarrier",
+	CooldownSeconds = 16,
+	DurationSeconds = 2.0,
+	Range = 28,
+	KnockbackSpeed = 85,
+	SlowMultiplier = 0.65,
+	Color = Color3.fromRGB(72, 255, 224),
+}
+
+-- Signature character passives (server-authoritative tuning).
+local Passives = {
+	SpinJump = {
+		CooldownSeconds = 2.6,
+		JumpHeightMultiplier = 1.52,
+		SpinDurationSeconds = 0.78,
+	},
+	RingBoost = {
+		MinRingsToStart = 10,
+		DrainRingsPerSecond = 2.5,
+		SpeedMultiplier = 1.60,
+		TickSeconds = 0.20,
+	},
+	Bloodlust = {
+		Max = 100,
+		GainPerHit = 35,
+		ChaseGainPerSecond = 5,
+		ChaseRange = 45,
+		PursuitMinRange = 15,
+		PursuitMaxRange = 65,
+		TelegraphSeconds = 0.65,
+		FlightSeconds = 3.8,
+		FlightSpeed = 52,
+		HitRadius = 5.2,
+		FatigueSeconds = 1.4,
+		MinCooldownSeconds = 28,
+	},
+	MimicForm = {
+		TransformLockSeconds = 1.2,
+		BeastDurationSeconds = 18.0,
+		CooldownSeconds = 12.0,
+		DisguiseTerrorMultiplier = 0.55,
+		BeastTerrorMultiplier = 1.35,
+		BeastSpeedMultiplier = 1.12,
+		BeastAttackRange = 13.5,
+	},
+	HeavyPresence = {
+		StunResistance = 0.35,
+		KnockbackResistance = 0.30,
+	},
+}
+
+-- Complete per-hero Q / E / F / C ability kits (reworked for all 11 Heroes; server-validated in AbilityManager).
+local HeroAbilities: { [string]: HeroAbilityKit } = {
+	Speedster = {
+		Q = {
+			Id = "SpinCharge",
+			DisplayName = "Spin Dash",
+			ShortLabel = "SPIN",
+			Description = "Curl and rocket forward in a blue blur (150% speed for 2.1s). Passive: Spin Jump.",
+			Sfx = "ABL_SpinCharge",
+			CooldownSeconds = 13,
+			DurationSeconds = 2.1,
+			SpeedMultiplier = 1.50,
+			Color = Color3.fromRGB(48, 178, 255),
+		},
+		E = {
+			Id = "AdrenalineRush",
+			DisplayName = "Adrenaline Rush",
+			ShortLabel = "ADREN",
+			Description = "Refill 60 stamina and share a 2.0s haste pulse with allies within 20 studs.",
+			Sfx = "ABL_Adrenaline",
+			CooldownSeconds = 17,
+			DurationSeconds = 2.0,
+			Range = 20,
+			SpeedMultiplier = 1.25,
+			StaminaRestore = 60,
+			Color = Color3.fromRGB(96, 232, 255),
+		},
+		F = RUNNER_F_SPEC,
+		C = AWAKEN_SPEC,
+	},
+	ModernSpeedster = {
+		Q = {
+			Id = "QuickStep",
+			DisplayName = "Quick Step",
+			ShortLabel = "QSTEP",
+			Description = "Instant supersonic 22-stud dash forward with brief phase protection and speed carry.",
+			Sfx = "ABL_SpinCharge",
+			CooldownSeconds = 11,
+			DurationSeconds = 0.9,
+			DashDistance = 22,
+			SpeedMultiplier = 1.32,
+			Color = Color3.fromRGB(28, 152, 255),
+		},
+		E = {
+			Id = "RingMagnet",
+			DisplayName = "Ring Magnet",
+			ShortLabel = "MAGNET",
+			Description = "Magnetize all map Rings within 48 studs straight to you (+3 emergency Rings if under 10) to fuel Ring Boost.",
+			Sfx = "ABL_Overclock",
+			CooldownSeconds = 18,
+			DurationSeconds = 2.0,
+			Range = 48,
+			RingBonus = 3,
+			StaminaRestore = 35,
+			Color = Color3.fromRGB(255, 214, 52),
+		},
+		F = RUNNER_F_SPEC,
+		C = AWAKEN_SPEC,
+	},
+	Project50 = {
+		Q = {
+			Id = "PhaseWarp",
+			DisplayName = "Chaos Snap",
+			ShortLabel = "SNAP",
+			Description = "Chaos-blink 32 studs forward with brief phase invulnerability and crimson afterimage.",
+			Sfx = "ABL_PhaseWarp",
+			CooldownSeconds = 15,
+			DurationSeconds = 0.65,
+			DashDistance = 32,
+			Color = Color3.fromRGB(255, 52, 74),
+		},
+		E = {
+			Id = "ChaosSpear",
+			DisplayName = "Chaos Spear",
+			ShortLabel = "SPEAR",
+			Description = "Hurl a piercing 3D golden Chaos Spear (38 studs) that heavily slows and shoves the Killer.",
+			Sfx = "ABL_RiftSpear",
+			CooldownSeconds = 15,
+			DurationSeconds = 2.6,
+			Range = 38,
+			SlowMultiplier = 0.60,
+			KnockbackSpeed = 54,
+			Color = Color3.fromRGB(255, 210, 56),
+		},
+		F = RUNNER_F_SPEC,
+		C = AWAKEN_SPEC,
+	},
+	Overdrive = {
+		Q = {
+			Id = "Overclock",
+			DisplayName = "Overdrive Charge",
+			ShortLabel = "BOOST",
+			Description = "Ignite chest turbine for full stamina refill and 148% jet speed for 2.6s.",
+			Sfx = "ABL_Overclock",
+			CooldownSeconds = 15,
+			DurationSeconds = 2.6,
+			SpeedMultiplier = 1.48,
+			StaminaRestore = 100,
+			Color = Color3.fromRGB(255, 68, 212),
+		},
+		E = {
+			Id = "KineticBarrier",
+			DisplayName = "Energy Shield",
+			ShortLabel = "SHIELD",
+			Description = "3.4s plasma barrier blocking the next Killer hit and repelling the attacker.",
+			Sfx = "ABL_KineticBarrier",
+			CooldownSeconds = 19,
+			DurationSeconds = 3.4,
+			ShieldHits = 1,
+			Color = Color3.fromRGB(54, 234, 255),
+		},
+		F = RUNNER_F_SPEC,
+		C = AWAKEN_SPEC,
+	},
+	Guardian = {
+		Q = {
+			Id = "CounterGuard",
+			DisplayName = "Counter Guard",
+			ShortLabel = "COUNTER",
+			Description = "2.8s braced emerald parry stance: blocking a Killer hit negates damage and stuns them for 2.2s!",
+			Sfx = "ABL_EnergyShield",
+			CooldownSeconds = 18,
+			DurationSeconds = 2.8,
+			StunSeconds = 2.2,
+			KnockbackSpeed = 76,
+			ShieldHits = 1,
+			Color = Color3.fromRGB(255, 76, 56),
+		},
+		E = {
+			Id = "EarthquakeSlam",
+			DisplayName = "Earthquake Slam",
+			ShortLabel = "QUAKE",
+			Description = "Slam fists into the earth (18 studs), knocking back and stunning nearby Killers.",
+			Sfx = "ABL_RiftSpear",
+			CooldownSeconds = 17,
+			DurationSeconds = 2.2,
+			Range = 18,
+			StunSeconds = 1.3,
+			SlowMultiplier = 0.65,
+			KnockbackSpeed = 62,
+			Color = Color3.fromRGB(68, 244, 138),
+		},
+		F = STUNNER_F_SPEC,
+		C = AWAKEN_SPEC,
+	},
+	Hammer = {
+		Q = {
+			Id = "PikoHammerSmash",
+			DisplayName = "Piko Smash",
+			ShortLabel = "SMASH",
+			Description = "Summon the 3D Piko Hammer and slam a 15-stud arc, stunning and launching the Killer back!",
+			Sfx = "ABL_RiftSpear",
+			CooldownSeconds = 16,
+			DurationSeconds = 1.6,
+			Range = 15,
+			StunSeconds = 1.5,
+			KnockbackSpeed = 72,
+			Color = Color3.fromRGB(255, 92, 168),
+		},
+		E = {
+			Id = "HammerVault",
+			DisplayName = "Hammer Vault",
+			ShortLabel = "VAULT",
+			Description = "Spring high forward using the Piko Hammer and grant a 3.2s Heart Ward to the nearest ally.",
+			Sfx = "ABL_KineticBarrier",
+			CooldownSeconds = 17,
+			DurationSeconds = 3.2,
+			Range = 18,
+			LiftSpeed = 58,
+			SpeedMultiplier = 1.30,
+			ShieldHits = 1,
+			Color = Color3.fromRGB(255, 148, 212),
+		},
+		F = STUNNER_F_SPEC,
+		C = AWAKEN_SPEC,
+	},
+	Crocodile = {
+		Q = {
+			Id = "BassDrop",
+			DisplayName = "Bass Drop",
+			ShortLabel = "BASS",
+			Description = "36-stud expanding golden DJ shockwave that shoves, slows (66% for 2.4s), and reveals the Killer.",
+			Sfx = "ABL_TimeDistortion",
+			CooldownSeconds = 16,
+			DurationSeconds = 2.4,
+			Range = 36,
+			SlowMultiplier = 0.66,
+			KnockbackSpeed = 58,
+			RevealSeconds = 4.5,
+			Color = Color3.fromRGB(246, 226, 68),
+		},
+		E = {
+			Id = "ScaleGuard",
+			DisplayName = "Scale Guard",
+			ShortLabel = "GUARD",
+			Description = "3.8s heavy armored scale ward blocking 1 Killer hit and roaring back with a stamina surge.",
+			Sfx = "ABL_EnergyShield",
+			CooldownSeconds = 18,
+			DurationSeconds = 3.8,
+			ShieldHits = 1,
+			StaminaRestore = 40,
+			Color = Color3.fromRGB(64, 224, 102),
+		},
+		F = STUNNER_F_SPEC,
+		C = AWAKEN_SPEC,
+	},
+	TwinTail = {
+		Q = {
+			Id = "PropellerLift",
+			DisplayName = "Propeller Lift",
+			ShortLabel = "ROTOR",
+			Description = "Spin twin tails into a high-lift rotor to soar over cliffs and hover cleanly above chases.",
+			Sfx = "ABL_Levitate",
+			CooldownSeconds = 14,
+			DurationSeconds = 2.4,
+			LiftSpeed = 66,
+			SpeedMultiplier = 1.24,
+			Color = Color3.fromRGB(255, 184, 52),
+		},
+		E = {
+			Id = "RingDrop",
+			DisplayName = "Ring Drop",
+			ShortLabel = "DROP",
+			Description = "Drop 4 golden emergency Rings for allies and ping the Killer's aura across the entire valley (4.5s).",
+			Sfx = "ABL_TimeDistortion",
+			CooldownSeconds = 20,
+			Range = 450,
+			RingBonus = 4,
+			RevealSeconds = 4.5,
+			Color = Color3.fromRGB(255, 228, 108),
+		},
+		F = SCANNER_F_SPEC,
+		C = AWAKEN_SPEC,
+	},
+	Rabbit = {
+		Q = {
+			Id = "HealPulse",
+			DisplayName = "Heal Pulse",
+			ShortLabel = "HEAL",
+			Description = "22-stud warm healing aura restoring Injured allies back to Healthy + sharing haste & stamina!",
+			Sfx = "ABL_Adrenaline",
+			CooldownSeconds = 20,
+			DurationSeconds = 2.2,
+			Range = 22,
+			SpeedMultiplier = 1.26,
+			StaminaRestore = 50,
+			Color = Color3.fromRGB(255, 206, 122),
+		},
+		E = {
+			Id = "EarGlide",
+			DisplayName = "Ear Glide",
+			ShortLabel = "GLIDE",
+			Description = "Flap ears into a nimble 2.2s aerial glide and bestow a 3.6s Guardian Charm onto the nearest ally.",
+			Sfx = "ABL_EnergyShield",
+			CooldownSeconds = 18,
+			DurationSeconds = 3.6,
+			Range = 24,
+			LiftSpeed = 52,
+			SpeedMultiplier = 1.22,
+			ShieldHits = 1,
+			Color = Color3.fromRGB(132, 226, 255),
+		},
+		F = SCANNER_F_SPEC,
+		C = AWAKEN_SPEC,
+	},
+	Sol = {
+		Q = {
+			Id = "FireTornado",
+			DisplayName = "Fire Tornado",
+			ShortLabel = "VORTEX",
+			Description = "Unleash a 26-stud spiraling column of crimson-violet flames knocking back, slowing, and revealing the Killer.",
+			Sfx = "ABL_RiftSpear",
+			CooldownSeconds = 16,
+			DurationSeconds = 2.2,
+			Range = 26,
+			SlowMultiplier = 0.68,
+			KnockbackSpeed = 62,
+			RevealSeconds = 4.0,
+			Color = Color3.fromRGB(255, 118, 36),
+		},
+		E = {
+			Id = "FlameDash",
+			DisplayName = "Flame Dash",
+			ShortLabel = "BLAZE",
+			Description = "Ignite a blazing 2.2s fire-trail rush at 146% speed.",
+			Sfx = "ABL_SpinCharge",
+			CooldownSeconds = 14,
+			DurationSeconds = 2.2,
+			SpeedMultiplier = 1.46,
+			Color = Color3.fromRGB(194, 72, 255),
+		},
+		F = SCANNER_F_SPEC,
+		C = AWAKEN_SPEC,
+	},
+	Psychic = {
+		Q = {
+			Id = "Levitate",
+			DisplayName = "Psychic Levitate",
+			ShortLabel = "FLOAT",
+			Description = "Rise in a cyan telekinetic field and glide effortlessly above hazards.",
+			Sfx = "ABL_Levitate",
+			CooldownSeconds = 14,
+			DurationSeconds = 2.4,
+			LiftSpeed = 68,
+			SpeedMultiplier = 1.24,
+			Color = Color3.fromRGB(72, 255, 220),
+		},
+		E = {
+			Id = "PsychicHold",
+			DisplayName = "Psychic Hold",
+			ShortLabel = "HOLD",
+			Description = "26-stud cyan telekinetic grip that freezes/crushes the Killer (35% speed for 2.6s) and hurls them back!",
+			Sfx = "ABL_TimeDistortion",
+			CooldownSeconds = 18,
+			DurationSeconds = 2.6,
+			Range = 26,
+			StunSeconds = 0.85,
+			SlowMultiplier = 0.35,
+			KnockbackSpeed = 62,
+			Color = Color3.fromRGB(112, 255, 240),
+		},
+		F = CONTROLLER_F_SPEC,
+		C = AWAKEN_SPEC,
+	},
+}
+
+-- Hero-tied & Killer-tied personal visual Auras (rendered on characters in-match; hidden during KillerStealth).
+local CharacterAuras: { [string]: AuraConfig } = {
+	-- Survivors
+	Speedster = { Primary = Color3.fromRGB(40, 172, 255), Secondary = Color3.fromRGB(148, 242, 255), Rate = 10, LightBrightness = 0.7, Style = "Sparks" },
+	ModernSpeedster = { Primary = Color3.fromRGB(24, 138, 255), Secondary = Color3.fromRGB(108, 242, 255), Rate = 12, LightBrightness = 0.85, Style = "Sparks" },
+	Project50 = { Primary = Color3.fromRGB(255, 42, 68), Secondary = Color3.fromRGB(255, 212, 72), Rate = 12, LightBrightness = 0.9, Style = "Embers" },
+	Overdrive = { Primary = Color3.fromRGB(255, 58, 210), Secondary = Color3.fromRGB(40, 232, 255), Rate = 12, LightBrightness = 0.85, Style = "Sparks" },
+	Guardian = { Primary = Color3.fromRGB(255, 62, 46), Secondary = Color3.fromRGB(68, 248, 138), Rate = 10, LightBrightness = 0.75, Style = "Pulse" },
+	Hammer = { Primary = Color3.fromRGB(255, 102, 180), Secondary = Color3.fromRGB(255, 224, 242), Rate = 9, LightBrightness = 0.65, Style = "Wisps" },
+	Crocodile = { Primary = Color3.fromRGB(58, 228, 104), Secondary = Color3.fromRGB(255, 226, 66), Rate = 9, LightBrightness = 0.65, Style = "Pulse" },
+	TwinTail = { Primary = Color3.fromRGB(255, 176, 44), Secondary = Color3.fromRGB(255, 240, 148), Rate = 9, LightBrightness = 0.65, Style = "Wisps" },
+	Rabbit = { Primary = Color3.fromRGB(255, 186, 114), Secondary = Color3.fromRGB(148, 228, 255), Rate = 8, LightBrightness = 0.6, Style = "Wisps" },
+	Sol = { Primary = Color3.fromRGB(255, 110, 32), Secondary = Color3.fromRGB(186, 66, 255), Rate = 12, LightBrightness = 0.85, Style = "Embers" },
+	Psychic = { Primary = Color3.fromRGB(64, 255, 218), Secondary = Color3.fromRGB(186, 255, 244), Rate = 12, LightBrightness = 0.85, Style = "Pulse" },
+	-- Special GamePass Super Aura Presets
+	Hyper = { Primary = Color3.fromRGB(255, 255, 255), Secondary = Color3.fromRGB(142, 248, 255), Rate = 24, LightBrightness = 1.6, Style = "Sparks" },
+	Dark = { Primary = Color3.fromRGB(24, 10, 38), Secondary = Color3.fromRGB(172, 46, 255), Rate = 22, LightBrightness = 1.25, Style = "Void" },
+	-- Killers
+	OriginalX = { Primary = Color3.fromRGB(224, 20, 42), Secondary = Color3.fromRGB(28, 8, 26), Rate = 16, LightBrightness = 1.0, Style = "Void" },
+	ClassicX = { Primary = Color3.fromRGB(24, 72, 224), Secondary = Color3.fromRGB(238, 28, 48), Rate = 15, LightBrightness = 0.95, Style = "Sparks" },
+	AncientX = { Primary = Color3.fromRGB(148, 28, 228), Secondary = Color3.fromRGB(245, 28, 56), Rate = 16, LightBrightness = 1.1, Style = "Void" },
+	CursedPlush = { Primary = Color3.fromRGB(255, 76, 24), Secondary = Color3.fromRGB(240, 18, 44), Rate = 14, LightBrightness = 0.95, Style = "Embers" },
+	Mimic = { Primary = Color3.fromRGB(48, 88, 255), Secondary = Color3.fromRGB(255, 42, 86), Rate = 14, LightBrightness = 0.95, Style = "Sparks" },
+}
+
+-- Lobby TimeTrial persistence, global OrderedDataStore & milestone rewards
+local TimeTrial = {
+	OrderedStoreName = "ChosenTimeTrialBestLap_v1",
+	BoardRefreshSeconds = 30,
+	FirstLapCoins = 60,
+	PersonalBestCoins = 35,
+	Medals = {
+		{ Id = "Bronze", MaxSeconds = 48, Coins = 50, NormalSpins = 0, LuckySpins = 0 },
+		{ Id = "Silver", MaxSeconds = 36, Coins = 90, NormalSpins = 1, LuckySpins = 0 },
+		{ Id = "Gold", MaxSeconds = 28, Coins = 150, NormalSpins = 0, LuckySpins = 1 },
 	},
 }
 
 local KillerAbilities: { [string]: KillerAbilityPair } = {
 	OriginalX = {
 		Primary = {
-			Id = "PhantomDash",
-			DisplayName = "Phantom Dash",
-			Description = "Short burst of chasing speed.",
-			CooldownSeconds = 14,
-			DurationSeconds = 2.2,
-			SpeedMultiplier = 1.45,
+			Id = "CrimsonPursuit",
+			DisplayName = "Crimson Pursuit",
+			ShortLabel = "PURSUIT",
+			Description = "Requires 100% Bloodlust + LoS (15-65 studs). Telegraph 0.65s then fly relentlessly at your target with outstretched claws for a guaranteed strike!",
+			CooldownSeconds = 28,
+			DurationSeconds = 3.8,
+			Range = 65,
+			SpeedMultiplier = 1.75,
+			RequiresBloodlust = true,
 		},
 		Secondary = {
-			Id = "ShadowVeil",
-			DisplayName = "Shadow Veil",
-			Description = "Fade into static, hiding your Terror Radius until you attack.",
+			Id = "GodsTrickery",
+			DisplayName = "God's Trickery",
+			ShortLabel = "TRICKERY",
+			Description = "Fade into static stealth (6s), hiding Terror Radius while leaving a cursed decoy mirage and pinging the nearest survivor.",
 			CooldownSeconds = 22,
 			DurationSeconds = 6.0,
-			SpeedMultiplier = 1.08,
+			Range = 140,
+			SpeedMultiplier = 1.12,
+		},
+	},
+	ClassicX = {
+		Primary = {
+			Id = "CrimsonSpin",
+			DisplayName = "Crimson Spin",
+			ShortLabel = "SPIN",
+			Description = "Curl into a roaring crimson spin-ball surge (152% speed for 2.2s). Passive: Spin Jump.",
+			CooldownSeconds = 13,
+			DurationSeconds = 2.2,
+			SpeedMultiplier = 1.52,
+		},
+		Secondary = {
+			Id = "StaticMirage",
+			DisplayName = "Static Mirage",
+			ShortLabel = "MIRAGE",
+			Description = "Leave a glitching 16-bit decoy behind while entering 4.5s stealth to flank from blind angles.",
+			CooldownSeconds = 19,
+			DurationSeconds = 4.5,
+			SpeedMultiplier = 1.14,
 		},
 	},
 	AncientX = {
 		Primary = {
 			Id = "VoidShockwave",
 			DisplayName = "Void Shockwave",
-			Description = "Disrupt nearby altars and slow survivors in range.",
+			ShortLabel = "SHOCK",
+			Description = "26-stud corrupted blast that regresses nearby altars and heavily slows survivors (65% for 3.2s).",
 			CooldownSeconds = 16,
-			DurationSeconds = 3.0,
-			Range = 24,
-			SpeedMultiplier = 0.7,
+			DurationSeconds = 3.2,
+			Range = 26,
+			SpeedMultiplier = 0.65,
 		},
 		Secondary = {
 			Id = "UnstoppableShell",
 			DisplayName = "Unstoppable Shell",
-			Description = "Resist stuns and knockback while pushing forward.",
+			ShortLabel = "SHELL",
+			Description = "5.5s juggernaut armor that shrugs off stuns and knockback while pushing relentlessly forward.",
 			CooldownSeconds = 22,
-			DurationSeconds = 5.0,
-			SpeedMultiplier = 1.12,
+			DurationSeconds = 5.5,
+			SpeedMultiplier = 1.14,
 		},
 	},
 	CursedPlush = {
 		Primary = {
-			Id = "StaticAmbush",
-			DisplayName = "Static Ambush",
-			Description = "Quiet stealth stalk with increased speed; ends on attack.",
-			CooldownSeconds = 18,
-			DurationSeconds = 5.0,
-			SpeedMultiplier = 1.25,
+			Id = "CrimsonLunge",
+			DisplayName = "Crimson Lunge",
+			ShortLabel = "LUNGE",
+			Description = "Silent weightless glide surge (134% speed, 4.5s stealth) ending in a lethal ambush.",
+			CooldownSeconds = 16,
+			DurationSeconds = 4.5,
+			SpeedMultiplier = 1.34,
 		},
 		Secondary = {
-			Id = "GlitchSnare",
-			DisplayName = "Glitch Snare",
-			Description = "Place a void snare that slows and reveals stepping survivors.",
-			CooldownSeconds = 15,
-			DurationSeconds = 45.0,
-			Range = 6,
-			SpeedMultiplier = 0.55,
+			Id = "StitchSnare",
+			DisplayName = "Stitch Snare",
+			ShortLabel = "SNARE",
+			Description = "Place up to 3 haunting stitch traps that slow (52%) and reveal any survivor who steps across them.",
+			CooldownSeconds = 14,
+			DurationSeconds = 48.0,
+			Range = 6.5,
+			SpeedMultiplier = 0.52,
 		},
 	},
 	Mimic = {
 		Primary = {
-			Id = "HollowMask",
-			DisplayName = "Hollow Mask",
-			Description = "Suppress Terror Radius; striking out of stealth grants brief haste.",
-			CooldownSeconds = 18,
-			DurationSeconds = 6.0,
-			SpeedMultiplier = 1.05,
+			Id = "FalseLunge",
+			DisplayName = "False Lunge",
+			ShortLabel = "LUNGE",
+			Description = "Disguise Form: Silent deceptive speed burst (136% speed for 2.2s) with zero Terror Radius.",
+			CooldownSeconds = 13,
+			DurationSeconds = 2.2,
+			SpeedMultiplier = 1.36,
+		},
+		AlternatePrimary = {
+			Id = "BlackSunPounce",
+			DisplayName = "Black Sun Pounce",
+			ShortLabel = "POUNCE",
+			Description = "True Form: Monstrous leaping pounce slamming the ground in a 15-stud Black Sun shockwave!",
+			CooldownSeconds = 11,
+			DurationSeconds = 2.4,
+			Range = 15,
+			SpeedMultiplier = 1.55,
 		},
 		Secondary = {
-			Id = "PredatorSurge",
-			DisplayName = "Predator Surge",
-			Description = "Ping the nearest active survivor and surge forward.",
-			CooldownSeconds = 20,
-			DurationSeconds = 3.5,
-			Range = 130,
-			SpeedMultiplier = 1.32,
+			Id = "BlackSunAwakening",
+			DisplayName = "True Form",
+			ShortLabel = "MORPH",
+			Description = "Toggle live between Disguise (stealthy, 55% Terror Radius) and monstrous True Form (18s max, faster & wider reach).",
+			CooldownSeconds = 12,
+			DurationSeconds = 18.0,
+			SpeedMultiplier = 1.12,
 		},
 	},
 }
@@ -919,12 +1601,10 @@ local Audio = {
 		Victory = "", -- Optional one-shot; skipped when empty
 		Defeat = "", -- Optional one-shot; skipped when empty
 	},
-	-- Dedicated Super themes for Mythic forms (always take priority over SuperDefault & Duel).
-	-- Looked up by StyleId first, then by HeroId (Mythic trio: Speedster / Project50 / Overdrive).
+	-- Dedicated Super themes for Mythic forms (Classic Speedster & Project 50).
 	MythicSuperThemes = {
-		Speedster = "", -- Mythic Speedster Super theme
+		Speedster = "", -- Mythic Classic Speedster Super theme
 		Project50 = "", -- Mythic Project 50 Super theme
-		Overdrive = "", -- Mythic Overdrive Super theme
 	} :: { [string]: string },
 	-- Per-category base music volume before Settings MusicVolume scaling.
 	MusicVolumes = {
@@ -957,11 +1637,83 @@ local Audio = {
 		EndAfterSeconds = 6, -- out of sight this long, or outside the radius: chase over
 		SightCheckSeconds = 0.15,
 	},
+	-- One-shot UI / menu / lobby / ability sounds and ambience loops.
+	-- Source: assets/audio/ui/CHOSEN_*.wav, generated by tools/audio/synth_ui.py.
+	Sfx = {
+		UI_Click = "rbxassetid://139717398169190",
+		UI_ChannelClick = "rbxassetid://70644930162856",
+		UI_OpenChannel = "rbxassetid://83210963572518",
+		UI_Error = "rbxassetid://84845178308302",
+		UI_Purchase = "rbxassetid://123633053510811",
+		UI_QuestComplete = "rbxassetid://131864504280648",
+		MENU_PlayDive = "rbxassetid://126225298314363",
+		MENU_PlushCreak = "rbxassetid://79625592366284",
+		AMB_MenuCRTHum = "rbxassetid://135659840746723",
+		AMB_MenuRain = "rbxassetid://74645792458762",
+		AMB_LobbyWind = "rbxassetid://120527888468303",
+		AMB_PortalStatic = "rbxassetid://92442033849721",
+		AMB_GlitchEvent = "rbxassetid://140597276096190",
+		GACHA_Crank = "rbxassetid://93519397851493",
+		GACHA_Reveal_Common = "rbxassetid://119367805949387",
+		GACHA_Reveal_Rare = "rbxassetid://84890196416461",
+		GACHA_Reveal_Epic = "rbxassetid://133207246884427",
+		GACHA_Reveal_Legendary = "rbxassetid://101572191607172",
+		GACHA_Reveal_Mythic = "rbxassetid://77383813586412",
+		QUEUE_Tick = "rbxassetid://105105461512268",
+		QUEUE_Found = "rbxassetid://128575494713689",
+		TT_Count = "rbxassetid://140614977931488",
+		TT_Go = "rbxassetid://85448328873928",
+		TT_Checkpoint = "rbxassetid://131172701708893",
+		TT_Record = "rbxassetid://98770522876727",
+		ABL_SpinCharge = "rbxassetid://86732844839471",
+		ABL_Adrenaline = "rbxassetid://73823146356731",
+		ABL_EnergyShield = "rbxassetid://132456280754223",
+		ABL_ShieldBlock = "rbxassetid://118162646501205",
+		ABL_Overclock = "rbxassetid://84540426462989",
+		ABL_PhaseWarp = "rbxassetid://87438465231015",
+		ABL_RiftSpear = "rbxassetid://134055852836399",
+		ABL_TimeDistortion = "rbxassetid://127087955881777",
+		ABL_Levitate = "rbxassetid://132733289343115",
+		ABL_KineticBarrier = "rbxassetid://85674630933488",
+		ABL_Awaken = "rbxassetid://84404912621698",
+		-- Phase 2 Uploaded Custom SFX (source WAVs in assets/audio/phase2/CHOSEN_SFX_*.wav)
+		ABL_CrimsonPursuitLock = "rbxassetid://80412369031854", -- CHOSEN_SFX_CrimsonPursuit_Lock.wav
+		ABL_CrimsonPursuitFlight = "rbxassetid://125765878157520", -- CHOSEN_SFX_CrimsonPursuit_Flight.wav (loop)
+		ABL_CrimsonPursuitImpact = "rbxassetid://79116402639093", -- CHOSEN_SFX_CrimsonPursuit_Impact.wav
+		ABL_MimicTransform = "rbxassetid://118841273184842", -- CHOSEN_SFX_Mimic_Transform.wav
+		ABL_MimicRevert = "rbxassetid://130781711131977", -- CHOSEN_SFX_Mimic_Revert.wav
+		ABL_BlackSunPounce = "rbxassetid://137882045706598", -- CHOSEN_SFX_BlackSun_Pounce.wav
+		ABL_CursedPlushGiggle = "rbxassetid://111496388055026", -- CHOSEN_SFX_CursedPlush_Giggle.wav
+		ABL_BloodlustReady = "rbxassetid://129837246999968", -- CHOSEN_SFX_Bloodlust_Ready.wav
+		ABL_SpinJump = "rbxassetid://117959354728683", -- CHOSEN_SFX_SpinJump.wav
+		ABL_RingBoostIgnite = "rbxassetid://120524377964197", -- CHOSEN_SFX_RingBoost_Ignite.wav
+		ABL_RingBoostLoop = "rbxassetid://90712819943027", -- CHOSEN_SFX_RingBoost_Loop.wav (loop)
+		ABL_PikoHammerSmash = "rbxassetid://100201716056373", -- CHOSEN_SFX_PikoHammer_Smash.wav
+		ABL_CounterGuardParry = "rbxassetid://100863182370217", -- CHOSEN_SFX_CounterGuard_Parry.wav
+		ABL_BassDrop = "rbxassetid://86592135579734", -- CHOSEN_SFX_BassDrop.wav
+		ABL_FireTornado = "rbxassetid://127662588779500", -- CHOSEN_SFX_FireTornado.wav
+		ABL_PsychicHold = "rbxassetid://97845194451251", -- CHOSEN_SFX_PsychicHold.wav
+		ABL_HealPulse = "rbxassetid://97952823213641", -- CHOSEN_SFX_HealPulse.wav
+		ABL_PropellerLiftLoop = "rbxassetid://133326151192450", -- CHOSEN_SFX_PropellerLift_Loop.wav (loop)
+		ABL_HoverSkateLoop = "rbxassetid://99313595024835", -- CHOSEN_SFX_HoverSkate_Loop.wav (loop)
+		ABL_ComicHitConfirm = "rbxassetid://114547701516894", -- CHOSEN_SFX_Comic_HitConfirm.wav
+	} :: { [string]: string },
+	SfxVolumes = {
+		UI = 0.5,
+		Ambience = 0.35,
+		Ability = 0.7,
+	},
 }
 
--- Published R15 animation AssetIds (empty string = automatically uses ReplicatedStorage.Animations clip in Studio).
+-- Published R15 animation AssetIds (empty string = uses ReplicatedStorage.Animations clip + procedural Motor6D playback).
 local Animations = {
+	SprintRun = "",
+	DashBurst = "",
+	JumpAir = "",
 	KillerSwing = "",
+	SurvivorFall = "",
+	SuperCurl = "",
+	SuperReveal = "",
 	AltarKick = "",
 	AltarCharge = "",
 	InjuredRun = "",
@@ -1053,6 +1805,49 @@ local World = {
 }
 
 --------------------------------------------------------------------------------
+-- Images (uploaded Decals; these are the Image ids inside them, for ImageLabels/Sky)
+-- Source: assets/images/CHOSEN_*.png, generated by tools/images/make_textures.py.
+--------------------------------------------------------------------------------
+
+local Images = {
+	Static = "rbxassetid://113302880809674", -- 512 TV static noise (tile, offset randomly)
+	Scanlines = "rbxassetid://91340505687806", -- 8x8 alpha scanline tile
+	Vignette = "rbxassetid://83061436802730", -- soft dark edge
+	EclipseSun = "rbxassetid://83133286783708", -- black disk with red corona (lobby sky)
+	-- Lobby skybox: near-black night, red glow at the horizon (tools/images/make_sky.py).
+	SkyEclipseSide = "rbxassetid://121235346810898",
+	SkyEclipseUp = "rbxassetid://113630571339231",
+	SkyEclipseDown = "rbxassetid://87455964303486",
+	-- Arena panoramic mountain-horizon skybox (seamless 360° mountain range; Lf/Rt follow Roblox cubemap convention).
+	SkyArenaFt = "rbxassetid://121282359336148",
+	SkyArenaBk = "rbxassetid://138644224731181",
+	SkyArenaLf = "rbxassetid://73784242461052",
+	SkyArenaRt = "rbxassetid://90213246063122",
+	SkyArenaUp = "rbxassetid://131066097395729",
+	SkyArenaDn = "rbxassetid://87742566980865",
+}
+
+-- One badge per hero and killer (HeroId / KillerId -> image).
+local Emblems: { [string]: string } = {
+	Speedster = "rbxassetid://86253680241018",
+	ModernSpeedster = "rbxassetid://86253680241018",
+	TwinTail = "rbxassetid://127890897967849",
+	Overdrive = "rbxassetid://76926376686242",
+	Project50 = "rbxassetid://130001081097945",
+	Guardian = "rbxassetid://140421734628124",
+	Hammer = "rbxassetid://109207755556122",
+	Crocodile = "rbxassetid://90912641047965",
+	Rabbit = "rbxassetid://110389636582003",
+	Sol = "rbxassetid://83845647237476",
+	Psychic = "rbxassetid://73304788933750",
+	OriginalX = "rbxassetid://118622403959495",
+	ClassicX = "rbxassetid://118622403959495",
+	AncientX = "rbxassetid://139171538432004",
+	CursedPlush = "rbxassetid://86304252665986",
+	Mimic = "rbxassetid://124093469966039",
+}
+
+--------------------------------------------------------------------------------
 -- Persistent data (PlayerDataManager)
 --------------------------------------------------------------------------------
 
@@ -1067,8 +1862,8 @@ local Data = {
 	SessionLockRetryDelaySeconds = 3,
 	RequestRetryAttempts = 3,
 	RequestRetryDelaySeconds = 2,
-	-- New profile defaults.
-	StarterStyles = { "Speedster_Default" },
+	-- New profile defaults (Common starter so Mythic Classic Speedster & Project 50 remain true Gacha pulls!).
+	StarterStyles = { "TwinTail_Default" },
 	StyleSlotCount = 3,
 	StartingCoins = 200,
 	StartingNormalSpins = 5,
@@ -1087,6 +1882,7 @@ local GameConfigs = {
 	MATCH_PLACE_ID = MATCH_PLACE_ID,
 
 	GamePasses = GamePasses,
+	Admin = Admin,
 	Lobby = Lobby,
 	Matchmaking = Matchmaking,
 	Match = Match,
@@ -1115,12 +1911,18 @@ local GameConfigs = {
 	Movement = Movement,
 	Pings = Pings,
 	ClassAbilities = ClassAbilities,
+	Passives = Passives,
+	HeroAbilities = HeroAbilities,
+	CharacterAuras = CharacterAuras,
+	TimeTrial = TimeTrial,
 	KillerAbilities = KillerAbilities,
 	Economy = Economy,
 	Audio = Audio,
 	Animations = Animations,
 	DailyQuests = DailyQuests,
 	World = World,
+	Images = Images,
+	Emblems = Emblems,
 
 	Data = Data,
 }
@@ -1140,7 +1942,6 @@ local function validate()
 		local hero = SurvivorHeroes[style.Hero]
 		assert(hero ~= nil, `GameConfigs: style {styleId} references unknown hero {style.Hero}`)
 		assert(hero.Class == style.Class, `GameConfigs: style {styleId} class {style.Class} ~= hero class {hero.Class}`)
-		assert(#style.Accessories > 0, `GameConfigs: style {styleId} has no accessories`)
 		raritiesWithStyles[style.Rarity] = true
 	end
 	for _, rarity in RarityOrder do
@@ -1149,8 +1950,8 @@ local function validate()
 
 	for killerId, killer in Killers do
 		assert(killer.PrimaryClass ~= killer.SecondaryClass, `GameConfigs: killer {killerId} needs two different classes`)
-		assert(#killer.Accessories > 0, `GameConfigs: killer {killerId} has no accessories`)
 		assert(KillerAbilities[killerId] ~= nil, `GameConfigs: killer {killerId} missing KillerAbilities entry`)
+		assert(CharacterAuras[killerId] ~= nil, `GameConfigs: killer {killerId} missing CharacterAuras entry`)
 	end
 
 	assert(Handicap.StartKillerShare >= Handicap.MinKillerShare, "GameConfigs: Handicap start share below minimum")
@@ -1159,7 +1960,7 @@ local function validate()
 	for _, rule in requiredRules do
 		assert(HandicapRules[rule] ~= nil, `GameConfigs: missing handicap rule {rule}`)
 	end
-	assert(Super.StartRingsMin <= Super.StartRingsMax, "GameConfigs: Super ring range inverted")
+	assert(Super.MaxHP > 0 and Super.KillerHitDamage > 0, "GameConfigs: Super HP config must be positive")
 	assert(Altars.QTEGreatSize < Altars.QTEZoneSize, "GameConfigs: QTE great zone must fit in the normal zone")
 	assert(Altars.QTEZoneStartMax + Altars.QTEZoneSize <= 1, "GameConfigs: QTE zone can overflow the bar")
 	assert(Match.AltarCountMin >= Match.EmeraldsRequired, "GameConfigs: fewer altars than emeralds required")
@@ -1177,11 +1978,9 @@ local function validate()
 	end
 	assert(Data.StyleSlotCount >= 1, "GameConfigs: StyleSlotCount must be >= 1")
 
-	for _, heroId in Draft.TournamentPool.Survivors do
-		assert(SurvivorHeroes[heroId] ~= nil, `GameConfigs: unknown survivor {heroId} in TournamentPool`)
-	end
-	for _, killerId in Draft.TournamentPool.Killers do
-		assert(Killers[killerId] ~= nil, `GameConfigs: unknown killer {killerId} in TournamentPool`)
+	for heroId in SurvivorHeroes do
+		assert(HeroAbilities[heroId] ~= nil, `GameConfigs: hero {heroId} missing HeroAbilities entry`)
+		assert(CharacterAuras[heroId] ~= nil, `GameConfigs: hero {heroId} missing CharacterAuras entry`)
 	end
 	assert(
 		Draft.BanSeconds + Draft.PickSeconds + Draft.RevealSeconds == Draft.TotalSeconds,

@@ -18,6 +18,11 @@ local RunService = game:GetService("RunService")
 local GameConfigs = require(ReplicatedStorage.Shared.Configs.GameConfigs)
 local Remotes = require(ReplicatedStorage.Shared.Remotes)
 local UI = require(script.Parent.Parent.Util.UI)
+local Sfx = require(script.Parent.Parent.Util.Sfx)
+local SettingsController = require(script.Parent.SettingsController)
+local UserInputService = game:GetService("UserInputService")
+local ProximityPromptService = game:GetService("ProximityPromptService")
+local TeleportService = game:GetService("TeleportService")
 
 type Role = GameConfigs.Role
 type LobbyTab = GameConfigs.LobbyTab
@@ -32,11 +37,13 @@ local TABS: { { Id: LobbyTab, Label: string, Accent: Color3 } } = {
 	{ Id = "Wardrobe", Label = "WARDROBE", Accent = Color3.fromRGB(180, 90, 255) },
 	{ Id = "Mastery", Label = "MASTERY", Accent = Colors.Emerald },
 	{ Id = "Quests", Label = "QUESTS", Accent = Color3.fromRGB(255, 140, 55) },
+	{ Id = "Dossier", Label = "DOSSIER", Accent = Color3.fromRGB(255, 76, 98) },
 }
 
 local ERROR_TEXT: { [string]: string } = {
 	LeaveQueueFirst = "Leave the queue first.",
 	NotLobby = "Queues are only available in the lobby.",
+	NoArenaHere = "Studio: test matches by pressing Play in the arena place.",
 	AlreadyQueued = "Already in a queue.",
 	DataNotLoaded = "Profile still loading...",
 	TooFast = "Slow down.",
@@ -45,29 +52,33 @@ local ERROR_TEXT: { [string]: string } = {
 	NotLoaded = "Profile still loading...",
 	NotOwned = "You do not own this style.",
 	InvalidSlot = "Invalid style slot.",
+	RoleFilledKiller = "Nobody picked Killer: you are the KILLER this round!",
+	RoleFilledSurvivor = "Too many Killers: you play SURVIVOR this round.",
+	ReserveFailed = "Could not open a match server. Press PLAY again.",
+	MatchStoreFailed = "Could not open a match server. Press PLAY again.",
+	TeleportFailed = "Teleport failed. Press PLAY again.",
+	PlayerLeft = "A player left. Back in the queue.",
 }
+
+local SocialService = game:GetService("SocialService")
 
 local LobbyController = {}
 
 local started = false
 local selectedRole: Role = "Survivor"
 local activeTab: LobbyTab? = nil
-local selectedPreviewStyle: string = "Speedster_Default"
+local selectedPreviewStyle: string = "TwinTail_Default"
 local spinning = false
 local cachedProfile: { [string]: any }? = nil
 local cachedDailyQuests: { [string]: any }? = nil
 
 -- Root UI
 local gui: ScreenGui
-local dockFrame: Frame
-local topStrip: Frame
-local topCoinsLabel: TextLabel
-local topSpinsLabel: TextLabel
-local queueBanner: TextLabel
+local topStrip: Frame -- full-screen OSD layer
+local refreshOSD: () -> () = function() end
 local modalFrame: Frame
 local modalTitle: TextLabel
 local modalStroke: UIStroke
-local dockButtons: { [LobbyTab]: TextButton } = {}
 local tabPages: { [LobbyTab]: Frame } = {}
 
 -- Play page
@@ -91,6 +102,7 @@ local styleScroll: ScrollingFrame
 local previewViewport: ViewportFrame
 local previewWorld: WorldModel
 local previewRig: Model? = nil
+local previewEmblem: ImageLabel
 local previewNameLabel: TextLabel
 local previewMetaLabel: TextLabel
 local previewDescLabel: TextLabel
@@ -103,6 +115,13 @@ local masteryScroll: ScrollingFrame
 -- Quests page
 local questsScroll: ScrollingFrame
 local questsHeaderLabel: TextLabel
+
+-- Dossier page
+local dossierMode: "Survivors" | "Killers" | "TimeTrial" = "Survivors"
+local selectedDossierId = "Speedster"
+local dossierRosterScroll: ScrollingFrame
+local dossierDetailScroll: ScrollingFrame
+local dossierTabBtns: { [string]: TextButton } = {}
 
 -- Lookup map for DailyQuest definitions
 local questDefById: { [string]: GameConfigs.DailyQuestDef } = {}
@@ -135,8 +154,7 @@ local function styleName(styleId: string): string
 end
 
 local function refreshTopStrip()
-	topCoinsLabel.Text = `◈  COINS  {attrText("Coins", "0")}`
-	topSpinsLabel.Text = `★  SPINS  {attrText("NormalSpins", "0")}   •   LUCKY  {attrText("LuckySpins", "0")}`
+	refreshOSD()
 end
 
 local function refreshRoleButtons()
@@ -168,6 +186,385 @@ local function refreshGachaPage()
 	gachaBalanceLabel.Text = `Coins: {coins}   |   Normal Spins: {nSpins}   |   Lucky Spins: {lSpins}`
 	pityFill.Size = UDim2.fromScale(math.clamp(pity / maxPity, 0, 1), 1)
 	pityLabel.Text = `MYTHIC PITY  {pity} / {maxPity}   ({maxPity - pity} until guaranteed Mythic)`
+end
+
+--------------------------------------------------------------------------------
+-- OSD HUD ("screen inside a screen"): channel list, top line, currency, daily
+-- volume bars, VCR play block, station hints, scanlines and a tracking line.
+--------------------------------------------------------------------------------
+
+local OSD_WHITE = Color3.fromRGB(244, 244, 244)
+local OSD_GREEN = Color3.fromRGB(125, 255, 138)
+local OSD_RED = Color3.fromRGB(255, 107, 125)
+local OSD_FONT = Enum.Font.Arcade
+local DAILY_SEGMENTS = 12
+
+local CHANNELS: { { Id: string, Label: string } } = {
+	{ Id = "Play", Label = "PLAY" },
+	{ Id = "Gacha", Label = "GACHA" },
+	{ Id = "Wardrobe", Label = "STYLES" },
+	{ Id = "Mastery", Label = "MASTERY" },
+	{ Id = "Quests", Label = "QUESTS" },
+	{ Id = "Dossier", Label = "DOSSIER" },
+	{ Id = "Settings", Label = "SETTINGS" },
+}
+
+local QUEST_SHORT: { [string]: string } = {
+	AltarCharge150 = "ALTARS",
+	GreatQTE3 = "GREAT CHECKS",
+	Rescue1 = "RESCUE",
+	KillerHits5 = "KILLER HITS",
+	PlayMatches2 = "MATCHES",
+	WinMatch1 = "WINS",
+}
+
+local STATION_NAMES: { [string]: string } = {
+	Play = "PORTAL",
+	Gacha = "CAPSULE MACHINE",
+	Wardrobe = "STYLE CLOSET",
+	Quests = "QUEST BOARD",
+	Mastery = "MASTERY SHRINE",
+	Dossier = "ARCHIVE TERMINAL",
+}
+
+local osdScales: { UIScale } = {}
+local compactOSD = false -- phone-sized screen: DAILY folds into channel 05
+local channelRows: { [string]: { Button: any, Holder: Frame, Bar: Frame } } = {}
+local osdTimeLabel: any
+local osdIdLabel: any
+local currencyLabels: { [string]: any } = {}
+local roleButton: any
+local modeButton: any
+local playButton: any
+local playStroke: UIStroke
+local playStateLabel: any
+local dailyPanel: Frame
+local dailyClock: any
+local dailyRows: { { Name: any, Count: any, Segments: { Frame } } } = {}
+local hintFrame: Frame
+local hintButton: any
+local hintPrompt: ProximityPrompt? = nil
+local trackingBar: Frame
+local loadingGui: ScreenGui? = nil
+local selectedMode = "Casual"
+local queueState = "Idle"
+local readyQuests = 0
+local sessionStart = os.clock()
+
+-- OSD text: a pink copy left, a cyan copy right and the main text on top (colour fringe).
+local function osdText(parent: Instance, props: { [string]: any }, className: string?): any
+	local holder = Instance.new("Frame")
+	holder.BackgroundTransparency = 1
+	for _, key in { "Size", "Position", "AnchorPoint", "LayoutOrder", "Name" } do
+		if props[key] ~= nil then
+			(holder :: any)[key] = props[key]
+			props[key] = nil
+		end
+	end
+	local function make(class: string, color: Color3, dx: number, transparency: number): any
+		local t = Instance.new(class) :: any
+		t.BackgroundTransparency = 1
+		t.Size = UDim2.fromScale(1, 1)
+		t.Position = UDim2.fromOffset(dx, 0)
+		t.Font = OSD_FONT
+		t.TextSize = 18
+		t.TextXAlignment = Enum.TextXAlignment.Left
+		for key, value in props do
+			t[key] = value
+		end
+		t.TextColor3 = color
+		t.TextTransparency = transparency
+		t.Parent = holder
+		return t
+	end
+	local pink = make("TextLabel", Color3.fromRGB(255, 61, 139), -1.5, 0.35)
+	local cyan = make("TextLabel", Color3.fromRGB(0, 229, 255), 1.5, 0.35)
+	local main = make(className or "TextLabel", props.TextColor3 or OSD_WHITE, 0, 0)
+	if className == "TextButton" then
+		main.AutoButtonColor = false
+	end
+	main:GetPropertyChangedSignal("Text"):Connect(function()
+		pink.Text = main.Text
+		cyan.Text = main.Text
+	end)
+	holder.Parent = parent
+	return main
+end
+
+local function osdBlock(name: string, anchor: Vector2, position: UDim2, size: Vector2, transparency: number?): Frame
+	local frame = UI.apply(Instance.new("Frame"), {
+		Name = name,
+		AnchorPoint = anchor,
+		Position = position,
+		Size = UDim2.fromOffset(size.X, size.Y),
+		BackgroundColor3 = Color3.new(0, 0, 0),
+		BackgroundTransparency = transparency or 1,
+		BorderSizePixel = 0,
+		Parent = topStrip,
+	})
+	local scale = Instance.new("UIScale")
+	scale.Parent = frame
+	table.insert(osdScales, scale)
+	return frame
+end
+
+local function segmentBar(parent: Instance, y: number, width: number): { Frame }
+	local segments: { Frame } = {}
+	local w = (width - (DAILY_SEGMENTS - 1) * 3) / DAILY_SEGMENTS
+	for i = 1, DAILY_SEGMENTS do
+		segments[i] = UI.apply(Instance.new("Frame"), {
+			Position = UDim2.fromOffset((i - 1) * (w + 3), y),
+			Size = UDim2.fromOffset(w, 10),
+			BackgroundColor3 = OSD_WHITE,
+			BackgroundTransparency = 0.8,
+			BorderSizePixel = 0,
+			Parent = parent,
+		})
+	end
+	return segments
+end
+
+local function setSegments(segments: { Frame }, fraction: number, color: Color3)
+	local lit = math.floor(math.clamp(fraction, 0, 1) * #segments + 1e-4)
+	for i, s in segments do
+		s.BackgroundColor3 = if i <= lit then color else OSD_WHITE
+		s.BackgroundTransparency = if i <= lit then 0.05 else 0.8
+	end
+end
+
+local function bestClassText(): string
+	local best, bestPoints, bestTier = "ROOKIE", 0, ""
+	for _, group in { { "Survivor", GameConfigs.SurvivorClasses }, { "Killer", GameConfigs.KillerClasses } } :: { any } do
+		for _, class in group[2] do
+			local points = tonumber(player:GetAttribute(`Mastery_{group[1]}_{class}`)) or 0
+			if points > bestPoints then
+				bestPoints = points
+				best = string.upper(class)
+				bestTier = tostring(player:GetAttribute(`MasteryTier_{group[1]}_{class}`) or "I")
+			end
+		end
+	end
+	return if bestTier == "" then best else `{best} {bestTier}`
+end
+
+local function refreshChannels()
+	for index, spec in CHANNELS do
+		local row = channelRows[spec.Id]
+		if row ~= nil then
+			local on = activeTab == spec.Id
+			local badge = if spec.Id == "Quests" and readyQuests > 0 then ` ·{readyQuests}` else ""
+			row.Button.Text = `{if on then "▶ " else ""}0{index} {spec.Label}{badge}`
+			row.Button.TextColor3 = if on then OSD_GREEN else OSD_WHITE
+			row.Holder.BackgroundColor3 = if on then OSD_GREEN else Color3.new(0, 0, 0)
+			row.Holder.BackgroundTransparency = if on then 0.82 else 0.62
+			row.Bar.BackgroundTransparency = if on then 0 else 1
+		end
+	end
+end
+
+local function refreshDaily()
+	local dq = cachedDailyQuests
+	if dq == nil and cachedProfile ~= nil and type(cachedProfile.DailyQuests) == "table" then
+		dq = cachedProfile.DailyQuests :: { [string]: any }
+	end
+	local list: { { [string]: any } } = if dq and type(dq.Quests) == "table" then dq.Quests else {}
+	readyQuests = 0
+	for i, row in dailyRows do
+		local entry = list[i]
+		local def = if entry then questDefById[tostring(entry.Id)] else nil
+		if entry == nil or def == nil then
+			row.Name.Text = if i == 1 then "TUNING..." else ""
+			row.Count.Text = ""
+			setSegments(row.Segments, 0, OSD_GREEN)
+		else
+			local progress = math.min(def.Goal, tonumber(entry.Progress) or 0)
+			local claimed = entry.Claimed == true
+			if progress >= def.Goal and not claimed then
+				readyQuests += 1
+			end
+			row.Name.Text = QUEST_SHORT[def.Id] or string.upper(def.Id)
+			row.Count.Text = if claimed then "DONE" else `{math.floor(progress)}/{def.Goal}`
+			setSegments(row.Segments, progress / def.Goal, if progress >= def.Goal then Colors.Gold else OSD_GREEN)
+		end
+	end
+	refreshChannels()
+end
+
+local function refreshPlayBlock(status: { [string]: any }?)
+	if playButton == nil then
+		return
+	end
+	local color = OSD_WHITE
+	if queueState == "Queued" then
+		color = OSD_RED
+		playButton.Text = "■ STOP"
+		local waited = tonumber(status and status.WaitSeconds) or 0
+		local killers = tonumber(status and status.QueuedKillers)
+		local survivors = tonumber(status and status.QueuedSurvivors)
+		playStateLabel.Text = `● REC {UI.formatTime(waited)}`
+			.. (if killers ~= nil and survivors ~= nil then ` · {killers}K / {survivors}S` else "")
+	elseif queueState == "MatchFound" or queueState == "Teleporting" or queueState == "InMatch" then
+		color = OSD_GREEN
+		playButton.Text = "▶▶ FOUND"
+		playStateLabel.Text = "CH 07 · LOADING"
+	else
+		playButton.Text = "▶ PLAY"
+		playStateLabel.Text = `1 KILLER VS {GameConfigs.Match.MinSurvivors}-{GameConfigs.Match.MaxSurvivors}`
+	end
+	playButton.TextColor3 = color
+	playStateLabel.TextColor3 = color
+	playStroke.Color = color
+end
+
+refreshOSD = function()
+	if currencyLabels.Coins == nil then
+		return
+	end
+	currencyLabels.Coins.Text = `◎{attrText("Coins", "0")}`
+	currencyLabels.NormalSpins.Text = `▣{attrText("NormalSpins", "0")}`
+	currencyLabels.LuckySpins.Text = `✦{attrText("LuckySpins", "0")}`
+	osdIdLabel.Text = `{string.upper(player.DisplayName)} · {bestClassText()}`
+	roleButton.Text = `◀ {string.upper(selectedRole)} ▶`
+	roleButton.TextColor3 = if selectedRole == "Killer" then OSD_RED else OSD_GREEN
+	modeButton.Text = `· {string.upper(selectedMode)}`
+end
+
+-- "CH 07 · LOADING": covers the screen when a match is found and rides along the teleport.
+local function showLoading(on: boolean)
+	if loadingGui == nil then
+		local g = UI.screen("OsdLoadingGui", 400)
+		g.Enabled = false
+		local bg = UI.apply(Instance.new("Frame"), {
+			Name = "Back",
+			Size = UDim2.fromScale(1, 1),
+			BackgroundColor3 = Color3.new(0, 0, 0),
+			BorderSizePixel = 0,
+			Parent = g,
+		})
+		UI.apply(Instance.new("ImageLabel"), {
+			Size = UDim2.fromScale(1, 1),
+			BackgroundTransparency = 1,
+			Image = GameConfigs.Images.Static,
+			ImageTransparency = 0.82,
+			ScaleType = Enum.ScaleType.Tile,
+			TileSize = UDim2.fromOffset(256, 256),
+			Parent = bg,
+		})
+		osdText(bg, { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.45), Size = UDim2.fromOffset(600, 90), Text = "CH 07", TextSize = 84, TextXAlignment = Enum.TextXAlignment.Center })
+		osdText(bg, { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.56), Size = UDim2.fromOffset(600, 30), Text = "MATCH FOUND · LOADING", TextSize = 26, TextXAlignment = Enum.TextXAlignment.Center, TextColor3 = OSD_GREEN })
+		loadingGui = g
+	end
+	local g = loadingGui :: ScreenGui
+	if on and not g.Enabled then
+		g.Enabled = true
+		local back = g:FindFirstChild("Back") :: Frame
+		back.BackgroundTransparency = 1
+		UI.tween(back, 0.6, { BackgroundTransparency = 0 })
+		pcall(function()
+			local copy = g:Clone()
+			copy.Enabled = true;
+			(copy:FindFirstChild("Back") :: Frame).BackgroundTransparency = 0
+			TeleportService:SetTeleportGui(copy)
+		end)
+	elseif not on then
+		g.Enabled = false
+	end
+end
+
+-- Gacha reveal in four beats: crank and drop, colour tease, flash, card.
+local function playReveal(rarity: string, styleId: string, isNew: boolean, refund: number, wasPity: boolean)
+	local color = RarityColors[rarity] or Colors.Gold
+	local style = GameConfigs.Styles[styleId]
+	local overlay = UI.apply(Instance.new("TextButton"), {
+		Name = "GachaReveal",
+		Text = "",
+		AutoButtonColor = false,
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor3 = Color3.new(0, 0, 0),
+		BackgroundTransparency = 0.2,
+		ZIndex = 60,
+		Parent = gui,
+	})
+	local capsule = UI.apply(Instance.new("Frame"), {
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, -0.2),
+		Size = UDim2.fromOffset(150, 150),
+		BackgroundColor3 = Color3.fromRGB(225, 225, 235),
+		ZIndex = 61,
+		Parent = overlay,
+	})
+	UI.corner(capsule, 75)
+	local capsuleStroke = UI.stroke(capsule, OSD_WHITE, 4)
+	local caption = osdText(overlay, {
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.8),
+		Size = UDim2.fromOffset(700, 36),
+		Text = "INSERT COIN...",
+		TextSize = 28,
+		TextXAlignment = Enum.TextXAlignment.Center,
+	})
+	-- 1: crank and drop
+	Sfx.play("GACHA_Crank")
+	UI.tween(capsule, 0.75, { Position = UDim2.fromScale(0.5, 0.45) }, Enum.EasingStyle.Bounce)
+	task.wait(0.95)
+	-- 2: the capsule glows in the rarity colour and shakes
+	caption.Text = "..."
+	capsule.BackgroundColor3 = color:Lerp(Color3.new(1, 1, 1), 0.35)
+	capsuleStroke.Color = color
+	for i = 1, 12 do
+		capsule.Rotation = (if i % 2 == 0 then 1 else -1) * (3 + i)
+		task.wait(0.06)
+	end
+	capsule.Rotation = 0
+	-- 3: flash
+	Sfx.play(`GACHA_Reveal_{rarity}`)
+	capsule.Visible = false
+	local flash = UI.apply(Instance.new("Frame"), {
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor3 = color:Lerp(Color3.new(1, 1, 1), 0.6),
+		BorderSizePixel = 0,
+		ZIndex = 64,
+		Parent = overlay,
+	})
+	UI.tween(flash, 0.5, { BackgroundTransparency = 1 })
+	-- 4: the card with the hero emblem
+	local card = UI.apply(Instance.new("Frame"), {
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromOffset(340, 400),
+		BackgroundColor3 = Color3.fromRGB(8, 8, 12),
+		BorderSizePixel = 0,
+		ZIndex = 62,
+		Parent = overlay,
+	})
+	-- Fit small (phone / docked Studio) viewports.
+	local cardScale = Instance.new("UIScale")
+	cardScale.Scale = math.clamp((workspace.CurrentCamera.ViewportSize.Y * 0.86) / 400, 0.5, 1)
+	cardScale.Parent = card
+	UI.stroke(card, color, 4)
+	local emblem = if style then (GameConfigs.Emblems :: any)[style.Hero] else nil
+	UI.apply(Instance.new("ImageLabel"), {
+		AnchorPoint = Vector2.new(0.5, 0),
+		Position = UDim2.new(0.5, 0, 0, 24),
+		Size = UDim2.fromOffset(200, 200),
+		BackgroundTransparency = 1,
+		Image = emblem or "",
+		ZIndex = 63,
+		Parent = card,
+	})
+	osdText(card, { Position = UDim2.fromOffset(0, 240), Size = UDim2.new(1, 0, 0, 34), Text = string.upper(rarity) .. (if wasPity then " · PITY" else ""), TextSize = 30, TextColor3 = color, TextXAlignment = Enum.TextXAlignment.Center })
+	osdText(card, { Position = UDim2.fromOffset(10, 284), Size = UDim2.new(1, -20, 0, 50), Text = string.upper(styleName(styleId)), TextSize = 22, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Center })
+	osdText(card, { Position = UDim2.fromOffset(0, 350), Size = UDim2.new(1, 0, 0, 26), Text = if isNew then "NEW!" else `DUPLICATE · +{refund} COINS`, TextSize = 20, TextColor3 = if isNew then OSD_GREEN else Colors.Gold, TextXAlignment = Enum.TextXAlignment.Center })
+	caption.Text = "CLICK TO CLOSE"
+	local closed = false
+	overlay.Activated:Connect(function()
+		closed = true
+	end)
+	local shownAt = os.clock()
+	while not closed and os.clock() - shownAt < 8 do
+		task.wait(0.1)
+	end
+	overlay:Destroy()
 end
 
 --------------------------------------------------------------------------------
@@ -261,6 +658,119 @@ local function attachPreviewAccessory(rig: Model, template: Instance)
 	clone.Parent = rig
 end
 
+local PREVIEW_TIER_DESC: { [string]: string } = {
+	Common = "Tier 1: Soft glow aura + light ribbon trail",
+	Rare = "Tier 2: Dual ring aura + bright streak trail",
+	Epic = "Tier 3: Pulsing rune halo + plasma spark trail",
+	Legendary = "Tier 4: Radiant 3D rings + solar ribbon trail",
+	Mythic = "Tier 5 SPECIAL: Orbiting 3D shards + Double-Helix rift wake",
+}
+
+local function attachPreviewRarityAura(rig: Model, rarity: string, col: Color3)
+	local secondary = Color3.new(
+		math.min(1, col.R * 0.5 + 0.5),
+		math.min(1, col.G * 0.5 + 0.5),
+		math.min(1, col.B * 0.5 + 0.5)
+	)
+	local function neonPart(name: string, size: Vector3, cf: CFrame, c: Color3, tr: number, shape: Enum.PartType?)
+		local p = Instance.new("Part")
+		p.Name = name
+		if shape ~= nil then
+			p.Shape = shape
+		end
+		p.Size = size
+		p.CFrame = cf
+		p.Color = c
+		p.Material = Enum.Material.Neon
+		p.Transparency = tr
+		p.Anchored = true
+		p.CanCollide = false
+		p.Parent = rig
+		return p
+	end
+
+	-- Base ground aura ring (all rarities, thicker/brighter by tier)
+	local ringRad = if rarity == "Mythic" then 2.35 elseif rarity == "Legendary" then 2.15 elseif rarity == "Epic" then 1.95 elseif rarity == "Rare" then 1.75 else 1.55
+	local ringSegs = 16
+	for i = 1, ringSegs do
+		local a = (i / ringSegs) * math.pi * 2
+		local nextA = ((i + 1) / ringSegs) * math.pi * 2
+		local p0 = Vector3.new(math.cos(a) * ringRad, 0.2, math.sin(a) * ringRad)
+		local p1 = Vector3.new(math.cos(nextA) * ringRad, 0.2, math.sin(nextA) * ringRad)
+		local len = (p1 - p0).Magnitude
+		local mid = (p0 + p1) * 0.5
+		local thick = if rarity == "Common" then 0.08 elseif rarity == "Rare" then 0.11 else 0.15
+		neonPart(`AuraBase_{i}`, Vector3.new(thick, thick, len + 0.04), CFrame.lookAt(mid, p1), col, if rarity == "Common" then 0.45 else 0.18)
+	end
+
+	-- Rear curved light-trail preview ribbon
+	local trailCount = if rarity == "Mythic" then 10 elseif rarity == "Legendary" then 8 elseif rarity == "Epic" then 6 elseif rarity == "Rare" then 4 else 3
+	for i = 1, trailCount do
+		local t = i / trailCount
+		local zOff = 0.9 + t * 2.2
+		local yOff = 2.6 + math.sin(t * math.pi) * 0.5
+		local w = (1 - t * 0.6) * (if rarity == "Mythic" then 0.36 elseif rarity == "Legendary" then 0.28 else 0.18)
+		neonPart(`TrailRibbon_{i}`, Vector3.new(w, w * 1.4, 0.42), CFrame.new(0, yOff, zOff), if i % 2 == 0 then secondary else col, 0.22 + t * 0.55)
+	end
+
+	if rarity == "Rare" or rarity == "Epic" or rarity == "Legendary" or rarity == "Mythic" then
+		-- Tilted upright energy halo
+		for i = 1, 14 do
+			local a = (i / 14) * math.pi * 2
+			local nextA = ((i + 1) / 14) * math.pi * 2
+			local p0 = Vector3.new(math.cos(a) * 1.85, 3.0 + math.sin(a) * 0.55, math.sin(a) * 1.85)
+			local p1 = Vector3.new(math.cos(nextA) * 1.85, 3.0 + math.sin(nextA) * 0.55, math.sin(nextA) * 1.85)
+			neonPart(`Halo1_{i}`, Vector3.new(0.09, 0.09, (p1 - p0).Magnitude + 0.03), CFrame.lookAt((p0 + p1) * 0.5, p1), secondary, 0.25)
+		end
+	end
+
+	if rarity == "Epic" or rarity == "Legendary" or rarity == "Mythic" then
+		-- Orbiting crystal prisms
+		local shardCount = if rarity == "Mythic" then 6 elseif rarity == "Legendary" then 4 else 3
+		for i = 1, shardCount do
+			local a = (i / shardCount) * math.pi * 2
+			local rad = if rarity == "Mythic" then 2.25 else 2.0
+			local y = 2.6 + (if i % 2 == 0 then 0.9 else -0.45)
+			local cf = CFrame.new(math.cos(a) * rad, y, math.sin(a) * rad) * CFrame.Angles(math.rad(35), a, math.rad(45))
+			local sz = if rarity == "Mythic" then Vector3.new(0.36, 0.72, 0.36) else Vector3.new(0.28, 0.48, 0.28)
+			neonPart(`OrbitShard_{i}`, sz, cf, if i % 2 == 0 then col else secondary, 0.08)
+		end
+	end
+
+	if rarity == "Legendary" or rarity == "Mythic" then
+		-- Radiant shoulder crown halo
+		for i = 1, 14 do
+			local a = (i / 14) * math.pi * 2
+			local nextA = ((i + 1) / 14) * math.pi * 2
+			local p0 = Vector3.new(math.cos(a) * 1.75, 3.2 - math.sin(a) * 0.75, math.sin(a) * 1.75)
+			local p1 = Vector3.new(math.cos(nextA) * 1.75, 3.2 - math.sin(nextA) * 0.75, math.sin(nextA) * 1.75)
+			neonPart(`Halo2_{i}`, Vector3.new(0.11, 0.11, (p1 - p0).Magnitude + 0.03), CFrame.lookAt((p0 + p1) * 0.5, p1), col, 0.14)
+		end
+	end
+
+	if rarity == "Mythic" then
+		-- Special Mythic 3D Double-Helix Rift Wake spiraling behind the rig
+		for strand = 0, 1 do
+			local phase = strand * math.pi
+			for i = 1, 10 do
+				local t = i / 10
+				local ang = t * math.pi * 3.0 + phase
+				local z = 0.8 + t * 2.5
+				local x = math.cos(ang) * 0.65
+				local y = 2.9 + math.sin(ang) * 0.65
+				neonPart(
+					`MythicHelix_{strand}_{i}`,
+					Vector3.new(0.22, 0.22, 0.22),
+					CFrame.new(x, y, z) * CFrame.Angles(ang, ang * 0.5, 0),
+					if strand == 0 then Color3.fromRGB(255, 65, 110) else Color3.fromRGB(70, 245, 255),
+					0.06,
+					Enum.PartType.Ball
+				)
+			end
+		end
+	end
+end
+
 local function updateWardrobePreview(styleId: string)
 	selectedPreviewStyle = styleId
 	local style = GameConfigs.Styles[styleId]
@@ -272,8 +782,18 @@ local function updateWardrobePreview(styleId: string)
 	previewNameLabel.Text = style.DisplayName
 	previewNameLabel.TextColor3 = rCol
 	previewMetaLabel.Text = `{string.upper(style.Rarity)}  •  {style.Class}  ({style.Hero})`
-	local classInfo = GameConfigs.SurvivorClassInfo[style.Class]
-	previewDescLabel.Text = if classInfo then classInfo.Description else ""
+	local emb = GameConfigs.Emblems[style.Hero]
+	if previewEmblem ~= nil then
+		previewEmblem.Image = if type(emb) == "string" then emb else ""
+		previewEmblem.Visible = type(emb) == "string" and emb ~= ""
+	end
+	local kit = GameConfigs.HeroAbilities[style.Hero]
+	local tierLine = PREVIEW_TIER_DESC[style.Rarity] or ""
+	if kit ~= nil then
+		previewDescLabel.Text = `{tierLine}\n[Q] {kit.Q.DisplayName} • [E] {kit.E.DisplayName} • [F] {kit.F.DisplayName}`
+	else
+		previewDescLabel.Text = tierLine
+	end
 
 	local activeSlot = tonumber(player:GetAttribute("ActiveStyleSlot")) or 1
 	local equippedInSlot = tostring(player:GetAttribute(`StyleSlot{activeSlot}`) or "")
@@ -285,21 +805,13 @@ local function updateWardrobePreview(styleId: string)
 		previewEquipBtn.BackgroundColor3 = Colors.Survivor
 	end
 
-	-- Rebuild 3D rig inside ViewportFrame
+	-- Rebuild 3D rig inside ViewportFrame with Rarity Aura & Light Trail preview (no accessories)
 	if previewRig ~= nil then
 		previewRig:Destroy()
 		previewRig = nil
 	end
 	local rig = buildPreviewRig()
-	local previews = ReplicatedStorage:FindFirstChild("StylePreviews")
-	if previews ~= nil then
-		for _, accName in style.Accessories do
-			local tmpl = previews:FindFirstChild(accName)
-			if tmpl ~= nil then
-				attachPreviewAccessory(rig, tmpl)
-			end
-		end
-	end
+	attachPreviewRarityAura(rig, style.Rarity, rCol)
 	rig.Parent = previewWorld
 	previewRig = rig
 end
@@ -384,9 +896,22 @@ local function rebuildWardrobeList()
 		})
 		UI.stroke(card, if isEquipped then Colors.Good elseif isSelected then Colors.AccentCyan else rCol, if isSelected or isEquipped then 2 else 1)
 
+		local embId = GameConfigs.Emblems[style.Hero]
+		if type(embId) == "string" and embId ~= "" then
+			UI.apply(Instance.new("ImageLabel"), {
+				AnchorPoint = Vector2.new(0, 0.5),
+				Position = UDim2.new(0, 8, 0.5, 0),
+				Size = UDim2.fromOffset(36, 36),
+				BackgroundTransparency = 1,
+				Image = embId,
+				ScaleType = Enum.ScaleType.Fit,
+				Parent = card,
+			})
+		end
+
 		UI.label({
-			Position = UDim2.fromOffset(10, 5),
-			Size = UDim2.new(1, -78, 0, 20),
+			Position = UDim2.fromOffset(52, 5),
+			Size = UDim2.new(1, -120, 0, 20),
 			Text = style.DisplayName,
 			TextSize = 14,
 			TextColor3 = rCol,
@@ -394,8 +919,8 @@ local function rebuildWardrobeList()
 			Parent = card,
 		})
 		UI.label({
-			Position = UDim2.fromOffset(10, 27),
-			Size = UDim2.new(1, -78, 0, 18),
+			Position = UDim2.fromOffset(52, 27),
+			Size = UDim2.new(1, -120, 0, 18),
 			Text = `{style.Rarity}  •  {style.Class}`,
 			TextSize = 12,
 			TextColor3 = Colors.TextDim,
@@ -415,6 +940,7 @@ local function rebuildWardrobeList()
 		end
 
 		card.Activated:Connect(function()
+			Sfx.play("UI_Click")
 			updateWardrobePreview(styleId)
 			rebuildWardrobeList()
 		end)
@@ -612,16 +1138,460 @@ local function refreshQuestsPage()
 					actionBtn.Text = "..."
 					local ok, result = Remotes.Functions.ClaimQuest:InvokeServer(def.Id)
 					if ok == true then
+						Sfx.play("UI_QuestComplete")
 						UI.flash(gui, `QUEST CLAIMED: {table.concat(rewardParts, " + ")}!`, Colors.Gold, 2.5, 0.2)
 						refreshTopStrip()
 						refreshQuestsPage()
 					else
+						Sfx.play("UI_Error")
 						actionBtn.Text = tostring(result or "ERR")
 					end
 				end)
 			end
 		end
 	end
+end
+
+--------------------------------------------------------------------------------
+-- Dossier Archive (Survivors, Killers, Q/E/F/C Skills, Auras, Emblems & TimeTrial Top)
+--------------------------------------------------------------------------------
+
+local function clearScroll(frame: ScrollingFrame)
+	for _, child in frame:GetChildren() do
+		if child:IsA("GuiObject") then
+			child:Destroy()
+		end
+	end
+end
+
+local function formatLapDossier(seconds: number): string
+	local m = math.floor(seconds / 60)
+	return string.format("%02d:%05.2f", m, seconds - m * 60)
+end
+
+local function refreshDossierDetail()
+	clearScroll(dossierDetailScroll)
+
+	if dossierMode == "TimeTrial" then
+		UI.label({
+			LayoutOrder = 1,
+			Size = UDim2.new(1, -8, 0, 26),
+			Text = "GLOBAL TIME TRIAL LEADERBOARD",
+			TextSize = 16,
+			Font = UI.FontMono,
+			TextColor3 = Colors.Gold,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			Parent = dossierDetailScroll,
+		})
+		local myBest = player:GetAttribute("TT_Best")
+		UI.label({
+			LayoutOrder = 2,
+			Size = UDim2.new(1, -8, 0, 22),
+			Text = if type(myBest) == "number" and myBest > 0
+				then `YOUR PERSONAL BEST: {formatLapDossier(myBest)}`
+				else "YOUR PERSONAL BEST: NO LAP RECORDED YET",
+			TextSize = 13,
+			Font = UI.FontMono,
+			TextColor3 = Colors.AccentCyan,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			Parent = dossierDetailScroll,
+		})
+		local medalLines: { string } = {}
+		for _, m in GameConfigs.TimeTrial.Medals do
+			local rw = `+{m.Coins}c`
+			if m.NormalSpins > 0 then rw ..= ` +{m.NormalSpins} Spin` end
+			if m.LuckySpins > 0 then rw ..= ` +{m.LuckySpins} Lucky` end
+			table.insert(medalLines, `{string.upper(m.Id)} (<{m.MaxSeconds}s): {rw}`)
+		end
+		UI.label({
+			LayoutOrder = 3,
+			Size = UDim2.new(1, -8, 0, 38),
+			Text = "MEDAL REWARDS:\n" .. table.concat(medalLines, "  •  "),
+			TextSize = 11,
+			Font = UI.FontMono,
+			TextColor3 = Colors.TextDim,
+			TextWrapped = true,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			Parent = dossierDetailScroll,
+		})
+
+		local loadingLbl = UI.label({
+			LayoutOrder = 4,
+			Size = UDim2.new(1, -8, 0, 24),
+			Text = "Fetching global records...",
+			TextSize = 13,
+			TextColor3 = Colors.TextDim,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			Parent = dossierDetailScroll,
+		})
+		task.spawn(function()
+			local ok, payload = pcall(function()
+				return Remotes.Functions.GetTimeTrialLeaderboard:InvokeServer()
+			end)
+			if loadingLbl.Parent == nil then
+				return
+			end
+			loadingLbl:Destroy()
+			local list = if ok and type(payload) == "table" and type((payload :: any).Global) == "table"
+				then ((payload :: any).Global :: { { Name: string, Time: number } })
+				else {}
+			if #list == 0 then
+				UI.label({
+					LayoutOrder = 5,
+					Size = UDim2.new(1, -8, 0, 26),
+					Text = "No laps recorded yet. Hit the Lobby Track to set the first record!",
+					TextSize = 13,
+					TextWrapped = true,
+					TextColor3 = Colors.TextDim,
+					TextXAlignment = Enum.TextXAlignment.Left,
+					Parent = dossierDetailScroll,
+				})
+				return
+			end
+			for i, entry in list do
+				local row = UI.panel({
+					LayoutOrder = 4 + i,
+					Size = UDim2.new(1, -8, 0, 34),
+					BackgroundColor3 = Colors.PanelLight,
+					Parent = dossierDetailScroll,
+				})
+				UI.stroke(row, if i == 1 then Colors.Gold else Colors.BorderDim, 1, 0.3)
+				UI.label({
+					Position = UDim2.fromOffset(10, 0),
+					Size = UDim2.new(0.65, -10, 1, 0),
+					Text = `#{i}  {tostring(entry.Name)}`,
+					TextSize = 13,
+					Font = UI.FontMono,
+					TextColor3 = if i == 1 then Colors.Gold else Colors.Text,
+					TextXAlignment = Enum.TextXAlignment.Left,
+					Parent = row,
+				})
+				UI.label({
+					AnchorPoint = Vector2.new(1, 0),
+					Position = UDim2.new(1, -10, 0, 0),
+					Size = UDim2.new(0.35, 0, 1, 0),
+					Text = formatLapDossier(tonumber(entry.Time) or 0),
+					TextSize = 13,
+					Font = UI.FontMono,
+					TextColor3 = Colors.AccentCyan,
+					TextXAlignment = Enum.TextXAlignment.Right,
+					Parent = row,
+				})
+			end
+		end)
+		return
+	end
+
+	local isKillerTab = dossierMode == "Killers"
+	local entryHero = if not isKillerTab then GameConfigs.SurvivorHeroes[selectedDossierId] else nil
+	local entryKiller = if isKillerTab then GameConfigs.Killers[selectedDossierId] else nil
+	if entryHero == nil and entryKiller == nil then
+		return
+	end
+
+	local displayName = if entryHero then entryHero.DisplayName else (entryKiller :: GameConfigs.KillerConfig).DisplayName
+	local rarity = if entryHero then entryHero.Rarity else (entryKiller :: GameConfigs.KillerConfig).Rarity
+	local title = if entryHero then entryHero.Title else (entryKiller :: GameConfigs.KillerConfig).Title
+	local lore = if entryHero then entryHero.Lore else (entryKiller :: GameConfigs.KillerConfig).Lore
+	local stats = if entryHero then entryHero.Stats else (entryKiller :: GameConfigs.KillerConfig).Stats
+	local rCol = RarityColors[rarity] or Colors.Text
+	local auraCfg = GameConfigs.CharacterAuras[selectedDossierId]
+	local embId = GameConfigs.Emblems[selectedDossierId]
+
+	-- Header with Emblem + Name + Rarity + Class/Mastery
+	local header = UI.apply(Instance.new("Frame"), {
+		LayoutOrder = 1,
+		Size = UDim2.new(1, -8, 0, 70),
+		BackgroundTransparency = 1,
+		Parent = dossierDetailScroll,
+	})
+	if type(embId) == "string" and embId ~= "" then
+		local embFrame = UI.panel({
+			Size = UDim2.fromOffset(64, 64),
+			BackgroundColor3 = Colors.PanelLight,
+			Parent = header,
+		})
+		UI.stroke(embFrame, rCol, 1.5, 0.2)
+		UI.apply(Instance.new("ImageLabel"), {
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Position = UDim2.fromScale(0.5, 0.5),
+			Size = UDim2.fromOffset(54, 54),
+			BackgroundTransparency = 1,
+			Image = embId,
+			ScaleType = Enum.ScaleType.Fit,
+			Parent = embFrame,
+		})
+	end
+	UI.label({
+		Position = UDim2.fromOffset(74, 2),
+		Size = UDim2.new(1, -78, 0, 24),
+		Text = string.upper(displayName),
+		TextSize = 20,
+		Font = UI.FontMono,
+		TextColor3 = rCol,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Parent = header,
+	})
+	UI.label({
+		Position = UDim2.fromOffset(74, 26),
+		Size = UDim2.new(1, -78, 0, 18),
+		Text = title,
+		TextSize = 12,
+		TextColor3 = Colors.Text,
+		Font = UI.FontRegular,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Parent = header,
+	})
+	local classSummary: string
+	if entryHero ~= nil then
+		local mTier = tostring(player:GetAttribute(`MasteryTier_Survivor_{entryHero.Class}`) or "I")
+		classSummary = `{string.upper(rarity)}  •  {entryHero.Class}  •  MASTERY {mTier}`
+	else
+		local k = entryKiller :: GameConfigs.KillerConfig
+		classSummary = `{string.upper(rarity)}  •  {k.PrimaryClass}/{k.SecondaryClass}  •  DUEL HP {k.DuelMaxHP}  •  SPD {k.BaseWalkSpeed}`
+	end
+	UI.label({
+		Position = UDim2.fromOffset(74, 46),
+		Size = UDim2.new(1, -78, 0, 18),
+		Text = classSummary,
+		TextSize = 11,
+		Font = UI.FontMono,
+		TextColor3 = Colors.TextDim,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Parent = header,
+	})
+
+	-- Personal Aura Swatch strip
+	if auraCfg ~= nil then
+		local auraStrip = UI.panel({
+			LayoutOrder = 2,
+			Size = UDim2.new(1, -8, 0, 26),
+			BackgroundColor3 = Colors.PanelLight,
+			Parent = dossierDetailScroll,
+		})
+		UI.stroke(auraStrip, auraCfg.Primary, 1.2, 0.25)
+		UI.apply(Instance.new("Frame"), {
+			AnchorPoint = Vector2.new(0, 0.5),
+			Position = UDim2.new(0, 8, 0.5, 0),
+			Size = UDim2.fromOffset(14, 14),
+			BackgroundColor3 = auraCfg.Primary,
+			BorderSizePixel = 0,
+			Parent = auraStrip,
+		})
+		UI.apply(Instance.new("Frame"), {
+			AnchorPoint = Vector2.new(0, 0.5),
+			Position = UDim2.new(0, 26, 0.5, 0),
+			Size = UDim2.fromOffset(14, 14),
+			BackgroundColor3 = auraCfg.Secondary,
+			BorderSizePixel = 0,
+			Parent = auraStrip,
+		})
+		UI.label({
+			Position = UDim2.fromOffset(48, 0),
+			Size = UDim2.new(1, -54, 1, 0),
+			Text = `PERSONAL AURA: {string.upper(auraCfg.Style)} SIGNATURE`,
+			TextSize = 11,
+			Font = UI.FontMono,
+			TextColor3 = auraCfg.Primary,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			Parent = auraStrip,
+		})
+	end
+
+	-- Lore paragraph
+	UI.label({
+		LayoutOrder = 3,
+		Size = UDim2.new(1, -8, 0, 48),
+		Text = lore,
+		TextSize = 12,
+		TextWrapped = true,
+		Font = UI.FontRegular,
+		TextColor3 = Colors.TextDim,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextYAlignment = Enum.TextYAlignment.Top,
+		Parent = dossierDetailScroll,
+	})
+
+	-- Stats row (SPEED / UTILITY / CONTROL)
+	local statRow = UI.apply(Instance.new("Frame"), {
+		LayoutOrder = 4,
+		Size = UDim2.new(1, -8, 0, 28),
+		BackgroundTransparency = 1,
+		Parent = dossierDetailScroll,
+	})
+	UI.list(statRow, 8, Enum.FillDirection.Horizontal)
+	for i, sItem in {
+		{ Label = "SPD", Val = stats.Speed, Col = Colors.AccentCyan },
+		{ Label = "UTL", Val = stats.Utility, Col = Colors.Emerald },
+		{ Label = "CTL", Val = stats.Control, Col = Colors.Gold },
+	} do
+		local box = UI.panel({
+			LayoutOrder = i,
+			Size = UDim2.new(1 / 3, -6, 1, 0),
+			BackgroundColor3 = Colors.PanelLight,
+			Parent = statRow,
+		})
+		UI.label({
+			Position = UDim2.fromOffset(6, 0),
+			Size = UDim2.new(1, -12, 1, 0),
+			Text = `{sItem.Label}: {string.rep("█", sItem.Val)}{string.rep("░", 5 - sItem.Val)}`,
+			TextSize = 11,
+			Font = UI.FontMono,
+			TextColor3 = sItem.Col,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			Parent = box,
+		})
+	end
+
+	-- Abilities list (Q / E / F / C for Survivors; Q / R for Killers)
+	local order = 5
+	local function addSkillCard(keyStr: string, nameStr: string, cdSec: number, descStr: string, col: Color3)
+		order += 1
+		local card = UI.panel({
+			LayoutOrder = order,
+			Size = UDim2.new(1, -8, 0, 54),
+			BackgroundColor3 = Colors.PanelLight,
+			Parent = dossierDetailScroll,
+		})
+		UI.stroke(card, col, 1, 0.35)
+		UI.label({
+			Position = UDim2.fromOffset(8, 4),
+			Size = UDim2.new(1, -16, 0, 18),
+			Text = `[{keyStr}] {string.upper(nameStr)}   ({cdSec}s CD)`,
+			TextSize = 12,
+			Font = UI.FontMono,
+			TextColor3 = col,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			Parent = card,
+		})
+		UI.label({
+			Position = UDim2.fromOffset(8, 22),
+			Size = UDim2.new(1, -16, 0, 28),
+			Text = descStr,
+			TextSize = 11,
+			TextWrapped = true,
+			Font = UI.FontRegular,
+			TextColor3 = Colors.TextDim,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			TextYAlignment = Enum.TextYAlignment.Top,
+			Parent = card,
+		})
+	end
+
+	if entryHero ~= nil then
+		local kit = GameConfigs.HeroAbilities[selectedDossierId]
+		if kit ~= nil then
+			addSkillCard("Q", kit.Q.DisplayName, kit.Q.CooldownSeconds, kit.Q.Description, kit.Q.Color)
+			addSkillCard("E", kit.E.DisplayName, kit.E.CooldownSeconds, kit.E.Description, kit.E.Color)
+			addSkillCard("F", kit.F.DisplayName, kit.F.CooldownSeconds, kit.F.Description, kit.F.Color)
+			addSkillCard("C", kit.C.DisplayName, kit.C.CooldownSeconds, kit.C.Description, kit.C.Color)
+		end
+	else
+		local pair = GameConfigs.KillerAbilities[selectedDossierId]
+		if pair ~= nil then
+			addSkillCard("Q", pair.Primary.DisplayName, pair.Primary.CooldownSeconds, pair.Primary.Description, Colors.Killer)
+			addSkillCard("R", pair.Secondary.DisplayName, pair.Secondary.CooldownSeconds, pair.Secondary.Description, Colors.Killer)
+		end
+	end
+end
+
+local function refreshDossierPage()
+	for modeKey, btn in dossierTabBtns do
+		local active = modeKey == dossierMode
+		btn.BackgroundColor3 = if active then Color3.fromRGB(220, 48, 68) else Colors.PanelLight
+	end
+
+	clearScroll(dossierRosterScroll)
+	if dossierMode == "TimeTrial" then
+		UI.label({
+			Size = UDim2.new(1, -8, 0, 64),
+			Text = "RACE THE LOBBY TRACK!\n\nCross START → CP1 → CP2 → CP3 → FINISH.\nBeat records to earn Coins & Spins!",
+			TextSize = 12,
+			TextWrapped = true,
+			Font = UI.FontMono,
+			TextColor3 = Colors.Gold,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			Parent = dossierRosterScroll,
+		})
+		refreshDossierDetail()
+		return
+	end
+
+	local ids: { string } = {}
+	if dossierMode == "Survivors" then
+		for id in GameConfigs.SurvivorHeroes do
+			table.insert(ids, id)
+		end
+		if GameConfigs.SurvivorHeroes[selectedDossierId] == nil then
+			selectedDossierId = "Speedster"
+		end
+	else
+		for id in GameConfigs.Killers do
+			table.insert(ids, id)
+		end
+		if GameConfigs.Killers[selectedDossierId] == nil then
+			selectedDossierId = "OriginalX"
+		end
+	end
+	table.sort(ids)
+
+	for order, id in ids do
+		local isSel = id == selectedDossierId
+		local cfgHero = if dossierMode == "Survivors" then GameConfigs.SurvivorHeroes[id] else nil
+		local cfgKiller = if dossierMode == "Killers" then GameConfigs.Killers[id] else nil
+		local name = if cfgHero then cfgHero.DisplayName else (cfgKiller :: GameConfigs.KillerConfig).DisplayName
+		local rarity = if cfgHero then cfgHero.Rarity else (cfgKiller :: GameConfigs.KillerConfig).Rarity
+		local sub = if cfgHero then `{rarity} • {cfgHero.Class}` else `{rarity} • {(cfgKiller :: GameConfigs.KillerConfig).PrimaryClass}`
+		local rCol = RarityColors[rarity] or Colors.Text
+		local embId = GameConfigs.Emblems[id]
+
+		local card = UI.button({
+			LayoutOrder = order,
+			Size = UDim2.new(1, -8, 0, 46),
+			BackgroundColor3 = if isSel then Color3.fromRGB(36, 44, 68) else Colors.PanelLight,
+			Text = "",
+			Parent = dossierRosterScroll,
+		})
+		UI.stroke(card, if isSel then Colors.AccentCyan else rCol, if isSel then 2 else 1)
+
+		if type(embId) == "string" and embId ~= "" then
+			UI.apply(Instance.new("ImageLabel"), {
+				AnchorPoint = Vector2.new(0, 0.5),
+				Position = UDim2.new(0, 6, 0.5, 0),
+				Size = UDim2.fromOffset(32, 32),
+				BackgroundTransparency = 1,
+				Image = embId,
+				ScaleType = Enum.ScaleType.Fit,
+				Parent = card,
+			})
+		end
+		UI.label({
+			Position = UDim2.fromOffset(44, 4),
+			Size = UDim2.new(1, -48, 0, 18),
+			Text = name,
+			TextSize = 13,
+			TextColor3 = rCol,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			Parent = card,
+		})
+		UI.label({
+			Position = UDim2.fromOffset(44, 24),
+			Size = UDim2.new(1, -48, 0, 16),
+			Text = sub,
+			TextSize = 11,
+			Font = UI.FontRegular,
+			TextColor3 = Colors.TextDim,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			Parent = card,
+		})
+		card.Activated:Connect(function()
+			Sfx.play("UI_Click")
+			selectedDossierId = id
+			refreshDossierPage()
+		end)
+	end
+
+	refreshDossierDetail()
 end
 
 local function fetchProfileAsync()
@@ -635,11 +1605,17 @@ local function fetchProfileAsync()
 				cachedDailyQuests = (snapshot :: any).DailyQuests
 			end
 			refreshSlotButtons()
+			refreshDaily()
 			if activeTab == "Wardrobe" then
 				rebuildWardrobeList()
 			elseif activeTab == "Quests" then
 				refreshQuestsPage()
 			end
+		end
+		-- The profile may still be loading on the server right after join.
+		if not ok or type(snapshot) ~= "table" or type((snapshot :: any).DailyQuests) ~= "table"
+			or #(((snapshot :: any).DailyQuests.Quests or {}) :: { any }) == 0 then
+			task.delay(2, fetchProfileAsync)
 		end
 	end)
 end
@@ -648,44 +1624,45 @@ end
 -- Navigation & Modal Control
 --------------------------------------------------------------------------------
 
+local IS_MATCH_PLACE = GameConfigs.MATCH_PLACE_ID ~= 0 and game.PlaceId == GameConfigs.MATCH_PLACE_ID
+
 local function syncLobbyVisibility()
-	local hidden = player:GetAttribute("InMatch") == true or player:GetAttribute("InMainMenu") == true
-	dockFrame.Visible = not hidden
+	local hidden = IS_MATCH_PLACE or player:GetAttribute("InMatch") == true or player:GetAttribute("InMainMenu") == true
 	topStrip.Visible = not hidden
 	modalFrame.Visible = not hidden and activeTab ~= nil
-	if hidden then
-		queueBanner.Visible = false
-	end
+	dailyPanel.Visible = activeTab == nil and not compactOSD
+	hintFrame.Visible = activeTab == nil and hintPrompt ~= nil
+	player:SetAttribute("LobbyOSD", not hidden)
 end
 
 local function openTab(tab: LobbyTab?)
+	local previous = activeTab
 	activeTab = tab
-	local accent = Colors.AccentCyan
 	for _, spec in TABS do
-		local btn = dockButtons[spec.Id]
 		local page = tabPages[spec.Id]
-		local isSelected = spec.Id == tab
-		if btn ~= nil then
-			btn.BackgroundColor3 = if isSelected then spec.Accent else Colors.Panel
-			btn.TextColor3 = if isSelected then Colors.Background else Colors.Text
-		end
 		if page ~= nil then
-			page.Visible = isSelected
-		end
-		if isSelected then
-			accent = spec.Accent
+			page.Visible = spec.Id == tab
 		end
 	end
+	refreshChannels()
 
 	if tab ~= nil then
-		local modalBar = modalFrame:FindFirstChild("AccentLaser")
-		if modalBar ~= nil and modalBar:IsA("Frame") then
-			modalBar.BackgroundColor3 = accent
+		local index = 1
+		for i, channel in CHANNELS do
+			if channel.Id == tab then
+				index = i
+			end
 		end
-		modalTitle.Text = `CHOSEN.EXE  //  {string.upper(tab)}`
-		modalStroke.Color = accent
-		modalFrame.Position = UDim2.new(0.5, 0, 0.51, 0)
-		UI.tween(modalFrame, 0.16, { Position = UDim2.new(0.5, 0, 0.48, 0) })
+		modalTitle.Text = `CH 0{index} · {CHANNELS[index].Label}`
+		if previous ~= tab then
+			-- channel switch: click and a burst of static
+			Sfx.play("UI_OpenChannel")
+			local burst = modalFrame:FindFirstChild("SwitchStatic")
+			if burst ~= nil and burst:IsA("ImageLabel") then
+				burst.ImageTransparency = 0.1
+				UI.tween(burst, 0.25, { ImageTransparency = 1 })
+			end
+		end
 
 		if tab == "Wardrobe" then
 			refreshSlotButtons()
@@ -696,14 +1673,30 @@ local function openTab(tab: LobbyTab?)
 		elseif tab == "Quests" then
 			refreshQuestsPage()
 			fetchProfileAsync()
+		elseif tab == "Dossier" then
+			refreshDossierPage()
 		elseif tab == "Gacha" then
 			refreshGachaPage()
 		else
 			refreshPlayPage()
 		end
+	elseif previous ~= nil then
+		Sfx.play("UI_Click")
 	end
 
 	syncLobbyVisibility()
+end
+
+local function openChannel(id: string)
+	if id == "Settings" then
+		openTab(nil)
+		Sfx.play("UI_ChannelClick")
+		SettingsController.Toggle()
+	elseif activeTab == id then
+		openTab(nil)
+	else
+		openTab(id :: any)
+	end
 end
 
 --------------------------------------------------------------------------------
@@ -723,20 +1716,36 @@ local function onQueueStatus(status: { [string]: any })
 		if killers ~= nil and survivors ~= nil then
 			text ..= `\nPlayers in queue: {killers} Killer / {survivors} Survivor(s)`
 		end
-		queueBanner.Visible = true
-		queueBanner.Text = text
 	elseif state == "MatchFound" or state == "Teleporting" then
 		text = "MATCH FOUND — LOADING ARENA..."
-		queueBanner.Visible = true
-		queueBanner.Text = text
-	else
-		queueBanner.Visible = false
+	end
+	local previous = queueState
+	queueState = state
+	if state == "Queued" and previous ~= "Queued" then
+		Sfx.play("QUEUE_Tick")
+	elseif state == "MatchFound" and previous ~= "MatchFound" then
+		Sfx.play("QUEUE_Found")
+	end
+	showLoading(state == "MatchFound" or state == "Teleporting")
+	-- The server can change the queued role (Casual role fill): follow it.
+	local role = status.Role
+	if (role == "Survivor" or role == "Killer") and role ~= selectedRole then
+		selectedRole = role
+		refreshRoleButtons()
 	end
 	local errCode = status.Error
 	if type(errCode) == "string" then
 		text ..= `\n{ERROR_TEXT[errCode] or errCode}`
+		if errCode == "RoleFilledKiller" or errCode == "RoleFilledSurvivor" then
+			Sfx.play("QUEUE_Tick")
+			UI.flash(gui, ERROR_TEXT[errCode], if errCode == "RoleFilledKiller" then Colors.Killer else Colors.Survivor, 4, 0.3)
+		else
+			Sfx.play("UI_Error")
+		end
 	end
 	statusLabel.Text = text
+	refreshPlayBlock(status)
+	refreshOSD()
 end
 
 local function doSpin(lucky: boolean)
@@ -751,17 +1760,6 @@ local function doSpin(lucky: boolean)
 	local ok, result = Remotes.Functions.RequestSpin:InvokeServer(lucky)
 	if ok == true and type(result) == "table" then
 		local spinResult = result :: { [string]: any }
-		-- Animated glitch roulette reveal
-		for step = 1, 12 do
-			local fakeId = allStyleIds[math.random(1, #allStyleIds)]
-			local fakeStyle = GameConfigs.Styles[fakeId]
-			local fakeCol = RarityColors[fakeStyle.Rarity] or Colors.Text
-			rouletteTitle.Text = string.upper(fakeStyle.DisplayName)
-			rouletteTitle.TextColor3 = fakeCol
-			rouletteStroke.Color = fakeCol
-			task.wait(0.04 + step * 0.008)
-		end
-
 		local rarity = tostring(spinResult.Rarity)
 		local styleId = tostring(spinResult.StyleId)
 		local color = RarityColors[rarity] or Colors.Gold
@@ -773,11 +1771,10 @@ local function doSpin(lucky: boolean)
 		rouletteSub.Text = if spinResult.IsNew
 			then "NEW STYLE UNLOCKED! Open Wardrobe to preview in 3D & equip."
 			else `Duplicate — refunded +{tostring(spinResult.RefundCoins)} Coins`
-		if rarity == "Mythic" or rarity == "Legendary" then
-			UI.flash(gui, `{string.upper(rarity)} UNLOCKED: {styleName(styleId)}!`, color, 2.5, 0.2)
-		end
 		fetchProfileAsync()
+		playReveal(rarity, styleId, spinResult.IsNew == true, tonumber(spinResult.RefundCoins) or 0, spinResult.WasPity == true)
 	else
+		Sfx.play("UI_Error")
 		rouletteTitle.Text = "SPIN UNAVAILABLE"
 		rouletteTitle.TextColor3 = Colors.Bad
 		rouletteStroke.Color = Colors.Bad
@@ -795,11 +1792,13 @@ local function doBuySpin(lucky: boolean)
 	end
 	local ok, result = Remotes.Functions.BuySpin:InvokeServer(lucky)
 	if ok == true then
+		Sfx.play("UI_Purchase")
 		rouletteTitle.Text = if lucky then "+1 LUCKY SPIN PURCHASED" else "+1 NORMAL SPIN PURCHASED"
 		rouletteTitle.TextColor3 = Colors.Good
 		rouletteStroke.Color = Colors.Good
 		rouletteSub.Text = "Ready to roll!"
 	else
+		Sfx.play("UI_Error")
 		rouletteTitle.Text = "PURCHASE FAILED"
 		rouletteTitle.TextColor3 = Colors.Bad
 		rouletteStroke.Color = Colors.Bad
@@ -821,82 +1820,284 @@ function LobbyController.Start()
 
 	gui = UI.screen("LobbyGui", 5)
 
-	-- Top-right sleek currency telemetry strip
-	topStrip = UI.glitchPanel({
-		AnchorPoint = Vector2.new(1, 0),
-		Position = UDim2.new(1, -16, 0, 14),
-		Size = UDim2.fromOffset(344, 52),
-		BackgroundTransparency = 0.08,
+	-- OSD layer: everything of the lobby HUD lives in this full-screen frame.
+	topStrip = UI.apply(Instance.new("Frame"), {
+		Name = "OSD",
+		Size = UDim2.fromScale(1, 1),
+		BackgroundTransparency = 1,
 		Parent = gui,
-	}, Colors.Gold)
-	UI.accentBar(topStrip, Colors.Gold, 2, 5)
-	topCoinsLabel = UI.label({
-		Position = UDim2.fromOffset(14, 7),
-		Size = UDim2.new(1, -28, 0, 18),
-		TextSize = 14,
-		Font = UI.FontBlack,
-		TextColor3 = Colors.Gold,
-		TextXAlignment = Enum.TextXAlignment.Left,
-		Parent = topStrip,
-	})
-	topSpinsLabel = UI.label({
-		Position = UDim2.fromOffset(14, 27),
-		Size = UDim2.new(1, -28, 0, 18),
-		TextSize = 12,
-		Font = UI.FontMono,
-		TextColor3 = Colors.Text,
-		TextXAlignment = Enum.TextXAlignment.Left,
-		Parent = topStrip,
 	})
 
-	-- Floating queue banner when queued & modal minimized
-	queueBanner = UI.badge({
-		AnchorPoint = Vector2.new(0.5, 0),
-		Position = UDim2.new(0.5, 0, 0, 14),
-		Size = UDim2.fromOffset(390, 42),
-		Text = "",
-		TextSize = 13,
-		TextColor3 = Colors.AccentCyan,
-		Visible = false,
-		Parent = gui,
-	}, Colors.Panel)
-	UI.stroke(queueBanner, Colors.AccentCyan, 1.6)
+	-- Top-left: channel number, server, timecode, name and best class.
+	local chBlock = osdBlock("Channel", Vector2.new(0, 0), UDim2.fromOffset(28, 64), Vector2.new(460, 118))
+	osdText(chBlock, { Size = UDim2.fromOffset(460, 44), Text = "CH 03", TextSize = 44 })
+	local server = if game.JobId ~= "" then string.upper(string.sub(game.JobId, 1, 4)) else "LOCAL"
+	osdText(chBlock, { Position = UDim2.fromOffset(0, 50), Size = UDim2.fromOffset(460, 20), Text = `LOBBY · SRV {server}`, TextSize = 16 })
+	osdTimeLabel = osdText(chBlock, { Position = UDim2.fromOffset(0, 72), Size = UDim2.fromOffset(460, 20), Text = "▶ 00:00:00", TextSize = 16 })
+	osdIdLabel = osdText(chBlock, { Position = UDim2.fromOffset(0, 94), Size = UDim2.fromOffset(460, 20), Text = "", TextSize = 16 })
 
-	-- Bottom-center Dock Bar (layout-safe & responsive with safe-area padding)
-	dockFrame = UI.glitchPanel({
-		AnchorPoint = Vector2.new(0.5, 1),
-		Position = UDim2.new(0.5, 0, 1, -20),
-		Size = UDim2.new(0.92, 0, 0, 54),
-		BackgroundTransparency = 0.06,
-		Parent = gui,
-	}, Colors.AccentCyan)
-	UI.apply(Instance.new("UISizeConstraint"), {
-		MinSize = Vector2.new(340, 50),
-		MaxSize = Vector2.new(610, 56),
-		Parent = dockFrame,
-	})
-	UI.padding(dockFrame, 6)
-	UI.list(dockFrame, 7, Enum.FillDirection.Horizontal)
+	-- Top-centre: race-track lap clock, driven by the server TimeTrial attributes.
+	local lapBlock = osdBlock("Lap", Vector2.new(0.5, 0), UDim2.new(0.5, 0, 0, 64), Vector2.new(420, 70))
+	lapBlock.Visible = false
+	local lapTime = osdText(lapBlock, { Size = UDim2.fromOffset(420, 40), TextSize = 40, TextXAlignment = Enum.TextXAlignment.Center, Text = "" })
+	local lapInfo = osdText(lapBlock, { Position = UDim2.fromOffset(0, 46), Size = UDim2.fromOffset(420, 20), TextSize = 16, TextXAlignment = Enum.TextXAlignment.Center, Text = "" })
+	local lapFlashUntil = 0
+	local function fmtLap(t: number): string
+		local m = math.floor(t / 60)
+		return string.format("%02d:%05.2f", m, t - m * 60)
+	end
+	player:GetAttributeChangedSignal("TT_Running"):Connect(function()
+		if player:GetAttribute("TT_Running") == true then
+			Sfx.play("TT_Go")
+		end
+	end)
+	player:GetAttributeChangedSignal("TT_Next"):Connect(function()
+		if player:GetAttribute("TT_Running") == true then
+			Sfx.play("TT_Checkpoint")
+		end
+	end)
+	player:GetAttributeChangedSignal("TT_Last"):Connect(function()
+		task.defer(function()
+			local last = player:GetAttribute("TT_Last")
+			local bestLap = player:GetAttribute("TT_Best")
+			if type(last) ~= "number" then
+				return
+			end
+			local isBest = type(bestLap) == "number" and math.abs(bestLap - last) < 0.001
+			lapFlashUntil = os.clock() + 4
+			lapTime.Text = fmtLap(last)
+			lapTime.TextColor3 = if isBest then Colors.Gold else OSD_GREEN
+			lapInfo.Text = if isBest then "NEW BEST LAP!" else `LAP · BEST {fmtLap(if type(bestLap) == "number" then bestLap else last)}`
+			Sfx.play(if isBest then "TT_Record" else "TT_Checkpoint")
+		end)
+	end)
+	RunService.RenderStepped:Connect(function()
+		local running = player:GetAttribute("TT_Running") == true
+		local flashing = os.clock() < lapFlashUntil
+		lapBlock.Visible = running or flashing
+		if running and not flashing then
+			local startedAt = player:GetAttribute("TT_StartedAt")
+			local nextCp = player:GetAttribute("TT_Next")
+			if type(startedAt) == "number" then
+				lapTime.Text = fmtLap(math.max(0, workspace:GetServerTimeNow() - startedAt))
+			end
+			lapTime.TextColor3 = OSD_WHITE
+			lapInfo.Text = if nextCp == 0 then "▶ FINISH LINE" else `● REC · CP {nextCp}/3`
+		end
+	end)
 
-	for index, spec in TABS do
-		local btn = UI.button({
+	-- Top-right: currency as screen digits, [+] opens the gacha channel.
+	local wallet = osdBlock("Wallet", Vector2.new(1, 0), UDim2.new(1, -28, 0, 64), Vector2.new(440, 60))
+	for index, spec in { { "Coins", "COINS [+]" }, { "NormalSpins", "SPINS [+]" }, { "LuckySpins", "LUCKY [+]" } } do
+		local x = 440 - (4 - index) * 146
+		currencyLabels[spec[1]] = osdText(wallet, { Position = UDim2.fromOffset(x, 0), Size = UDim2.fromOffset(140, 32), TextSize = 30, TextXAlignment = Enum.TextXAlignment.Right })
+		local plus = osdText(wallet, { Position = UDim2.fromOffset(x, 36), Size = UDim2.fromOffset(140, 16), Text = spec[2], TextSize = 13, TextXAlignment = Enum.TextXAlignment.Right }, "TextButton")
+		plus.Activated:Connect(function()
+			openChannel("Gacha")
+		end)
+	end
+
+	-- Left: the channel list (01..07 including DOSSIER).
+	local list = osdBlock("Channels", Vector2.new(0, 0.5), UDim2.new(0, 28, 0.5, 20), Vector2.new(250, 316))
+	UI.list(list, 8)
+	for index, spec in CHANNELS do
+		local holder = UI.apply(Instance.new("Frame"), {
 			LayoutOrder = index,
-			Size = UDim2.new(1 / #TABS, -6, 1, 0),
-			Text = spec.Label,
-			TextSize = 13,
-			Font = UI.FontBlack,
-			Parent = dockFrame,
+			Size = UDim2.fromOffset(250, 38),
+			BackgroundColor3 = Color3.new(0, 0, 0),
+			BackgroundTransparency = 0.62,
+			BorderSizePixel = 0,
+			Parent = list,
 		})
-		UI.stroke(btn, spec.Accent, 1.2, 0.55)
-		btn.Activated:Connect(function()
-			if activeTab == spec.Id then
-				openTab(nil)
+		local bar = UI.apply(Instance.new("Frame"), {
+			Size = UDim2.new(0, 6, 1, 0),
+			BackgroundColor3 = OSD_GREEN,
+			BorderSizePixel = 0,
+			Parent = holder,
+		})
+		local button = osdText(holder, { Position = UDim2.fromOffset(18, 0), Size = UDim2.new(1, -18, 1, 0), Text = spec.Label, TextSize = 19 }, "TextButton")
+		button.Activated:Connect(function()
+			openChannel(spec.Id)
+		end)
+		channelRows[spec.Id] = { Button = button, Holder = holder, Bar = bar }
+	end
+
+	-- Right: daily quests as volume bars.
+	dailyPanel = osdBlock("Daily", Vector2.new(1, 0), UDim2.new(1, -28, 0, 150), Vector2.new(400, 176), 0.6)
+	osdText(dailyPanel, { Position = UDim2.fromOffset(18, 14), Size = UDim2.fromOffset(200, 20), Text = "DAILY", TextSize = 18 })
+	dailyClock = osdText(dailyPanel, { Position = UDim2.fromOffset(182, 14), Size = UDim2.fromOffset(200, 20), Text = "", TextSize = 18, TextXAlignment = Enum.TextXAlignment.Right })
+	for i = 1, GameConfigs.DailyQuests.ActiveCount do
+		local y = 44 + (i - 1) * 42
+		local name = osdText(dailyPanel, { Position = UDim2.fromOffset(18, y), Size = UDim2.fromOffset(250, 16), Text = "", TextSize = 13 })
+		local count = osdText(dailyPanel, { Position = UDim2.fromOffset(232, y), Size = UDim2.fromOffset(150, 16), Text = "", TextSize = 13, TextXAlignment = Enum.TextXAlignment.Right })
+		local segmentsHolder = UI.apply(Instance.new("Frame"), {
+			Position = UDim2.fromOffset(18, y + 20),
+			Size = UDim2.fromOffset(364, 10),
+			BackgroundTransparency = 1,
+			Parent = dailyPanel,
+		})
+		table.insert(dailyRows, { Name = name, Count = count, Segments = segmentBar(segmentsHolder, 0, 364) })
+	end
+	dailyPanel.InputBegan:Connect(function(input: InputObject)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			openChannel("Quests")
+		end
+	end)
+
+	-- Bottom-right: the VCR play block.
+	local play = osdBlock("Play", Vector2.new(1, 1), UDim2.new(1, -28, 1, -30), Vector2.new(440, 158))
+	local invite = osdText(play, { Size = UDim2.fromOffset(440, 18), Text = "[+] INVITE FRIENDS", TextSize = 14, TextXAlignment = Enum.TextXAlignment.Right }, "TextButton")
+	invite.Activated:Connect(function()
+		task.spawn(function()
+			local ok, canInvite = pcall(function()
+				return SocialService:CanSendGameInviteAsync(player)
+			end)
+			if ok and canInvite then
+				pcall(function()
+					SocialService:PromptGameInvite(player)
+				end)
 			else
-				openTab(spec.Id)
+				UI.flash(gui, "INVITES ARE NOT AVAILABLE ON THIS ACCOUNT", OSD_RED, 2.5, 0.3)
 			end
 		end)
-		dockButtons[spec.Id] = btn
-	end
+	end)
+	roleButton = osdText(play, { Position = UDim2.fromOffset(0, 28), Size = UDim2.fromOffset(300, 24), TextSize = 20, TextXAlignment = Enum.TextXAlignment.Right }, "TextButton")
+	modeButton = osdText(play, { Position = UDim2.fromOffset(306, 28), Size = UDim2.fromOffset(134, 24), TextSize = 20 }, "TextButton")
+	roleButton.Activated:Connect(function()
+		if queueState ~= "Idle" then
+			return
+		end
+		selectedRole = if selectedRole == "Survivor" then "Killer" else "Survivor"
+		Sfx.play("UI_ChannelClick")
+		refreshRoleButtons()
+		Remotes.Events.SelectRole:FireServer(selectedRole)
+		refreshOSD()
+	end)
+	modeButton.Activated:Connect(function()
+		if queueState ~= "Idle" then
+			return
+		end
+		selectedMode = if selectedMode == "Casual" then "Ranked" else "Casual"
+		Sfx.play("UI_ChannelClick")
+		refreshOSD()
+	end)
+	local playBox = UI.apply(Instance.new("Frame"), {
+		AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.fromOffset(440, 62),
+		Size = UDim2.fromOffset(250, 60),
+		BackgroundColor3 = Color3.new(0, 0, 0),
+		BackgroundTransparency = 0.55,
+		BorderSizePixel = 0,
+		Parent = play,
+	})
+	playStroke = UI.stroke(playBox, OSD_WHITE, 3)
+	playButton = osdText(playBox, { Size = UDim2.fromScale(1, 1), Text = "▶ PLAY", TextSize = 34, TextXAlignment = Enum.TextXAlignment.Center }, "TextButton")
+	playButton.Activated:Connect(function()
+		if queueState == "Queued" then
+			Sfx.play("UI_Click")
+			Remotes.Events.LeaveQueue:FireServer()
+		elseif queueState == "Idle" then
+			Sfx.play("UI_Click")
+			Remotes.Events.JoinQueue:FireServer(selectedMode, selectedRole)
+		end
+	end)
+	playStateLabel = osdText(play, { Position = UDim2.fromOffset(0, 134), Size = UDim2.fromOffset(440, 20), Text = "", TextSize = 16, TextXAlignment = Enum.TextXAlignment.Right })
+
+	-- Bottom-left: station hint (the stations use the Custom prompt style).
+	hintFrame = osdBlock("Hint", Vector2.new(0, 1), UDim2.new(0, 28, 1, -30), Vector2.new(420, 40), 0.55)
+	hintFrame.Visible = false
+	hintButton = osdText(hintFrame, { Position = UDim2.fromOffset(14, 0), Size = UDim2.new(1, -14, 1, 0), Text = "", TextSize = 17 }, "TextButton")
+	hintButton.Activated:Connect(function()
+		local prompt = hintPrompt
+		if prompt ~= nil then
+			prompt:InputHoldBegin()
+			task.wait()
+			prompt:InputHoldEnd()
+		end
+	end)
+	ProximityPromptService.PromptShown:Connect(function(prompt: ProximityPrompt, inputType: Enum.ProximityPromptInputType)
+		local tab = prompt:GetAttribute("LobbyTab")
+		if type(tab) ~= "string" then
+			return
+		end
+		hintPrompt = prompt
+		local key = if inputType == Enum.ProximityPromptInputType.Touch
+			then "TAP"
+			elseif inputType == Enum.ProximityPromptInputType.Gamepad then prompt.GamepadKeyCode.Name
+			else prompt.KeyboardKeyCode.Name
+		hintButton.Text = `[{key}] {STATION_NAMES[tab] or string.upper(tab)}`
+		syncLobbyVisibility()
+	end)
+	ProximityPromptService.PromptHidden:Connect(function(prompt: ProximityPrompt)
+		if prompt == hintPrompt then
+			hintPrompt = nil
+			syncLobbyVisibility()
+		end
+	end)
+
+	-- Over everything: scanlines and a rolling tracking line.
+	UI.apply(Instance.new("ImageLabel"), {
+		Name = "Scanlines",
+		Size = UDim2.fromScale(1, 1),
+		BackgroundTransparency = 1,
+		Image = GameConfigs.Images.Scanlines,
+		ImageTransparency = 0.88,
+		ScaleType = Enum.ScaleType.Tile,
+		TileSize = UDim2.fromOffset(8, 6),
+		ZIndex = 50,
+		Parent = topStrip,
+	})
+	trackingBar = UI.apply(Instance.new("Frame"), {
+		Name = "Tracking",
+		Size = UDim2.new(1, 0, 0, 18),
+		BackgroundColor3 = OSD_WHITE,
+		BackgroundTransparency = 0.95,
+		BorderSizePixel = 0,
+		ZIndex = 51,
+		Parent = topStrip,
+	})
+
+
+	-- Keys 1-7 switch channels, Backspace closes the open one.
+	local numberKeys: { [Enum.KeyCode]: number } = {
+		[Enum.KeyCode.One] = 1,
+		[Enum.KeyCode.Two] = 2,
+		[Enum.KeyCode.Three] = 3,
+		[Enum.KeyCode.Four] = 4,
+		[Enum.KeyCode.Five] = 5,
+		[Enum.KeyCode.Six] = 6,
+		[Enum.KeyCode.Seven] = 7,
+	}
+	UserInputService.InputBegan:Connect(function(input: InputObject, processed: boolean)
+		if processed or not topStrip.Visible then
+			return
+		end
+		local index = numberKeys[input.KeyCode]
+		if index ~= nil then
+			openChannel(CHANNELS[index].Id)
+		elseif input.KeyCode == Enum.KeyCode.Backspace and activeTab == nil then
+			SettingsController.Close()
+		elseif input.KeyCode == Enum.KeyCode.Backspace and activeTab ~= nil then
+			openTab(nil)
+		end
+	end)
+
+	-- Timecode, daily reset countdown and the tracking line.
+	task.spawn(function()
+		while true do
+			local session = math.floor(os.clock() - sessionStart)
+			osdTimeLabel.Text = string.format("▶ %02d:%02d:%02d", session // 3600, (session // 60) % 60, session % 60)
+			local left = 86400 - (os.time() % 86400)
+			dailyClock.Text = string.format("%02d:%02d:%02d", left // 3600, (left // 60) % 60, left % 60)
+			task.wait(1)
+		end
+	end)
+	RunService.RenderStepped:Connect(function()
+		if topStrip.Visible then
+			trackingBar.Visible = not SettingsController.GetBool("ReduceGlitch", false)
+			trackingBar.Position = UDim2.fromScale(0, (os.clock() % 7) / 7)
+		end
+	end)
 
 	-- Centered Responsive Modal (scaled neatly with size constraint for mobile/tablet/desktop)
 	modalFrame = UI.glitchPanel({
@@ -1021,21 +2222,51 @@ function LobbyController.Start()
 		end)
 	end
 
-	local leaveBtn = UI.button({
+	local actionRow = UI.apply(Instance.new("Frame"), {
 		LayoutOrder = 3,
 		Size = UDim2.new(1, 0, 0, 32),
+		BackgroundTransparency = 1,
+		Parent = playPage,
+	})
+	UI.list(actionRow, 10, Enum.FillDirection.Horizontal)
+	local leaveBtn = UI.button({
+		LayoutOrder = 1,
+		Size = UDim2.new(0.5, -5, 1, 0),
 		Text = "LEAVE QUEUE",
 		TextSize = 13,
-		Parent = playPage,
+		Parent = actionRow,
 	})
 	leaveBtn.Activated:Connect(function()
 		Remotes.Events.LeaveQueue:FireServer()
+	end)
+	-- Roblox invite dialog: a friend who accepts joins this lobby server.
+	local inviteBtn = UI.button({
+		LayoutOrder = 2,
+		Size = UDim2.new(0.5, -5, 1, 0),
+		Text = "INVITE FRIENDS",
+		TextSize = 13,
+		BackgroundColor3 = Color3.fromRGB(40, 70, 150),
+		Parent = actionRow,
+	})
+	inviteBtn.Activated:Connect(function()
+		task.spawn(function()
+			local ok, canInvite = pcall(function()
+				return SocialService:CanSendGameInviteAsync(player)
+			end)
+			if ok and canInvite then
+				pcall(function()
+					SocialService:PromptGameInvite(player)
+				end)
+			else
+				statusLabel.Text = "Invites are not available on this account right now."
+			end
+		end)
 	end)
 
 	statusLabel = UI.label({
 		LayoutOrder = 4,
 		Size = UDim2.new(1, 0, 0, 46),
-		Text = "Select your role and enter Casual or Ranked matchmaking.",
+		Text = "With friends: everyone presses PLAY CASUAL within a few seconds. Nobody picked Killer? The server picks one.",
 		TextSize = 14,
 		TextWrapped = true,
 		TextColor3 = Colors.AccentCyan,
@@ -1209,11 +2440,13 @@ function LobbyController.Start()
 		slotBtn.Activated:Connect(function()
 			local ok, err = Remotes.Functions.SetActiveStyleSlot:InvokeServer(slot)
 			if ok == true then
+				Sfx.play("UI_Click")
 				wardrobeInfoLabel.Text = `Active load slot set to Slot {slot}`
 				wardrobeInfoLabel.TextColor3 = Colors.AccentCyan
 				refreshSlotButtons()
 				rebuildWardrobeList()
 			else
+				Sfx.play("UI_Error")
 				wardrobeInfoLabel.Text = ERROR_TEXT[tostring(err)] or tostring(err or "Failed")
 				wardrobeInfoLabel.TextColor3 = Colors.Bad
 			end
@@ -1224,7 +2457,7 @@ function LobbyController.Start()
 	wardrobeInfoLabel = UI.label({
 		Position = UDim2.fromOffset(0, 36),
 		Size = UDim2.new(1, 0, 0, 18),
-		Text = "Pick a style to preview its accessories.",
+		Text = "Pick a style to preview its Lobby Aura, Match Light Trail & Hero Kit.",
 		TextSize = 12,
 		TextColor3 = Colors.TextDim,
 		Parent = wardrobePage,
@@ -1263,6 +2496,15 @@ function LobbyController.Start()
 		Parent = previewCol,
 	})
 	UI.corner(previewViewport, 6)
+	previewEmblem = UI.apply(Instance.new("ImageLabel"), {
+		Name = "PreviewEmblem",
+		Position = UDim2.fromOffset(8, 8),
+		Size = UDim2.fromOffset(38, 38),
+		BackgroundTransparency = 1,
+		ScaleType = Enum.ScaleType.Fit,
+		ZIndex = 4,
+		Parent = previewViewport,
+	})
 	previewWorld = Instance.new("WorldModel")
 	previewWorld.Parent = previewViewport
 	local vpCam = Instance.new("Camera")
@@ -1310,11 +2552,13 @@ function LobbyController.Start()
 		local slot = tonumber(player:GetAttribute("ActiveStyleSlot")) or 1
 		local ok, err = Remotes.Functions.EquipStyle:InvokeServer(slot, selectedPreviewStyle)
 		if ok == true then
+			Sfx.play("UI_Purchase")
 			wardrobeInfoLabel.Text = `Equipped {styleName(selectedPreviewStyle)} into Slot {slot}!`
 			wardrobeInfoLabel.TextColor3 = Colors.Good
 			refreshSlotButtons()
 			rebuildWardrobeList()
 		else
+			Sfx.play("UI_Error")
 			wardrobeInfoLabel.Text = ERROR_TEXT[tostring(err)] or tostring(err or "Failed")
 			wardrobeInfoLabel.TextColor3 = Colors.Bad
 		end
@@ -1361,6 +2605,66 @@ function LobbyController.Start()
 	UI.list(questsScroll, 8)
 
 	----------------------------------------------------------------------------
+	-- DOSSIER PAGE (Hero & Killer Archive + Skills + Auras + TimeTrial Top)
+	----------------------------------------------------------------------------
+	local dossierPage = makePage("Dossier")
+	local dFilterRow = UI.apply(Instance.new("Frame"), {
+		Size = UDim2.new(1, 0, 0, 32),
+		BackgroundTransparency = 1,
+		Parent = dossierPage,
+	})
+	UI.list(dFilterRow, 6, Enum.FillDirection.Horizontal)
+	for i, tabSpec in {
+		{ Key = "Survivors", Label = "SURVIVORS (10)" },
+		{ Key = "Killers", Label = "KILLERS (4)" },
+		{ Key = "TimeTrial", Label = "TIME TRIAL TOP" },
+	} do
+		local btn = UI.button({
+			LayoutOrder = i,
+			Size = UDim2.new(1 / 3, -4, 1, 0),
+			Text = tabSpec.Label,
+			TextSize = 12,
+			Font = UI.FontMono,
+			Parent = dFilterRow,
+		})
+		btn.Activated:Connect(function()
+			Sfx.play("UI_ChannelClick")
+			dossierMode = tabSpec.Key :: any
+			refreshDossierPage()
+		end)
+		dossierTabBtns[tabSpec.Key] = btn
+	end
+
+	dossierRosterScroll = UI.apply(Instance.new("ScrollingFrame"), {
+		Position = UDim2.fromOffset(0, 40),
+		Size = UDim2.new(0.38, -6, 1, -40),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		CanvasSize = UDim2.new(0, 0, 0, 0),
+		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		ScrollBarThickness = 5,
+		Parent = dossierPage,
+	})
+	UI.list(dossierRosterScroll, 6)
+
+	dossierDetailScroll = UI.apply(Instance.new("ScrollingFrame"), {
+		Position = UDim2.new(0.38, 6, 0, 40),
+		Size = UDim2.new(0.62, -6, 1, -40),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		CanvasSize = UDim2.new(0, 0, 0, 0),
+		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		ScrollBarThickness = 5,
+		Parent = dossierPage,
+	})
+	UI.list(dossierDetailScroll, 6)
+
+	Sfx.preload({
+		"UI_Click", "UI_ChannelClick", "UI_OpenChannel", "UI_Error",
+		"UI_Purchase", "UI_QuestComplete", "TT_Checkpoint", "TT_Record", "TT_Go",
+	})
+
+	----------------------------------------------------------------------------
 	-- Events, Attributes & 3D Preview Spin
 	----------------------------------------------------------------------------
 	Remotes.Events.QueueStatus.OnClientEvent:Connect(function(status: unknown)
@@ -1370,7 +2674,7 @@ function LobbyController.Start()
 	end)
 
 	Remotes.Events.OpenLobbyModal.OnClientEvent:Connect(function(tab: unknown)
-		if tab == "Play" or tab == "Gacha" or tab == "Wardrobe" or tab == "Mastery" or tab == "Quests" then
+		if tab == "Play" or tab == "Gacha" or tab == "Wardrobe" or tab == "Mastery" or tab == "Quests" or tab == "Dossier" then
 			openTab(tab :: LobbyTab)
 		end
 	end)
@@ -1378,6 +2682,7 @@ function LobbyController.Start()
 	Remotes.Events.QuestProgressUpdated.OnClientEvent:Connect(function(dailyQuests: unknown)
 		if type(dailyQuests) == "table" then
 			cachedDailyQuests = dailyQuests :: { [string]: any }
+			refreshDaily()
 			if activeTab == "Quests" then
 				refreshQuestsPage()
 			end
@@ -1415,7 +2720,79 @@ function LobbyController.Start()
 		end
 	end)
 
+	modalFrame.BackgroundColor3 = Color3.new(0, 0, 0)
+	modalFrame.BackgroundTransparency = 0.18
+	modalStroke.Color = OSD_WHITE
+	modalStroke.Transparency = 0.45
+	local accent = modalFrame:FindFirstChild("AccentLaser")
+	if accent ~= nil and accent:IsA("Frame") then
+		accent.BackgroundColor3 = OSD_GREEN
+	end
+	UI.apply(Instance.new("ImageLabel"), {
+		Name = "SwitchStatic",
+		Size = UDim2.fromScale(1, 1),
+		BackgroundTransparency = 1,
+		Image = GameConfigs.Images.Static,
+		ImageTransparency = 1,
+		ScaleType = Enum.ScaleType.Tile,
+		TileSize = UDim2.fromOffset(256, 256),
+		ZIndex = 40,
+		Parent = modalFrame,
+	})
+	UI.osdify(modalFrame)
+
+	-- Screen-size layout. Phones get a compact OSD: smaller blocks, PLAY moved to
+	-- the bottom centre (clear of the thumbstick and the jump button), the prompt
+	-- hint on the right, DAILY folded into channel 05, menus scaled to fit.
+	local modalScale = Instance.new("UIScale")
+	modalScale.Parent = modalFrame
+	local chTitleHolder: Instance? = nil
+	for _, child in chBlock:GetChildren() do
+		if child:IsA("Frame") and child.Position.Y.Offset == 0 then
+			chTitleHolder = child
+		end
+	end
+	local function layoutForScreen()
+		local vp = workspace.CurrentCamera.ViewportSize
+		compactOSD = vp.Y < 600
+		local s = if compactOSD then math.clamp(vp.Y / 580, 0.48, 0.92) else math.clamp(math.min(vp.X / 1600, vp.Y / 900), 0.55, 1.3)
+		for _, sc in osdScales do
+			sc.Scale = s
+		end
+		for _, child in chBlock:GetChildren() do
+			if child:IsA("Frame") and child ~= chTitleHolder then
+				child.Visible = not compactOSD
+			end
+		end
+		local chBottom = 64 + (if compactOSD then 40 else 118) * s
+		list.AnchorPoint = if compactOSD then Vector2.new(0, 0) else Vector2.new(0, 0.5)
+		list.Position = if compactOSD then UDim2.fromOffset(20, chBottom + 6) else UDim2.new(0, 28, 0.5, 20)
+		lapBlock.Position = UDim2.new(0.5, 0, 0, if compactOSD then 60 + 58 * s else 64)
+		if UserInputService.TouchEnabled then
+			play.AnchorPoint = Vector2.new(0.5, 1)
+			play.Position = UDim2.new(0.5, 0, 1, -10)
+			hintFrame.AnchorPoint = Vector2.new(1, 0.5)
+			hintFrame.Position = UDim2.new(1, -28, 0.45, 0)
+		else
+			play.AnchorPoint = Vector2.new(1, 1)
+			play.Position = UDim2.new(1, -28, 1, -30)
+			hintFrame.AnchorPoint = Vector2.new(0, 1)
+			hintFrame.Position = UDim2.new(0, 28, 1, -30)
+		end
+		local ms = if compactOSD then math.clamp(vp.Y / 490, 0.52, 1) else 1
+		modalScale.Scale = ms
+		-- Compact: hang the panel below Roblox's top bar (~60 px) down to the bottom edge.
+		modalFrame.AnchorPoint = if compactOSD then Vector2.new(0.5, 1) else Vector2.new(0.5, 0.5)
+		modalFrame.Size = if compactOSD then UDim2.new(0.95 / ms, 0, 0, (vp.Y - 68) / ms) else UDim2.new(0.86, 0, 0.72, 0)
+		modalFrame.Position = if compactOSD then UDim2.new(0.5, 0, 1, -6) else UDim2.new(0.5, 0, 0.48, 0)
+		syncLobbyVisibility()
+	end
+	layoutForScreen()
+	workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(layoutForScreen)
+
 	refreshTopStrip()
+	refreshPlayBlock(nil)
+	refreshDaily()
 	openTab(nil)
 	fetchProfileAsync()
 end

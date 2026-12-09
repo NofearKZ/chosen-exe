@@ -24,6 +24,7 @@
 
 local DataStoreService = game:GetService("DataStoreService")
 local HttpService = game:GetService("HttpService")
+local MarketplaceService = game:GetService("MarketplaceService")
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
@@ -68,6 +69,21 @@ export type DailyQuestsData = {
 	Quests: { DailyQuestProgress },
 }
 
+export type TimeTrialData = {
+	BestLap: number, -- 0 = no recorded lap yet
+	LapsCompleted: number,
+	ClaimedMedals: { [string]: boolean },
+}
+
+export type TimeTrialLapReward = {
+	IsNewBest: boolean,
+	IsFirstLap: boolean,
+	CoinsEarned: number,
+	NormalSpinsEarned: number,
+	LuckySpinsEarned: number,
+	NewMedals: { string },
+}
+
 export type PlayerData = {
 	SchemaVersion: number,
 	Coins: number,
@@ -85,6 +101,7 @@ export type PlayerData = {
 		Killer: { [string]: number },
 	},
 	DailyQuests: DailyQuestsData,
+	TimeTrial: TimeTrialData,
 	Stats: {
 		FirstJoin: number,
 		LastJoin: number,
@@ -236,6 +253,11 @@ local function createTemplate(): PlayerData
 			DayKey = "",
 			Quests = {},
 		},
+		TimeTrial = {
+			BestLap = 0,
+			LapsCompleted = 0,
+			ClaimedMedals = {},
+		},
 		Stats = {
 			FirstJoin = 0,
 			LastJoin = 0,
@@ -247,19 +269,60 @@ local function isValidNumber(value: number): boolean
 	return value == value and value ~= math.huge and value ~= -math.huge
 end
 
+-- Maps removed legacy duplicate-rarity style IDs -> each hero's single canonical style ID.
+local LEGACY_STYLE_MIGRATION: { [string]: string } = {
+	Speedster_Glitch = "Speedster_Default",
+	Speedster_FatalError = "Speedster_Default",
+	Guardian_Static = "Guardian_Default",
+	Guardian_BrokenCartridge = "Guardian_Default",
+	TwinTail_Pixel = "TwinTail_Default",
+	Project50_Corrupted = "Project50_Default",
+	Hammer_Cartridge = "Hammer_Default",
+	Rabbit_Hollow = "Rabbit_Default",
+	Overdrive_Vaporwave = "Overdrive_Default",
+	Psychic_NullSignal = "Psychic_Default",
+}
+
 -- Repairs values that reconcileData cannot (ranges, references to removed styles).
 local function sanitizeData(data: PlayerData)
-	-- Future schema migrations go here, keyed on data.SchemaVersion.
+	-- Migrate any removed legacy duplicate-rarity style IDs cleanly to their hero's single canonical style.
 	data.SchemaVersion = DataConfig.SchemaVersion
+	for oldId, newId in LEGACY_STYLE_MIGRATION do
+		if data.OwnedStyles[oldId] then
+			data.OwnedStyles[oldId] = nil
+			if GameConfigs.Styles[newId] ~= nil then
+				data.OwnedStyles[newId] = true
+			end
+		end
+	end
+	for ownedId in table.clone(data.OwnedStyles) do
+		if GameConfigs.Styles[ownedId] == nil then
+			data.OwnedStyles[ownedId] = nil
+		end
+	end
 
 	local slots = data.StyleSlots
 	while #slots > DataConfig.StyleSlotCount do
 		table.remove(slots)
 	end
+	local hasAnyEquipped = false
 	for index = 1, DataConfig.StyleSlotCount do
 		local styleId = slots[index]
+		if styleId ~= "" and LEGACY_STYLE_MIGRATION[styleId] ~= nil then
+			styleId = LEGACY_STYLE_MIGRATION[styleId]
+			slots[index] = styleId
+		end
 		if styleId ~= "" and (GameConfigs.Styles[styleId] == nil or not data.OwnedStyles[styleId]) then
 			slots[index] = ""
+		elseif slots[index] ~= "" then
+			hasAnyEquipped = true
+		end
+	end
+	if not hasAnyEquipped then
+		local starter = DataConfig.StarterStyles[1]
+		if starter ~= nil and GameConfigs.Styles[starter] ~= nil then
+			data.OwnedStyles[starter] = true
+			slots[1] = starter
 		end
 	end
 	if not isValidNumber(data.ActiveStyleSlot) then
@@ -278,6 +341,19 @@ local function sanitizeData(data: PlayerData)
 	gacha.NormalSpins = math.max(0, gacha.NormalSpins)
 	gacha.LuckySpins = math.max(0, gacha.LuckySpins)
 	gacha.PityCounter = math.clamp(gacha.PityCounter, 0, GameConfigs.Gacha.MythicPity - 1)
+
+	local tt = data.TimeTrial
+	if not isValidNumber(tt.BestLap) or tt.BestLap < 0 then
+		tt.BestLap = 0
+	end
+	if not isValidNumber(tt.LapsCompleted) or tt.LapsCompleted < 0 then
+		tt.LapsCompleted = 0
+	else
+		tt.LapsCompleted = math.floor(tt.LapsCompleted)
+	end
+	if type(tt.ClaimedMedals) ~= "table" then
+		tt.ClaimedMedals = {}
+	end
 end
 
 local function getRankForMMR(mmr: number): RankTier
@@ -346,7 +422,11 @@ local function syncAttributes(player: Player, data: PlayerData)
 		player:SetAttribute(`StyleSlot{index}`, data.StyleSlots[index] or "")
 	end
 	player:SetAttribute("ActiveStyleSlot", data.ActiveStyleSlot)
-	player:SetAttribute("EquippedStyle", getEquippedStyleId(data) or "")
+	local eqStyle = getEquippedStyleId(data) or GameConfigs.Data.StarterStyles[1] or "Speedster_Default"
+	local eqDef = GameConfigs.Styles[eqStyle]
+	player:SetAttribute("EquippedStyle", eqStyle)
+	player:SetAttribute("EquippedStyleHero", if eqDef then eqDef.Hero else "Speedster")
+	player:SetAttribute("EquippedStyleRarity", if eqDef then eqDef.Rarity else "Common")
 
 	for class, points in data.ClassMastery.Survivor do
 		player:SetAttribute(`Mastery_Survivor_{class}`, points)
@@ -355,6 +435,11 @@ local function syncAttributes(player: Player, data: PlayerData)
 	for class, points in data.ClassMastery.Killer do
 		player:SetAttribute(`Mastery_Killer_{class}`, points)
 		player:SetAttribute(`MasteryTier_Killer_{class}`, getMasteryTier(points).Id)
+	end
+
+	player:SetAttribute("TT_Laps", data.TimeTrial.LapsCompleted)
+	if data.TimeTrial.BestLap > 0 then
+		player:SetAttribute("TT_Best", data.TimeTrial.BestLap)
 	end
 end
 
@@ -634,6 +719,29 @@ local function onPlayerAdded(player: Player)
 	player:SetAttribute("DataPersistent", getBackend().Persistent)
 	player:SetAttribute("DataLoaded", true)
 	profileLoadedEvent:Fire(player)
+	PlayerDataManager.SyncGlobalMMR(player)
+
+	-- Grant any GamePass-exclusive styles (e.g. Hyper / Dark Speedster) asynchronously.
+	task.spawn(function()
+		for styleId, style in GameConfigs.Styles do
+			local passKey = style.GamePassKey
+			if passKey ~= nil and player.Parent ~= nil then
+				local passId = (GameConfigs.GamePasses :: { [string]: number })[passKey] or 0
+				local owns = false
+				if passId > 0 then
+					local ok, result = pcall(function()
+						return MarketplaceService:UserOwnsGamePassAsync(player.UserId, passId)
+					end)
+					owns = ok and result == true
+				elseif RunService:IsStudio() and GameConfigs.IsStudioTestMode then
+					owns = true
+				end
+				if owns and player.Parent ~= nil and not PlayerDataManager.OwnsStyle(player, styleId) then
+					PlayerDataManager.GrantStyle(player, styleId)
+				end
+			end
+		end
+	end)
 end
 
 local function onPlayerRemoving(player: Player)
@@ -1011,6 +1119,181 @@ function PlayerDataManager.AddKillerMastery(player: Player, killerId: string, po
 		end
 	end)
 	return ok, bonusLuckySpins
+end
+
+--------------------------------------------------------------------------------
+-- Public API: TimeTrial persistence & rewards
+--------------------------------------------------------------------------------
+
+function PlayerDataManager.RecordTimeTrialLap(player: Player, lapSeconds: number): TimeTrialLapReward?
+	if not isValidNumber(lapSeconds) or lapSeconds <= 0 then
+		return nil
+	end
+	if not PlayerDataManager.IsLoaded(player) then
+		return nil
+	end
+
+	local ttCfg = GameConfigs.TimeTrial
+	local reward: TimeTrialLapReward = {
+		IsNewBest = false,
+		IsFirstLap = false,
+		CoinsEarned = 0,
+		NormalSpinsEarned = 0,
+		LuckySpinsEarned = 0,
+		NewMedals = {},
+	}
+
+	local ok = PlayerDataManager.Update(player, function(data)
+		local tt = data.TimeTrial
+		local isFirst = tt.LapsCompleted == 0
+		local isNewBest = tt.BestLap <= 0 or lapSeconds < tt.BestLap
+
+		tt.LapsCompleted += 1
+		if isNewBest then
+			tt.BestLap = lapSeconds
+		end
+
+		reward.IsFirstLap = isFirst
+		reward.IsNewBest = isNewBest
+
+		if isFirst then
+			reward.CoinsEarned += ttCfg.FirstLapCoins
+		elseif isNewBest then
+			reward.CoinsEarned += ttCfg.PersonalBestCoins
+		end
+
+		for _, medal in ttCfg.Medals do
+			if lapSeconds <= medal.MaxSeconds and not tt.ClaimedMedals[medal.Id] then
+				tt.ClaimedMedals[medal.Id] = true
+				reward.CoinsEarned += medal.Coins
+				reward.NormalSpinsEarned += medal.NormalSpins
+				reward.LuckySpinsEarned += medal.LuckySpins
+				table.insert(reward.NewMedals, medal.Id)
+			end
+		end
+
+		if reward.CoinsEarned > 0 then
+			data.Coins += reward.CoinsEarned
+		end
+		if reward.NormalSpinsEarned > 0 then
+			data.Gacha.NormalSpins += reward.NormalSpinsEarned
+		end
+		if reward.LuckySpinsEarned > 0 then
+			data.Gacha.LuckySpins += reward.LuckySpinsEarned
+		end
+	end)
+
+	return if ok then reward else nil
+end
+
+--------------------------------------------------------------------------------
+-- Global Best MMR Hall of Fame Leaderboard (OrderedDataStore with Studio fallback)
+--------------------------------------------------------------------------------
+
+export type GlobalMMREntry = {
+	UserId: number,
+	MMR: number,
+}
+
+local GLOBAL_MMR_STORE = "ChosenBestMMR_v1"
+local globalMMRStore: OrderedDataStore? = nil
+local globalMMRResolved = false
+local globalMMRCache: { GlobalMMREntry } = {}
+local globalMMRLastFetchAt = 0
+local localBestMMR: { [number]: number } = {}
+
+local function getGlobalMMRStore(): OrderedDataStore?
+	if globalMMRResolved then
+		return globalMMRStore
+	end
+	globalMMRResolved = true
+	if getBackend().Persistent then
+		local ok, store = pcall(function()
+			return DataStoreService:GetOrderedDataStore(GLOBAL_MMR_STORE)
+		end)
+		if ok then
+			globalMMRStore = store
+		end
+	end
+	return globalMMRStore
+end
+
+function PlayerDataManager.SyncGlobalMMR(player: Player)
+	local session = sessions[player]
+	if session == nil or player.UserId <= 0 then
+		return
+	end
+	local best = math.max(session.Data.Ranked.Survivor.MMR, session.Data.Ranked.Killer.MMR)
+	local prev = localBestMMR[player.UserId]
+	if prev ~= nil and prev == best then
+		return
+	end
+	localBestMMR[player.UserId] = best
+	local store = getGlobalMMRStore()
+	if store ~= nil then
+		task.spawn(function()
+			pcall(function()
+				store:SetAsync(tostring(player.UserId), math.floor(best))
+			end)
+		end)
+	end
+end
+
+function PlayerDataManager.GetGlobalTopMMR(limit: number?): { GlobalMMREntry }
+	local maxCount = math.clamp(limit or 3, 1, 10)
+	local now = os.clock()
+	local store = getGlobalMMRStore()
+	if store ~= nil and (now - globalMMRLastFetchAt >= 45 or #globalMMRCache == 0) then
+		globalMMRLastFetchAt = now
+		local ok, pages = pcall(function()
+			return store:GetSortedAsync(false, maxCount)
+		end)
+		if ok and pages ~= nil then
+			local fresh: { GlobalMMREntry } = {}
+			local pageOk, items = pcall(function()
+				return pages:GetCurrentPage()
+			end)
+			if pageOk and type(items) == "table" then
+				for _, entry in items do
+					local uid = tonumber(entry.key)
+					local mmr = tonumber(entry.value)
+					if uid ~= nil and uid > 0 and mmr ~= nil then
+						table.insert(fresh, { UserId = uid, MMR = mmr })
+					end
+				end
+			end
+			if #fresh > 0 then
+				globalMMRCache = fresh
+			end
+		end
+	end
+
+	local mergedByUid: { [number]: number } = {}
+	for _, e in globalMMRCache do
+		mergedByUid[e.UserId] = math.max(mergedByUid[e.UserId] or 0, e.MMR)
+	end
+	for _, plr in Players:GetPlayers() do
+		local s = sessions[plr]
+		if s ~= nil and plr.UserId > 0 then
+			local best = math.max(s.Data.Ranked.Survivor.MMR, s.Data.Ranked.Killer.MMR)
+			mergedByUid[plr.UserId] = math.max(mergedByUid[plr.UserId] or 0, best)
+		end
+	end
+
+	local list: { GlobalMMREntry } = {}
+	for uid, mmr in mergedByUid do
+		table.insert(list, { UserId = uid, MMR = mmr })
+	end
+	table.sort(list, function(a, b)
+		if a.MMR ~= b.MMR then
+			return a.MMR > b.MMR
+		end
+		return a.UserId < b.UserId
+	end)
+	while #list > maxCount do
+		table.remove(list)
+	end
+	return list
 end
 
 --------------------------------------------------------------------------------

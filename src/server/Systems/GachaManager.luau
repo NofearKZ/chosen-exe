@@ -46,12 +46,15 @@ local lastSpinAt: { [Player]: number } = {}
 local stylesByRarity: { [Rarity]: { string } } = {}
 do
 	for styleId, style in GameConfigs.Styles do
-		local list = stylesByRarity[style.Rarity]
-		if list == nil then
-			list = {}
-			stylesByRarity[style.Rarity] = list
+		-- GamePass-exclusive Super skins (e.g. Hyper / Dark Speedster) are never rolled in Gacha.
+		if style.GamePassKey == nil then
+			local list = stylesByRarity[style.Rarity]
+			if list == nil then
+				list = {}
+				stylesByRarity[style.Rarity] = list
+			end
+			table.insert(list, styleId)
 		end
-		table.insert(list, styleId)
 	end
 	for _, list in stylesByRarity do
 		table.sort(list)

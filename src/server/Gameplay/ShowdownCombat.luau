@@ -20,6 +20,8 @@
 ]]
 
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
 
 local GameConfigs = require(ReplicatedStorage.Shared.Configs.GameConfigs)
 local Remotes = require(ReplicatedStorage.Shared.Remotes)
@@ -54,7 +56,21 @@ type Portal = {
 
 local SuperConfig = GameConfigs.Super
 local TICK_SECONDS = 0.2
-local PLAYER_ATTRIBUTES = { "IsSuper", "SuperRings", "SuperMaxRings" }
+local AWAKEN_WINDOW_SECONDS = 5.0
+local TRANSFORM_CURL_SECONDS = 1.75
+local TRANSFORM_REVEAL_SECONDS = 0.65
+local TRANSFORM_LIFT_STUDS = 7.0
+local PLAYER_ATTRIBUTES = {
+	"IsSuper",
+	"SuperHP",
+	"SuperMaxHP",
+	"SuperRings",
+	"SuperMaxRings",
+	"SuperTransforming",
+	"SuperTransformPhase",
+	"AwakenReady",
+	"AwakenDeadline",
+}
 local KILLER_ATTRIBUTES = { "StunnedUntil", "DuelHP", "DuelMaxHP" }
 
 local ShowdownCombat = {}
@@ -69,6 +85,8 @@ type ShowdownFields = {
 	SuperReverted: Signal.Signal<Player>,
 	_context: ShowdownContext,
 	_super: Player?,
+	_pendingChosen: Player?,
+	_awakened: boolean,
 	_superActive: boolean,
 	_rings: number,
 	_maxRings: number,
@@ -138,6 +156,8 @@ function ShowdownCombat.new(context: ShowdownContext): ShowdownCombat
 		SuperReverted = Signal.new(),
 		_context = context,
 		_super = nil,
+		_pendingChosen = nil,
+		_awakened = false,
 		_superActive = false,
 		_rings = 0,
 		_maxRings = 0,
@@ -194,6 +214,8 @@ end
 function ShowdownCombat._publishRings(self: ShowdownCombat)
 	local super = self._super
 	if super ~= nil and super.Parent ~= nil then
+		super:SetAttribute("SuperHP", self._rings)
+		super:SetAttribute("SuperMaxHP", self._maxRings)
 		super:SetAttribute("SuperRings", self._rings)
 		super:SetAttribute("SuperMaxRings", self._maxRings)
 	end
@@ -268,11 +290,8 @@ function ShowdownCombat._changeRings(self: ShowdownCombat, delta: number)
 	end
 end
 
--- Teammates (or the Super) collected map rings.
-function ShowdownCombat.AddSuperRings(self: ShowdownCombat, amount: number)
-	if amount > 0 then
-		self:_changeRings(math.floor(amount) * SuperConfig.SuperRingsPerPickup)
-	end
+-- Super uses pure HP (not rings); map rings stay for normal Survivors.
+function ShowdownCombat.AddSuperRings(_self: ShowdownCombat, _amount: number)
 end
 
 function ShowdownCombat.IsSuper(self: ShowdownCombat, player: Player): boolean
@@ -294,12 +313,14 @@ function ShowdownCombat.GetDuelFractions(self: ShowdownCombat): (number, number)
 	return rings, hp
 end
 
--- The Killer hit the Super: -8 rings (unless Aura Dash invulnerability is active).
+-- The Killer hit the Super: -30 Super HP (unless invulnerable from recent hit or Aura Dash).
 function ShowdownCombat.OnKillerHitSuper(self: ShowdownCombat)
-	if not self._superActive or os.clock() < self._invulnerableUntil then
+	local now = os.clock()
+	if not self._superActive or now < self._invulnerableUntil then
 		return
 	end
-	self:_changeRings(-SuperConfig.RingsLostPerKillerHit)
+	self._invulnerableUntil = now + (SuperConfig.HitInvulnerableSeconds or 0.85)
+	self:_changeRings(-(SuperConfig.KillerHitDamage or 30))
 end
 
 --------------------------------------------------------------------------------
@@ -316,6 +337,10 @@ function ShowdownCombat._hitKiller(self: ShowdownCombat, fromPosition: Vector3, 
 	local stunSeconds = if self._scenario == "Duel" then SuperConfig.DuelHitStunSeconds else SuperConfig.KillerStunSeconds
 	local unstoppableUntil = killer:GetAttribute("UnstoppableUntil")
 	local unstoppable = type(unstoppableUntil) == "number" and serverNow() < unstoppableUntil
+	local isAncient = self._context.KillerId == "AncientX"
+	if isAncient then
+		stunSeconds *= (1 - GameConfigs.Passives.HeavyPresence.StunResistance)
+	end
 	if unstoppable then
 		stunSeconds *= 0.35
 	end
@@ -325,7 +350,13 @@ function ShowdownCombat._hitKiller(self: ShowdownCombat, fromPosition: Vector3, 
 		local away = killerRoot.Position - fromPosition
 		local flat = Vector3.new(away.X, 0, away.Z)
 		local direction = if flat.Magnitude > 0.01 then flat.Unit else Vector3.new(0, 0, 1)
-		local kbSpeed = if unstoppable then SuperConfig.KnockbackSpeed * 0.4 else SuperConfig.KnockbackSpeed
+		local kbSpeed = SuperConfig.KnockbackSpeed
+		if isAncient then
+			kbSpeed *= (1 - GameConfigs.Passives.HeavyPresence.KnockbackResistance)
+		end
+		if unstoppable then
+			kbSpeed *= 0.4
+		end
 		Remotes.Events.ApplyKnockback:FireClient(killer, direction * kbSpeed + Vector3.new(0, 25, 0))
 		for _, recipient in self._context.GetRecipients() do
 			if recipient.Parent ~= nil then
@@ -357,34 +388,96 @@ function ShowdownCombat._useAbility(self: ShowdownCombat, player: Player, abilit
 	end
 	local killer = self._context.Killer
 	local killerRoot = if killer then getRoot(killer) else nil
+	local studioDummy: Model? = nil
+	if killerRoot == nil then -- the dummy exists only in Studio / admin tests
+		local d = workspace:FindFirstChild("StudioTestDummy")
+		if d ~= nil and d:IsA("Model") then
+			local dr = d:FindFirstChild("HumanoidRootPart")
+			if dr ~= nil and dr:IsA("BasePart") then
+				studioDummy = d
+				killerRoot = dr
+			end
+		end
+	end
 	local distance = if killerRoot then (killerRoot.Position - root.Position).Magnitude else math.huge
 
+	local function applyTargetHit(fromPos: Vector3, damage: number)
+		if killer ~= nil then
+			self:_hitKiller(fromPos, damage)
+		elseif studioDummy ~= nil and killerRoot ~= nil and killerRoot.Parent ~= nil then
+			local bHum = studioDummy:FindFirstChildOfClass("Humanoid")
+			if bHum ~= nil then
+				bHum.Health = math.max(0, bHum.Health - damage)
+				local lbl = studioDummy:FindFirstChild("DummyStatusLabel", true)
+				if lbl ~= nil and lbl:IsA("TextLabel") then
+					lbl.Text = string.format("DUMMY BOT  %d / %d HP", math.ceil(bHum.Health), math.ceil(bHum.MaxHealth))
+				end
+			end
+			for _, recipient in self._context.GetRecipients() do
+				if recipient.Parent ~= nil then
+					Remotes.Events.GameVFX:FireClient(recipient, "SuperHit", killerRoot.Position)
+				end
+			end
+		end
+	end
+
 	if ability == "HomingStrike" then
-		-- The client dashes first; the server accepts the hit only when close enough.
+		-- The client dashes at 140 studs/s and fires on impact; a Reliable RemoteEvent can outrun
+		-- client-owned character physics replication by 1-4 ticks, so if the player is within valid
+		-- lock-on range, watch briefly (0.45s) for their replicated root to arrive within HitRange.
 		self._cooldowns[ability] = now + SuperConfig.HomingStrikeCooldownSeconds
 		if distance <= SuperConfig.HomingStrikeHitRange then
-			self:_hitKiller(root.Position, SuperConfig.HomingStrikeDuelDamage)
+			applyTargetHit(root.Position, SuperConfig.HomingStrikeDuelDamage)
+		elseif killerRoot ~= nil and distance <= SuperConfig.HomingStrikeRange + 8 then
+			local deadline = os.clock() + 0.45
+			local conn: RBXScriptConnection? = nil
+			conn = RunService.Heartbeat:Connect(function()
+				if self._finished or not self._running or not self:IsSuper(player) or os.clock() >= deadline then
+					if conn ~= nil then
+						conn:Disconnect()
+					end
+					return
+				end
+				local curRoot = getRoot(player)
+				local curTarget = if killer ~= nil then getRoot(killer) else killerRoot
+				if curRoot == nil or curTarget == nil or curTarget.Parent == nil then
+					if conn ~= nil then
+						conn:Disconnect()
+					end
+					return
+				end
+				if (curTarget.Position - curRoot.Position).Magnitude <= SuperConfig.HomingStrikeHitRange then
+					if conn ~= nil then
+						conn:Disconnect()
+					end
+					applyTargetHit(curRoot.Position, SuperConfig.HomingStrikeDuelDamage)
+				end
+			end)
+			if conn ~= nil then
+				table.insert(self._connections, conn)
+			end
 		end
 	elseif ability == "ChaosBurst" then
 		self._cooldowns[ability] = now + SuperConfig.ChaosBurstCooldownSeconds
 		for _, recipient in self._context.GetRecipients() do
 			if recipient.Parent ~= nil then
-				Remotes.Events.GameVFX:FireClient(recipient, "ChaosBurst", root.Position, { Radius = SuperConfig.ChaosBurstRadius })
+				Remotes.Events.GameVFX:FireClient(recipient, "ChaosBurst", root.Position, {
+					Radius = SuperConfig.ChaosBurstRadius,
+					UserId = player.UserId,
+				})
 			end
 		end
 		if distance <= SuperConfig.ChaosBurstRadius then
-			self:_hitKiller(root.Position, SuperConfig.ChaosBurstDuelDamage)
+			applyTargetHit(root.Position, SuperConfig.ChaosBurstDuelDamage)
 		end
 	elseif ability == "AuraDash" then
-		if self._rings <= SuperConfig.AuraDashRingCost then
-			return
-		end
 		self._cooldowns[ability] = now + SuperConfig.AuraDashCooldownSeconds
-		self._invulnerableUntil = now + SuperConfig.AuraDashInvulnerableSeconds
-		self:_changeRings(-SuperConfig.AuraDashRingCost)
+		self._invulnerableUntil = math.max(self._invulnerableUntil, now + SuperConfig.AuraDashInvulnerableSeconds)
 		for _, recipient in self._context.GetRecipients() do
 			if recipient.Parent ~= nil then
-				Remotes.Events.GameVFX:FireClient(recipient, "AuraDash", root.Position)
+				Remotes.Events.GameVFX:FireClient(recipient, "AuraDash", root.Position, {
+					UserId = player.UserId,
+				})
 			end
 		end
 	end
@@ -476,25 +569,86 @@ end
 -- Lifecycle
 --------------------------------------------------------------------------------
 
--- Transforms the Chosen (if any) and opens the portals.
-function ShowdownCombat.Start(self: ShowdownCombat, chosen: Player?)
-	if self._running or self._finished then
-		return
+-- Executes the 3-beat 7 Rift Shards awakening (called on Chosen pressing [C] or 5s auto-fallback).
+function ShowdownCombat.TriggerAwaken(self: ShowdownCombat, player: Player): boolean
+	if self._finished or not self._running or self._awakened then
+		return false
 	end
-	self._running = true
-	self:_setPortals("Open")
+	local chosen = self._pendingChosen
+	if chosen == nil or player ~= chosen or chosen.Parent == nil or not self._context.Health:IsInPlay(chosen) then
+		return false
+	end
+	self._awakened = true
+	self._pendingChosen = nil
+	chosen:SetAttribute("AwakenReady", nil)
+	chosen:SetAttribute("AwakenDeadline", nil)
 
-	if chosen ~= nil and chosen.Parent ~= nil and self._context.Health:IsInPlay(chosen) then
-		self._context.Health:Revive(chosen)
-		self._super = chosen
-		self._superActive = true
-		-- Set before the swap so CharacterAdded handlers know this is the Super morph.
+	self._context.Health:Revive(chosen)
+	self._super = chosen
+	self._superActive = true
+	self._invulnerableUntil = os.clock() + TRANSFORM_CURL_SECONDS + TRANSFORM_REVEAL_SECONDS + 0.6
+
+	self._maxRings = SuperConfig.MaxHP or 150
+	self._rings = self._maxRings
+	self:_publishRings()
+
+	-- Beat 1 & 2 (0.0 -> 1.75s): Levitate Chosen +7 studs mid-air in SuperCurl while 7 Rift Shards orbit & spiral inward!
+	chosen:SetAttribute("SuperTransforming", true)
+	chosen:SetAttribute("SuperTransformPhase", "Curl")
+
+	local startRoot = getRoot(chosen)
+	local startCF = if startRoot ~= nil then startRoot.CFrame else CFrame.new(0, 12, 0)
+	local flatLook = Vector3.new(startCF.LookVector.X, 0, startCF.LookVector.Z)
+	local uprightLook = if flatLook.Magnitude > 0.05 then flatLook.Unit else Vector3.new(0, 0, -1)
+	local liftTargetCF = CFrame.lookAt(
+		startCF.Position + Vector3.new(0, TRANSFORM_LIFT_STUDS, 0),
+		startCF.Position + Vector3.new(0, TRANSFORM_LIFT_STUDS, 0) + uprightLook
+	)
+
+	if startRoot ~= nil then
+		startRoot.Anchored = true
+		startRoot.AssemblyLinearVelocity = Vector3.zero
+		startRoot.AssemblyAngularVelocity = Vector3.zero
+		TweenService:Create(
+			startRoot,
+			TweenInfo.new(0.85, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+			{ CFrame = liftTargetCF }
+		):Play()
+	end
+
+	for _, recipient in self._context.GetRecipients() do
+		if recipient.Parent ~= nil then
+			Remotes.Events.GameVFX:FireClient(recipient, "SuperTransformStart", startCF.Position, {
+				UserId = chosen.UserId,
+				LiftY = TRANSFORM_LIFT_STUDS,
+				Duration = TRANSFORM_CURL_SECONDS,
+			})
+		end
+	end
+
+	-- Beat 3 (1.75s -> 2.40s): Golden burst peak -> swap into Super Morph mid-air -> heroic SuperReveal pose -> release control!
+	task.spawn(function()
+		task.wait(TRANSFORM_CURL_SECONDS)
+		if not self._running or self._finished or not self._superActive or chosen.Parent == nil then
+			if chosen.Parent ~= nil then
+				chosen:SetAttribute("SuperTransforming", nil)
+				chosen:SetAttribute("SuperTransformPhase", nil)
+				local r = getRoot(chosen)
+				if r ~= nil then
+					r.Anchored = false
+				end
+			end
+			return
+		end
+
+		local curRoot = getRoot(chosen)
+		local burstCF = if curRoot ~= nil then curRoot.CFrame else liftTargetCF
 		chosen:SetAttribute("IsSuper", true)
+		chosen:SetAttribute("SuperTransformPhase", "Reveal")
 
 		local morphName = self._context.GetSuperMorph(chosen)
-		local morph = if morphName then StyleApplier.SwapToMorph(chosen, morphName) else nil
+		local morph = if morphName then StyleApplier.SwapToMorph(chosen, morphName, burstCF) else nil
 		if morph == nil and chosen.Character ~= nil then
-			-- Fallback visual so the phase stays testable without morph assets.
 			local highlight = Instance.new("Highlight")
 			highlight.Name = "SuperAura"
 			highlight.FillColor = Color3.fromRGB(255, 215, 0)
@@ -504,11 +658,101 @@ function ShowdownCombat.Start(self: ShowdownCombat, chosen: Player?)
 			self._highlight = highlight
 		end
 
-		local random = Random.new()
-		self._maxRings = random:NextInteger(SuperConfig.StartRingsMin, SuperConfig.StartRingsMax)
-		self._rings = self._maxRings
+		local newRoot = getRoot(chosen)
+		if newRoot ~= nil then
+			newRoot.CFrame = burstCF
+			newRoot.Anchored = true
+			newRoot.AssemblyLinearVelocity = Vector3.zero
+			newRoot.AssemblyAngularVelocity = Vector3.zero
+		end
 		chosen:SetAttribute("BaseWalkSpeed", SuperConfig.SuperWalkSpeed)
-		self:_publishRings()
+
+		for _, recipient in self._context.GetRecipients() do
+			if recipient.Parent ~= nil then
+				Remotes.Events.GameVFX:FireClient(recipient, "SuperTransform", burstCF.Position, {
+					UserId = chosen.UserId,
+				})
+			end
+		end
+
+		task.wait(TRANSFORM_REVEAL_SECONDS)
+		if chosen.Parent ~= nil then
+			chosen:SetAttribute("SuperTransforming", nil)
+			chosen:SetAttribute("SuperTransformPhase", nil)
+			local finalRoot = getRoot(chosen)
+			if finalRoot ~= nil then
+				finalRoot.Anchored = false
+				finalRoot.AssemblyLinearVelocity = Vector3.zero
+			end
+		end
+		self:Evaluate()
+	end)
+
+	return true
+end
+
+-- While already Super, [C] unleashes Chaos Overdrive (cooldown-only, 0 HP cost: 22-stud radiant shockwave + haste!).
+function ShowdownCombat.TriggerSuperOverdrive(self: ShowdownCombat, player: Player): boolean
+	if not self:IsSuper(player) or self._finished then
+		return false
+	end
+	local now = os.clock()
+	if now < (self._cooldowns["ChaosOverdrive"] or 0) then
+		return false
+	end
+	local root = getRoot(player)
+	if root == nil then
+		return false
+	end
+	self._cooldowns["ChaosOverdrive"] = now + (SuperConfig.OverdriveCooldownSeconds or 16)
+	self._invulnerableUntil = math.max(self._invulnerableUntil, now + 1.0)
+	player:SetAttribute("SpeedBuffUntil", serverNow() + 2.4)
+	player:SetAttribute("SpeedBuffMultiplier", 1.24)
+	for _, recipient in self._context.GetRecipients() do
+		if recipient.Parent ~= nil then
+			Remotes.Events.GameVFX:FireClient(recipient, "HeroAbility", root.Position, {
+				AbilityId = "ChaosOverdrive",
+				Sfx = "ABL_Awaken",
+				Color = Color3.fromRGB(255, 214, 54),
+				Range = 22,
+				UserId = player.UserId,
+			})
+		end
+	end
+	local killer = self._context.Killer
+	local killerRoot = if killer then getRoot(killer) else nil
+	if killerRoot ~= nil and (killerRoot.Position - root.Position).Magnitude <= 22 then
+		self:_hitKiller(root.Position, 22)
+	end
+	return true
+end
+
+-- Opens the portals and arms [C / Awaken] for the Chosen (auto-triggers after 5s if not pressed).
+function ShowdownCombat.Start(self: ShowdownCombat, chosen: Player?)
+	if self._running or self._finished then
+		return
+	end
+	self._running = true
+	self:_setPortals("Open")
+
+	if chosen ~= nil and chosen.Parent ~= nil and self._context.Health:IsInPlay(chosen) then
+		self._pendingChosen = chosen
+		self._awakened = false
+		chosen:SetAttribute("AwakenReady", true)
+		chosen:SetAttribute("AwakenDeadline", serverNow() + AWAKEN_WINDOW_SECONDS)
+		local r = getRoot(chosen)
+		if r ~= nil then
+			Remotes.Events.GameVFX:FireClient(chosen, "AwakenReady", r.Position, {
+				UserId = chosen.UserId,
+				Duration = AWAKEN_WINDOW_SECONDS,
+			})
+		end
+		-- Safety net: auto-trigger awakening after 5.0s if the Chosen doesn't press [C] manually.
+		task.delay(AWAKEN_WINDOW_SECONDS, function()
+			if self._running and not self._finished and not self._awakened and self._pendingChosen == chosen then
+				self:TriggerAwaken(chosen)
+			end
+		end)
 	end
 
 	table.insert(
@@ -523,18 +767,12 @@ function ShowdownCombat.Start(self: ShowdownCombat, chosen: Player?)
 	self:Evaluate()
 
 	task.spawn(function()
-		local drainAccumulator = 0
 		while self._running do
 			task.wait(TICK_SECONDS)
 			if not self._running then
 				break
 			end
 			self:_checkPortals()
-			drainAccumulator += TICK_SECONDS
-			if drainAccumulator >= 1 then
-				drainAccumulator -= 1
-				self:_changeRings(-SuperConfig.RingDrainPerSecond)
-			end
 		end
 	end)
 end
@@ -553,8 +791,12 @@ function ShowdownCombat.Destroy(self: ShowdownCombat)
 		highlight:Destroy()
 		self._highlight = nil
 	end
-	local super = self._super
+	local super = self._super or self._pendingChosen
 	if super ~= nil and super.Parent ~= nil then
+		local r = getRoot(super)
+		if r ~= nil then
+			r.Anchored = false
+		end
 		for _, name in PLAYER_ATTRIBUTES do
 			super:SetAttribute(name, nil)
 		end

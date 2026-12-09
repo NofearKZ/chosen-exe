@@ -15,8 +15,10 @@
 	Matchmaker.MatchInfoLoaded (reserved match server).
 ]]
 
+local HttpService = game:GetService("HttpService")
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
 
 local GameConfigs = require(ReplicatedStorage.Shared.Configs.GameConfigs)
 local WorldMoods = require(ReplicatedStorage.Shared.Configs.WorldMoods)
@@ -26,6 +28,7 @@ local ImpactTracker = require(script.Parent.ImpactTracker)
 local Matchmaker = require(script.Parent.Matchmaker)
 local PlayerDataManager = require(script.Parent.PlayerDataManager)
 local DailyQuestsManager = require(script.Parent.Parent.Systems.DailyQuestsManager)
+local AdminAccess = require(script.Parent.Parent.Systems.AdminAccess)
 
 local Gameplay = script.Parent.Parent.Gameplay
 local AbilityManager = require(Gameplay.AbilityManager)
@@ -54,7 +57,13 @@ type ActiveMatch = {
 	OnKillerAttack: (Player) -> (),
 	OnPing: (Player, unknown, unknown) -> (),
 	OnClassAbility: (Player) -> (),
+	OnHeroAbility: (Player, unknown) -> (),
 	OnKillerAbility: (Player, unknown) -> (),
+	OnPassiveAction: (Player, unknown) -> (),
+	AbortForStudio: () -> (),
+	AdminAbort: (keepPlayers: boolean) -> (),
+	StudioSpawnDummy: (Player) -> (),
+	StudioTriggerSuper: (Player) -> (),
 }
 
 local HealthConfig = GameConfigs.Health
@@ -64,6 +73,8 @@ local MATCH_ATTRIBUTES = {
 	"MatchId",
 	"MatchRole",
 	"HeroId",
+	"StyleId",
+	"StyleRarity",
 	"KillerId",
 	"SurvivorClass",
 	"BaseWalkSpeed",
@@ -167,7 +178,8 @@ local function runMatch(info: MatchInfo)
 	if killer ~= nil then
 		table.insert(participants, 1, killer)
 	end
-	if #survivors == 0 then
+	local testMatch = RunService:IsStudio() or info.AdminTest == true
+	if #survivors == 0 and not (testMatch and killer ~= nil) then
 		warn(`[GameManager] match {info.MatchId}: no survivors arrived, cancelling`)
 		busy = false
 		Matchmaker.ReturnToLobby(participants)
@@ -180,6 +192,8 @@ local function runMatch(info: MatchInfo)
 	local extraState: { [string]: any } = {}
 	local connections: { RBXScriptConnection } = {}
 	local expectRespawn: { [Player]: boolean } = {}
+	-- Admin restart: the next match starts on this server, so nobody is sent to the lobby.
+	local keepPlayers = false
 
 	local function getRecipients(): { Player }
 		local list: { Player } = {}
@@ -241,16 +255,27 @@ local function runMatch(info: MatchInfo)
 		draft:Destroy()
 		killerId = result.KillerId
 		for _, survivor in survivors do
-			local heroId = result.SurvivorHeroes[survivor] or "Speedster"
-			heroOf[survivor] = heroId
-			styleOf[survivor] = StyleApplier.GetDefaultStyleForHero(heroId) or "Speedster_Default"
+			local styleId = result.SurvivorStyles[survivor] or "Speedster_Default"
+			if GameConfigs.Styles[styleId] == nil then
+				styleId = "Speedster_Default"
+			end
+			styleOf[survivor] = styleId
+			heroOf[survivor] = GameConfigs.Styles[styleId].Hero
 		end
 	else
-		local killerIds = sortedKeys(GameConfigs.Killers)
-		killerId = killerIds[Random.new():NextInteger(1, #killerIds)]
+		local studioKillerAttr = if RunService:IsStudio() then workspace:GetAttribute("StudioTestKiller") else nil
+		if info.AdminKillerId ~= nil and GameConfigs.Killers[info.AdminKillerId] ~= nil then
+			killerId = info.AdminKillerId
+		elseif type(studioKillerAttr) == "string" and GameConfigs.Killers[studioKillerAttr] ~= nil then
+			killerId = studioKillerAttr
+		else
+			local killerIds = sortedKeys(GameConfigs.Killers)
+			killerId = killerIds[Random.new():NextInteger(1, #killerIds)]
+		end
 		for _, survivor in survivors do
 			PlayerDataManager.WaitForProfile(survivor, 10)
-			local styleId = PlayerDataManager.GetEquippedStyle(survivor) or GameConfigs.Data.StarterStyles[1]
+			local forced = if info.AdminStyles ~= nil then info.AdminStyles[tostring(survivor.UserId)] else nil
+			local styleId = forced or PlayerDataManager.GetEquippedStyle(survivor) or GameConfigs.Data.StarterStyles[1]
 			if GameConfigs.Styles[styleId] == nil then
 				styleId = "Speedster_Default"
 			end
@@ -337,9 +362,11 @@ local function runMatch(info: MatchInfo)
 		Killer = killer,
 		KillerId = killerId,
 		Survivors = survivors,
+		HeroOf = heroOf,
 		ClassOf = classOf,
 		Health = health,
 		Altars = altars,
+		Rings = rings,
 		GetRecipients = getRecipients,
 		IsSuper = function(player: Player): boolean
 			local currentShowdown = showdown
@@ -350,6 +377,22 @@ local function runMatch(info: MatchInfo)
 		end,
 		AurasEnabled = function(): boolean
 			return events:GetModifier("AuraRevealEnabled", 1) ~= 0
+		end,
+		OnPursuitHit = function(target: Player): boolean
+			local currentShowdown = showdown
+			if currentShowdown ~= nil and currentShowdown:IsSuper(target) then
+				currentShowdown:OnKillerHitSuper()
+				return true
+			end
+			return health:ApplyHit(target, killer) ~= nil
+		end,
+		TriggerAwaken = function(player: Player): boolean
+			local currentShowdown = showdown
+			return currentShowdown ~= nil and currentShowdown:TriggerAwaken(player)
+		end,
+		TriggerSuperOverdrive = function(player: Player): boolean
+			local currentShowdown = showdown
+			return currentShowdown ~= nil and currentShowdown:TriggerSuperOverdrive(player)
 		end,
 	})
 
@@ -367,21 +410,19 @@ local function runMatch(info: MatchInfo)
 		spawnOf[killer] = killerSpawns[1]
 	end
 
-	local function accessoriesFor(player: Player): { string }
-		if player == killer then
-			return StyleApplier.GetKillerAccessories(killerId)
-		end
-		return StyleApplier.GetStyleAccessories(styleOf[player] or "")
-	end
-
 	local function prepareCharacter(player: Player, cframe: CFrame?)
 		if player == killer then
 			local killerCfg = GameConfigs.Killers[killerId]
 			local morphName = if killerCfg then killerCfg.Morph else ""
 			if morphName ~= "" then
 				expectRespawn[player] = true
+				local before = player.Character
 				local morphed = StyleApplier.SwapToKillerMorph(player, morphName, cframe)
 				if morphed ~= nil then
+					if morphed == before then
+						-- Mesh skin on the same character: no respawn will follow.
+						expectRespawn[player] = nil
+					end
 					return
 				end
 				expectRespawn[player] = nil
@@ -391,8 +432,8 @@ local function runMatch(info: MatchInfo)
 		if character == nil then
 			return
 		end
+		-- Style accessories are disabled: characters keep clean avatar + Match Movement Light Trails!
 		StyleApplier.RemoveMatchAccessories(character)
-		StyleApplier.ApplyAccessories(character, accessoriesFor(player))
 		if cframe ~= nil then
 			character:PivotTo(cframe)
 		end
@@ -415,7 +456,11 @@ local function runMatch(info: MatchInfo)
 			player:SetAttribute("KillerId", killerId)
 			player:SetAttribute("BaseWalkSpeed", GameConfigs.Killers[killerId].BaseWalkSpeed)
 		else
+			local sId = styleOf[player] or "Speedster_Default"
+			local sDef = GameConfigs.Styles[sId]
 			player:SetAttribute("HeroId", heroOf[player])
+			player:SetAttribute("StyleId", sId)
+			player:SetAttribute("StyleRarity", if sDef then sDef.Rarity else "Common")
 			player:SetAttribute("SurvivorClass", classOf[player])
 			player:SetAttribute("BaseWalkSpeed", GameConfigs.Movement.SurvivorWalkSpeed)
 		end
@@ -466,7 +511,8 @@ local function runMatch(info: MatchInfo)
 			endMatch("KillerLeft", "Survivors")
 			return
 		end
-		if health:CountInPlay() == 0 then
+		-- Allow solo Killer Studio testing (#survivors == 0) without immediately ending the match!
+		if #survivors > 0 and health:CountInPlay() == 0 then
 			local escaped, eliminated = 0, 0
 			for _, survivor in survivors do
 				local survivorState = health:GetState(survivor)
@@ -504,21 +550,38 @@ local function runMatch(info: MatchInfo)
 		events:Destroy()
 		timer:Destroy()
 		workspace:SetAttribute(WorldMoods.CorruptionAttribute, 0)
+		local oldDummy = workspace:FindFirstChild("StudioTestDummy")
+		if oldDummy ~= nil then
+			oldDummy:Destroy()
+		end
 
+		local returning: { Player } = {}
 		for _, player in participants do
 			if player.Parent ~= nil then
 				clearMatchAttributes(player)
-				if not Matchmaker.IsMatchServer() then
-					-- Studio test mode: back to the lobby spawn with the normal avatar.
+				-- Studio test mode, admin restarts and admins after an admin test stay here
+				-- (back to the spawn with the normal avatar); everyone else goes to the lobby.
+				local stays = keepPlayers
+					or not Matchmaker.IsMatchServer()
+					or (info.AdminTest == true and AdminAccess.IsAdmin(player))
+				if stays then
 					pcall(function()
 						player:LoadCharacter()
 					end)
+				end
+				if not keepPlayers and not (stays and Matchmaker.IsMatchServer()) then
+					table.insert(returning, player)
 				end
 			end
 		end
 
 		busy = false
-		Matchmaker.ReturnToLobby(participants)
+		if info.AdminTest == true and not keepPlayers then
+			Matchmaker.SetAutoQueueHeld(false)
+		end
+		if #returning > 0 then
+			Matchmaker.ReturnToLobby(returning)
+		end
 	end
 
 	endMatch = function(reason: EndReason, verdict: Verdict)
@@ -582,6 +645,7 @@ local function runMatch(info: MatchInfo)
 					local result =
 						PlayerDataManager.ApplyRankedResult(player, role, outcome, base, impact:GetMMRModifier(player))
 					if result ~= nil then
+						PlayerDataManager.SyncGlobalMMR(player)
 						rankChange = {
 							OldMMR = result.OldMMR,
 							NewMMR = result.NewMMR,
@@ -592,8 +656,9 @@ local function runMatch(info: MatchInfo)
 				end
 
 				local impactScore = impact:GetScore(player)
-				local masteryPoints =
-					math.floor(impactScore * GameConfigs.Impact.MasteryPointsPerImpactPoint)
+				local masteryPoints = if info.AdminTest == true
+					then 0
+					else math.floor(impactScore * GameConfigs.Impact.MasteryPointsPerImpactPoint)
 				local masteryLuckySpins = 0
 				if masteryPoints > 0 then
 					if role == "Killer" then
@@ -615,8 +680,8 @@ local function runMatch(info: MatchInfo)
 					economy.MaxImpactBonusCoins,
 					math.max(0, math.floor(impactScore * economy.CoinsPerImpactPoint))
 				)
-				local coinsEarned = baseCoins + impactCoins
-				local spinsEarned = if outcome == "Win" then economy.MatchNormalSpinOnWin else 0
+				local coinsEarned = if info.AdminTest == true then 0 else baseCoins + impactCoins
+				local spinsEarned = if outcome == "Win" and info.AdminTest ~= true then economy.MatchNormalSpinOnWin else 0
 				if coinsEarned > 0 then
 					PlayerDataManager.AddCoins(player, coinsEarned)
 				end
@@ -624,8 +689,10 @@ local function runMatch(info: MatchInfo)
 					PlayerDataManager.AddSpins(player, spinsEarned, false)
 				end
 
-				DailyQuestsManager.RecordMetric(player, "MatchPlayed", 1)
-				if outcome == "Win" then
+				if info.AdminTest ~= true then
+					DailyQuestsManager.RecordMetric(player, "MatchPlayed", 1)
+				end
+				if outcome == "Win" and info.AdminTest ~= true then
 					DailyQuestsManager.RecordMetric(player, "MatchWin", 1)
 				end
 
@@ -855,12 +922,6 @@ local function runMatch(info: MatchInfo)
 
 		newShowdown:Start(current)
 		local superPlayer = newShowdown:GetSuper()
-		if superPlayer ~= nil then
-			local superRoot = getRoot(superPlayer)
-			if superRoot ~= nil then
-				broadcastVFX("SuperTransform", superRoot.Position)
-			end
-		end
 		local superStyleId = if superPlayer ~= nil then (styleOf[superPlayer] or "") else ""
 		local superStyle = if superStyleId ~= "" then GameConfigs.Styles[superStyleId] else nil
 		local superHeroId = if superPlayer ~= nil
@@ -898,8 +959,12 @@ local function runMatch(info: MatchInfo)
 		abilities:OnKillerAttack()
 		broadcastVFX("KillerSwing", root.Position + root.CFrame.LookVector * 3)
 
-		local look = horizontal(root.CFrame.LookVector).Unit
+		local rawLook = horizontal(root.CFrame.LookVector)
+		local look = if rawLook.Magnitude > 0.01 then rawLook.Unit else Vector3.new(0, 0, -1)
 		local cosLimit = math.cos(math.rad(HealthConfig.KillerAttackAngleDegrees))
+		local attackRange = if killerId == "Mimic" and abilities:GetMimicForm() == "TrueForm"
+			then GameConfigs.Passives.MimicForm.BeastAttackRange
+			else HealthConfig.KillerAttackRange
 		local currentShowdown = showdown
 		local target: Player? = nil
 		local targetDistance = math.huge
@@ -912,10 +977,10 @@ local function runMatch(info: MatchInfo)
 					local offset = survivorRoot.Position - root.Position
 					local flat = horizontal(offset)
 					local distance = flat.Magnitude
-					local inFront = distance < 0.5 or look:Dot(flat.Unit) >= cosLimit
+					local inFront = distance < 0.75 or look:Dot(flat.Unit) >= cosLimit
 					if
-						distance <= HealthConfig.KillerAttackRange
-						and math.abs(offset.Y) <= 6
+						distance <= attackRange
+						and math.abs(offset.Y) <= 7.5
 						and inFront
 						and distance < targetDistance
 					then
@@ -927,12 +992,49 @@ local function runMatch(info: MatchInfo)
 		end
 
 		if target == nil then
+			-- Studio / admin solo Killer test: allow hitting the interactive StudioTestDummy target bot!
+			if testMatch then
+				local dummy = workspace:FindFirstChild("StudioTestDummy")
+				local dRoot = if dummy then dummy:FindFirstChild("HumanoidRootPart") else nil
+				local dHum = if dummy then dummy:FindFirstChildOfClass("Humanoid") else nil
+				if dummy ~= nil and dRoot ~= nil and dRoot:IsA("BasePart") and dHum ~= nil then
+					local offset = dRoot.Position - root.Position
+					local flat = horizontal(offset)
+					local dist = flat.Magnitude
+					local inFront = dist < 0.75 or look:Dot(flat.Unit) >= cosLimit
+					if dist <= HealthConfig.KillerAttackRange and math.abs(offset.Y) <= 7.5 and inFront then
+						local hp = math.max(0, dHum.Health - 30)
+						dHum.Health = hp
+						local pushDir = if dist > 0.1 then flat.Unit else look
+						dRoot.AssemblyLinearVelocity = pushDir * 44 + Vector3.new(0, 14, 0)
+						local lbl = dummy:FindFirstChild("DummyStatusLabel", true)
+						if lbl ~= nil and lbl:IsA("TextLabel") then
+							lbl.Text = if hp > 0 then `DUMMY BOT  {math.ceil(hp)} / {math.ceil(dHum.MaxHealth)} HP` else "DUMMY DOWN! (Resetting...)"
+						end
+						broadcastVFX(if hp > 0 then "RingHit" else "Down", dRoot.Position)
+						if hp <= 0 then
+							task.delay(1.8, function()
+								if dHum.Parent ~= nil then
+									dHum.Health = dHum.MaxHealth
+									if lbl ~= nil and lbl:IsA("TextLabel") then
+										lbl.Text = `DUMMY BOT  {math.ceil(dHum.MaxHealth)} / {math.ceil(dHum.MaxHealth)} HP`
+									end
+								end
+							end)
+						end
+					end
+				end
+			end
 			return
 		end
 		if currentShowdown ~= nil and currentShowdown:IsSuper(target) then
 			currentShowdown:OnKillerHitSuper()
+			abilities:OnKillerHitLanded()
 		else
-			health:Hit(target, player)
+			local hitRes = health:ApplyHit(target, player)
+			if hitRes ~= nil then
+				abilities:OnKillerHitLanded()
+			end
 		end
 	end
 
@@ -968,16 +1070,115 @@ local function runMatch(info: MatchInfo)
 		end
 	end
 
+	local function spawnStudioDummy(requester: Player)
+		if not testMatch and not AdminAccess.IsAdmin(requester) then
+			return
+		end
+		local existing = workspace:FindFirstChild("StudioTestDummy")
+		if existing ~= nil then
+			existing:Destroy()
+		end
+		local reqRoot = getRoot(requester)
+		local spawnPos = if reqRoot ~= nil
+			then reqRoot.Position + horizontal(reqRoot.CFrame.LookVector).Unit * 14 + Vector3.new(0, 2, 0)
+			else Vector3.new(0, 16, 0)
+
+		local ok, bot = pcall(function()
+			return Players:CreateHumanoidModelFromDescription(Instance.new("HumanoidDescription"), Enum.HumanoidRigType.R15)
+		end)
+		if not ok or bot == nil then
+			return
+		end
+		bot.Name = "StudioTestDummy"
+		local bHum = bot:FindFirstChildOfClass("Humanoid")
+		if bHum ~= nil then
+			bHum.MaxHealth = 150
+			bHum.Health = 150
+			bHum.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+		end
+		local head = bot:FindFirstChild("Head")
+		if head ~= nil and head:IsA("BasePart") then
+			local bb = Instance.new("BillboardGui")
+			bb.Size = UDim2.fromOffset(220, 34)
+			bb.StudsOffsetWorldSpace = Vector3.new(0, 2.8, 0)
+			bb.AlwaysOnTop = true
+			bb.Parent = head
+			local lbl = Instance.new("TextLabel")
+			lbl.Name = "DummyStatusLabel"
+			lbl.Size = UDim2.fromScale(1, 1)
+			lbl.BackgroundColor3 = Color3.fromRGB(16, 18, 28)
+			lbl.BackgroundTransparency = 0.25
+			lbl.Font = Enum.Font.Code
+			lbl.TextSize = 14
+			lbl.TextColor3 = Color3.fromRGB(255, 224, 92)
+			lbl.Text = "DUMMY BOT  150 / 150 HP"
+			lbl.Parent = bb
+		end
+		bot:PivotTo(CFrame.new(spawnPos))
+		bot.Parent = workspace
+	end
+
 	activeMatch = {
 		Info = info,
 		OnKillerAttack = onKillerAttack,
 		OnPing = onPing,
 		OnClassAbility = function(player: Player)
-			abilities:UseSurvivorAbility(player)
+			abilities:UseHeroAbility(player, "F")
+		end,
+		OnHeroAbility = function(player: Player, slot: unknown)
+			if slot == "Q" or slot == "E" or slot == "F" or slot == "C" then
+				abilities:UseHeroAbility(player, slot)
+			end
 		end,
 		OnKillerAbility = function(player: Player, slot: unknown)
 			if slot == "Primary" or slot == "Secondary" then
 				abilities:UseKillerAbility(player, slot)
+			end
+		end,
+		OnPassiveAction = function(player: Player, action: unknown)
+			if action == "SpinJump" or action == "RingBoostStart" or action == "RingBoostStop" then
+				abilities:UsePassiveAction(player, action)
+			end
+		end,
+		AbortForStudio = function()
+			if not RunService:IsStudio() or ended then
+				return
+			end
+			ended = true
+			state = "Ended"
+			timer:Stop()
+			altars:Stop()
+			cleanup()
+		end,
+		-- Admin: stop now (or let the results screen finish). keep = an admin restart follows,
+		-- so nobody leaves the arena; otherwise it ends like a normal match.
+		AdminAbort = function(keep: boolean)
+			if keep then
+				keepPlayers = true
+			end
+			if ended then
+				return -- the results delay calls cleanup soon
+			end
+			ended = true
+			state = "Ended"
+			timer:Stop()
+			altars:Stop()
+			cleanup()
+		end,
+		StudioSpawnDummy = spawnStudioDummy,
+		StudioTriggerSuper = function(requester: Player)
+			if ended or not (RunService:IsStudio() or AdminAccess.IsAdmin(requester)) then
+				return
+			end
+			if state == "InProgress" and table.find(survivors, requester) ~= nil then
+				emeraldsRestored = GameConfigs.Match.EmeraldsRequired
+				startShowdown()
+				task.defer(function()
+					local currentShowdown = showdown
+					if currentShowdown ~= nil then
+						currentShowdown:TriggerAwaken(requester)
+					end
+				end)
 			end
 		end,
 	}
@@ -1053,6 +1254,142 @@ local function onMatch(info: MatchInfo)
 	end
 end
 
+--------------------------------------------------------------------------------
+-- Arena admin panel: restart as any Killer / survivor style (no rewards)
+--------------------------------------------------------------------------------
+
+local adminRestarting = false
+local adminLastAction: { [Player]: number } = {}
+
+local function adminRestart(admin: Player, role: Role, pickId: string)
+	if adminRestarting then
+		Remotes.Events.Notify:FireClient(admin, "AdminBusy")
+		return
+	end
+	adminRestarting = true
+
+	-- Keep the other players' current roles and styles where possible.
+	local match = activeMatch
+	local currentKiller: Player? = nil
+	local currentKillerId: string? = nil
+	if match ~= nil and match.Info.KillerUserId ~= 0 then
+		currentKiller = Players:GetPlayerByUserId(match.Info.KillerUserId)
+		local attr = if currentKiller then currentKiller:GetAttribute("KillerId") else nil
+		currentKillerId = if type(attr) == "string" then attr else nil
+	end
+	local styles: { [string]: string } = {}
+	for _, player in Players:GetPlayers() do
+		local styleId = player:GetAttribute("StyleId")
+		if type(styleId) == "string" and GameConfigs.Styles[styleId] ~= nil then
+			styles[tostring(player.UserId)] = styleId
+		end
+	end
+
+	Matchmaker.SetAutoQueueHeld(true)
+	for _, player in Players:GetPlayers() do
+		Matchmaker.LeaveQueue(player)
+	end
+	if match ~= nil then
+		match.AdminAbort(true)
+	end
+	local deadline = os.clock() + GameConfigs.Admin.RestartWaitSeconds
+	while busy and os.clock() < deadline do
+		task.wait(0.25)
+	end
+	if busy or admin.Parent == nil then
+		adminRestarting = false
+		if admin.Parent ~= nil then
+			Remotes.Events.Notify:FireClient(admin, "AdminBusy")
+		end
+		return
+	end
+	task.wait(0.75) -- let the respawned characters settle
+
+	local others: { Player } = {}
+	for _, player in Players:GetPlayers() do
+		if player ~= admin then
+			table.insert(others, player)
+		end
+	end
+
+	local killerPlayer: Player? = nil
+	local killerId: string? = nil
+	local survivorIds: { number } = {}
+	if role == "Killer" then
+		killerPlayer = admin
+		killerId = pickId
+		for _, player in others do
+			table.insert(survivorIds, player.UserId)
+		end
+	else
+		styles[tostring(admin.UserId)] = pickId
+		if currentKiller ~= nil and currentKiller ~= admin and currentKiller.Parent ~= nil then
+			killerPlayer = currentKiller
+			killerId = currentKillerId
+		elseif #others > 0 then
+			killerPlayer = others[1]
+		end
+		table.insert(survivorIds, admin.UserId)
+		for _, player in others do
+			if player ~= killerPlayer then
+				table.insert(survivorIds, player.UserId)
+			end
+		end
+	end
+
+	local info: MatchInfo = {
+		MatchId = `ADMIN-{string.sub(HttpService:GenerateGUID(false), 1, 8)}`,
+		Mode = "Casual",
+		IsRanked = false,
+		KillerUserId = if killerPlayer then killerPlayer.UserId else 0,
+		SurvivorUserIds = survivorIds,
+		CreatedAt = os.time(),
+		AdminTest = true,
+		AdminKillerId = killerId,
+		AdminStyles = styles,
+	}
+	print(`[GameManager] admin {admin.Name} restarts the arena as {role} ({pickId})`)
+	adminRestarting = false
+	onMatch(info)
+end
+
+local function onAdminAction(player: Player, action: unknown, payload: unknown)
+	if not Matchmaker.IsArenaPlace() or not AdminAccess.IsAdmin(player) then
+		return
+	end
+	local now = os.clock()
+	if now - (adminLastAction[player] or 0) < GameConfigs.Admin.ActionCooldownSeconds then
+		return
+	end
+	adminLastAction[player] = now
+
+	local match = activeMatch
+	if action == "Restart" and type(payload) == "table" then
+		local data = payload :: { [string]: any }
+		local id = data.Id
+		if type(id) ~= "string" then
+			return
+		end
+		if data.Role == "Killer" and GameConfigs.Killers[id] ~= nil then
+			task.spawn(adminRestart, player, "Killer", id)
+		elseif data.Role == "Survivor" and GameConfigs.Styles[id] ~= nil then
+			task.spawn(adminRestart, player, "Survivor", id)
+		end
+	elseif action == "SpawnDummy" then
+		if match ~= nil then
+			match.StudioSpawnDummy(player)
+		end
+	elseif action == "TriggerSuper" then
+		if match ~= nil then
+			match.StudioTriggerSuper(player)
+		end
+	elseif action == "EndMatch" then
+		if match ~= nil then
+			match.AdminAbort(false)
+		end
+	end
+end
+
 function GameManager.IsBusy(): boolean
 	return busy
 end
@@ -1065,6 +1402,11 @@ function GameManager.Start()
 
 	Matchmaker.LocalMatchStarted:Connect(onMatch)
 	Matchmaker.MatchInfoLoaded:Connect(onMatch)
+
+	Remotes.Events.AdminAction.OnServerEvent:Connect(onAdminAction)
+	Players.PlayerRemoving:Connect(function(player: Player)
+		adminLastAction[player] = nil
+	end)
 
 	Remotes.Events.KillerAttack.OnServerEvent:Connect(function(player: Player)
 		local match = activeMatch
@@ -1087,10 +1429,57 @@ function GameManager.Start()
 		end
 	end)
 
+	Remotes.Events.HeroAbility.OnServerEvent:Connect(function(player: Player, slot: unknown)
+		local match = activeMatch
+		if match ~= nil then
+			match.OnHeroAbility(player, slot)
+		end
+	end)
+
 	Remotes.Events.KillerAbility.OnServerEvent:Connect(function(player: Player, slot: unknown)
 		local match = activeMatch
 		if match ~= nil then
 			match.OnKillerAbility(player, slot)
+		end
+	end)
+
+	Remotes.Events.PassiveAction.OnServerEvent:Connect(function(player: Player, action: unknown)
+		local match = activeMatch
+		if match ~= nil then
+			match.OnPassiveAction(player, action)
+		end
+	end)
+
+	-- Studio-only solo dev testing actions (strictly ignored on live Roblox servers!)
+	Remotes.Events.StudioDevAction.OnServerEvent:Connect(function(player: Player, action: unknown, payload: unknown)
+		if not RunService:IsStudio() then
+			return
+		end
+		local match = activeMatch
+		if action == "SwitchRole" and type(payload) == "table" then
+			local data = payload :: { [string]: any }
+			local wantRole = if data.Role == "Killer" then "Killer" else "Survivor"
+			workspace:SetAttribute("StudioTestRole", wantRole)
+			if type(data.KillerId) == "string" and GameConfigs.Killers[data.KillerId] ~= nil then
+				workspace:SetAttribute("StudioTestKiller", data.KillerId)
+			end
+			if match ~= nil then
+				match.AbortForStudio()
+			end
+			task.delay(0.3, function()
+				if player.Parent ~= nil then
+					Matchmaker.SelectRole(player, wantRole :: any)
+					Matchmaker.JoinQueue(player, "Casual")
+				end
+			end)
+		elseif action == "SpawnDummy" then
+			if match ~= nil then
+				match.StudioSpawnDummy(player)
+			end
+		elseif action == "TriggerSuper" then
+			if match ~= nil then
+				match.StudioTriggerSuper(player)
+			end
 		end
 	end)
 end

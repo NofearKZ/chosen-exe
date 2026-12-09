@@ -20,11 +20,13 @@ local ORDER = {
 	"LobbyController",
 	"AudioVFXController",
 	"WorldAnimator",
+	"LobbyWorldController",
 	"PropAnimator",
 	"CameraFeelController",
 	"SpectatorController",
 	"AnimationController",
 	"TouchControlsController",
+	"AdminPanelController",
 }
 
 for _, name in ORDER do

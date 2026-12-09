@@ -53,6 +53,7 @@ UI.Font = Enum.Font.GothamBold
 UI.FontBlack = Enum.Font.GothamBlack
 UI.FontRegular = Enum.Font.Gotham
 UI.FontMono = Enum.Font.Code
+UI.FontArcade = Enum.Font.Arcade -- pixel OSD font (menu TV, lobby OSD)
 
 -- Sets properties (Parent last) and returns the same instance, keeping its type.
 function UI.apply<T>(instance: T, props: Props): T
@@ -514,6 +515,107 @@ function UI.flash(gui: ScreenGui, text: string, color: Color3, seconds: number, 
 				holder:Destroy()
 			end
 		end)
+	end)
+end
+
+--[[
+	UI.osdify(root): turns a finished panel into the lobby "screen inside a screen"
+	look: black glass, thin outlines, Arcade text, square corners. A coloured button
+	keeps its meaning as outline + text colour. Re-applies when code later changes a
+	button's colours (toggles, selected slots), so state colours keep working.
+]]
+local OSD_INK = Color3.fromRGB(240, 240, 245)
+local BLACK = Color3.new(0, 0, 0)
+
+local function luminance(c: Color3): number
+	return 0.2126 * c.R + 0.7152 * c.G + 0.0722 * c.B
+end
+
+local function osdStroke(g: GuiObject): UIStroke
+	local s = g:FindFirstChild("OsdStroke")
+	if s ~= nil and s:IsA("UIStroke") then
+		return s
+	end
+	for _, c in g:GetChildren() do
+		if c:IsA("UIStroke") then
+			c.Enabled = false
+		end
+	end
+	local stroke = Instance.new("UIStroke")
+	stroke.Name = "OsdStroke"
+	stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	stroke.Thickness = 1.5
+	stroke.Parent = g
+	return stroke
+end
+
+local function paintButton(b: TextButton)
+	local c = b.BackgroundColor3
+	if c == BLACK and b:GetAttribute("OsdPainted") == true then
+		return
+	end
+	if b.BackgroundTransparency >= 0.95 then
+		return
+	end
+	local bright = luminance(c) > 0.2
+	local stroke = osdStroke(b)
+	stroke.Color = if bright then c else OSD_INK
+	stroke.Transparency = if bright then 0.05 else 0.55
+	b:SetAttribute("OsdAccent", if bright then c:Lerp(Color3.new(1, 1, 1), 0.3) else OSD_INK)
+	b:SetAttribute("OsdPainted", true)
+	b.TextColor3 = b:GetAttribute("OsdAccent") :: Color3
+	b.BackgroundTransparency = if bright then 0.2 else 0.45
+	b.BackgroundColor3 = BLACK
+end
+
+local function osdifyOne(d: Instance)
+	if d:IsA("TextLabel") or d:IsA("TextButton") then
+		d.Font = Enum.Font.Arcade
+		if d.TextSize < 13 then
+			d.TextSize = 13
+		end
+	end
+	if d:IsA("TextButton") then
+		paintButton(d)
+		d:GetPropertyChangedSignal("BackgroundColor3"):Connect(function()
+			paintButton(d)
+		end)
+		d:GetPropertyChangedSignal("TextColor3"):Connect(function()
+			-- Dark text was meant for a bright fill that is now black glass.
+			local accent = d:GetAttribute("OsdAccent")
+			if luminance(d.TextColor3) < 0.25 and typeof(accent) == "Color3" then
+				d.TextColor3 = accent
+			end
+		end)
+	elseif d:IsA("ScrollingFrame") then
+		d.ScrollBarImageColor3 = OSD_INK
+		if d.BackgroundTransparency < 0.95 then
+			d.BackgroundColor3 = BLACK
+			d.BackgroundTransparency = math.max(d.BackgroundTransparency, 0.6)
+		end
+	elseif d:IsA("Frame") then
+		if d.BackgroundTransparency < 0.95 and luminance(d.BackgroundColor3) < 0.3 then
+			d.BackgroundColor3 = BLACK
+			d.BackgroundTransparency = math.max(d.BackgroundTransparency, 0.4)
+			local stroke = d:FindFirstChildOfClass("UIStroke")
+			if stroke ~= nil then
+				stroke.Color = OSD_INK
+				stroke.Transparency = math.max(stroke.Transparency, 0.7)
+			end
+		end
+	elseif d:IsA("UICorner") then
+		d.CornerRadius = UDim.new(0, 0)
+	elseif d:IsA("UIGradient") then
+		d.Enabled = false
+	end
+end
+
+function UI.osdify(root: Instance)
+	for _, d in root:GetDescendants() do
+		osdifyOne(d)
+	end
+	root.DescendantAdded:Connect(function(d: Instance)
+		task.defer(osdifyOne, d)
 	end)
 end
 

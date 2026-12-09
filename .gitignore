@@ -6,3 +6,11 @@
 /*.rbxl.lock
 
 sourcemap.json
+
+# Heavy binary sources kept on disk only (third-party imports, Blender files, archives)
+/assets/imports/
+*.blend
+*.blend1
+*.zip
+__pycache__/
+*.pyc

@@ -7,7 +7,10 @@
 	  - Ranked only groups players of the EXACT same rank for their queued role
 	    (Killer by KillerRank, Survivors by SurvivorRank).
 	  - A match is 1 Killer + MinSurvivors..MaxSurvivors: it starts at once when the
-	    group is full, or with at least MinSurvivors once the oldest player waited FillWaitSeconds.
+	    group is full, or with at least MinSurvivors once the oldest player waited FillWaitSeconds
+	    and nobody joined for QueueSettleSeconds (FillWaitMaxSeconds starts it anyway).
+	  - Casual role fill: with no Killer (or only Killers) queued for RoleFillSeconds, a random
+	    Survivor becomes the Killer (or extra Killers become Survivors).
 	  - Live: TeleportService:ReserveServer(MATCH_PLACE_ID) -> match metadata (MatchId,
 	    IsRanked, KillerUserId, SurvivorUserIds) written to MemoryStoreService with a
 	    120 s TTL under the reserved server's PrivateServerId -> TeleportAsync.
@@ -22,6 +25,9 @@
 	    LocalMatchStarted fires and GameManager picks it up. ReturnToLobby resets queue state.
 	  - Smaller groups are allowed (StudioTestMinSurvivors, solo survivor).
 	  - The flag is ignored on live servers.
+	  - The arena map exists only in the match place. Playtesting the lobby place cannot
+	    start a match (NoArenaHere); playtesting the match place queues everyone present
+	    after StudioArenaGatherSeconds, the first to join as Killer when two or more wait.
 ]]
 
 local HttpService = game:GetService("HttpService")
@@ -54,6 +60,10 @@ export type MatchInfo = {
 	KillerUserId: number, -- 0 = no Killer (Studio solo test only)
 	SurvivorUserIds: { number },
 	CreatedAt: number,
+	-- Admin test matches (AdminAccess / Arena admin panel) only:
+	AdminTest: boolean?, -- no rewards, admins stay in the arena when it ends
+	AdminKillerId: string?, -- forced Killer id
+	AdminStyles: { [string]: string }?, -- tostring(userId) -> forced survivor style id
 }
 
 export type QueueEntry = {
@@ -75,6 +85,9 @@ export type MatchSettings = {
 	MinSurvivors: number,
 	MaxSurvivors: number,
 	FillWaitSeconds: number,
+	QueueSettleSeconds: number,
+	FillWaitMaxSeconds: number,
+	RoleFillSeconds: number, -- math.huge = never reassign roles
 	RequireExactRank: boolean,
 	AllowSoloSurvivor: boolean,
 }
@@ -122,6 +135,8 @@ Matchmaker.MatchInfoLoaded = matchInfoLoaded
 
 local started = false
 local localTestMode = false
+local joinCounter = 0
+local joinOrder: { [Player]: number } = {}
 
 -- Lobby
 local selectedRoles: { [Player]: Role } = {}
@@ -145,13 +160,33 @@ local function isLocalTestMode(): boolean
 	return GameConfigs.IsStudioTestMode and RunService:IsStudio()
 end
 
+local function isMatchPlace(): boolean
+	return GameConfigs.MATCH_PLACE_ID ~= 0 and game.PlaceId == GameConfigs.MATCH_PLACE_ID
+end
+
+-- The arena map lives only in the match place.
+local function arenaPresent(): boolean
+	return workspace:FindFirstChild(GameConfigs.World.Altars) ~= nil
+end
+
 -- True on a reserved match server (never in Studio test mode).
 function Matchmaker.IsMatchServer(): boolean
-	return not isLocalTestMode() and GameConfigs.MATCH_PLACE_ID ~= 0 and game.PlaceId == GameConfigs.MATCH_PLACE_ID
+	return not isLocalTestMode() and isMatchPlace()
 end
 
 function Matchmaker.IsLocalTestMode(): boolean
 	return localTestMode
+end
+
+-- The arena (match) place, live or in Studio (an unsaved copy is detected by its map).
+function Matchmaker.IsArenaPlace(): boolean
+	return isMatchPlace() or (RunService:IsStudio() and arenaPresent())
+end
+
+-- While an admin test match runs, the Studio arena auto-queue must not start its own match.
+local autoQueueHeld = false
+function Matchmaker.SetAutoQueueHeld(held: boolean)
+	autoQueueHeld = held
 end
 
 local function getReservationMap(): MemoryStoreHashMap
@@ -168,6 +203,11 @@ local function getSettings(): MatchSettings
 		FillWaitSeconds = if localTestMode
 			then MatchmakingConfig.StudioTestFillWaitSeconds
 			else MatchmakingConfig.FillWaitSeconds,
+		QueueSettleSeconds = if localTestMode then 0 else MatchmakingConfig.QueueSettleSeconds,
+		FillWaitMaxSeconds = if localTestMode
+			then MatchmakingConfig.StudioTestFillWaitSeconds
+			else MatchmakingConfig.FillWaitMaxSeconds,
+		RoleFillSeconds = if localTestMode then math.huge else MatchmakingConfig.RoleFillSeconds,
 		RequireExactRank = MatchmakingConfig.RankedRequireExactRank,
 		AllowSoloSurvivor = localTestMode and MatchmakingConfig.StudioTestAllowSoloSurvivor,
 	}
@@ -271,11 +311,23 @@ function Matchmaker.FindMatches(entries: { QueueEntry }, now: number, settings: 
 			if available < settings.MinSurvivors then
 				break
 			end
-			local oldest = math.min(bucket.Killers[killerIndex].JoinedAt, bucket.Survivors[survivorIndex].JoinedAt)
-			if available < settings.MaxSurvivors and now - oldest < settings.FillWaitSeconds then
-				break
-			end
 			local count = math.min(available, settings.MaxSurvivors)
+			if available < settings.MaxSurvivors then
+				-- Not full: wait for FillWaitSeconds, and until the queue has been quiet for
+				-- QueueSettleSeconds so a group of friends joining a few seconds apart stays together.
+				local killerJoined = bucket.Killers[killerIndex].JoinedAt
+				local oldest, newest = killerJoined, killerJoined
+				for index = survivorIndex, survivorIndex + count - 1 do
+					local joined = bucket.Survivors[index].JoinedAt
+					oldest = math.min(oldest, joined)
+					newest = math.max(newest, joined)
+				end
+				local waited = now - oldest
+				local settled = now - newest >= settings.QueueSettleSeconds
+				if waited < settings.FillWaitSeconds or (not settled and waited < settings.FillWaitMaxSeconds) then
+					break
+				end
+			end
 			table.insert(groups, {
 				Mode = bucket.Mode,
 				Rank = bucket.Rank,
@@ -286,7 +338,7 @@ function Matchmaker.FindMatches(entries: { QueueEntry }, now: number, settings: 
 			survivorIndex += count
 		end
 
-		-- Studio solo test: survivors left without a Killer start alone after the fill wait.
+		-- Studio solo test: lone survivors OR a lone Killer can start solo after the fill wait.
 		if settings.AllowSoloSurvivor and killerIndex > #bucket.Killers and survivorIndex <= #bucket.Survivors then
 			local oldest = bucket.Survivors[survivorIndex].JoinedAt
 			if now - oldest >= settings.FillWaitSeconds then
@@ -297,6 +349,17 @@ function Matchmaker.FindMatches(entries: { QueueEntry }, now: number, settings: 
 					Killer = nil,
 					Survivors = table.move(bucket.Survivors, survivorIndex, survivorIndex + count - 1, 1, {}),
 				})
+			end
+		elseif settings.AllowSoloSurvivor and killerIndex <= #bucket.Killers and survivorIndex > #bucket.Survivors then
+			local oldest = bucket.Killers[killerIndex].JoinedAt
+			if now - oldest >= settings.FillWaitSeconds then
+				table.insert(groups, {
+					Mode = bucket.Mode,
+					Rank = bucket.Rank,
+					Killer = bucket.Killers[killerIndex],
+					Survivors = {},
+				})
+				killerIndex += 1
 			end
 		end
 	end
@@ -317,10 +380,13 @@ function Matchmaker.SelectRole(player: Player, role: Role): (boolean, string?)
 	return true, nil
 end
 
--- Error codes: NotLobby, AlreadyQueued, DataNotLoaded.
+-- Error codes: NotLobby, NoArenaHere, AlreadyQueued, DataNotLoaded.
 function Matchmaker.JoinQueue(player: Player, mode: MatchMode): (boolean, string?)
 	if Matchmaker.IsMatchServer() then
 		return false, "NotLobby"
+	end
+	if localTestMode and not arenaPresent() then
+		return false, "NoArenaHere"
 	end
 	if (states[player] or "Idle") ~= "Idle" then
 		return false, "AlreadyQueued"
@@ -535,9 +601,62 @@ local function sendQueuedStatuses(entries: { QueueEntry }, settings: MatchSettin
 	end
 end
 
+-- Moves a queued player to another role (Casual role fill). Keeps their wait time.
+local function setQueuedRole(entry: QueueEntry, role: Role)
+	entry.Role = role
+	selectedRoles[entry.Player] = role
+	entry.Player:SetAttribute("SelectedRole", role)
+	sendStatus(entry.Player, {
+		State = "Queued",
+		Mode = entry.Mode,
+		Role = role,
+		Error = if role == "Killer" then "RoleFilledKiller" else "RoleFilledSurvivor",
+	})
+end
+
+--[[
+	Casual only. A group of friends where nobody picked Killer (or everybody did) would
+	wait forever: after RoleFillSeconds a random Survivor becomes the Killer, or the
+	newest Killers become Survivors until one match can start.
+]]
+local function fillRoles(settings: MatchSettings, now: number)
+	if settings.RoleFillSeconds == math.huge then
+		return
+	end
+	local killers: { QueueEntry } = {}
+	local survivors: { QueueEntry } = {}
+	local oldest = math.huge
+	for player, entry in queue do
+		if player.Parent ~= nil and entry.Mode == "Casual" then
+			table.insert(if entry.Role == "Killer" then killers else survivors, entry)
+			oldest = math.min(oldest, entry.JoinedAt)
+		end
+	end
+	if #killers + #survivors < 1 + settings.MinSurvivors or now - oldest < settings.RoleFillSeconds then
+		return
+	end
+	if #killers == 0 then
+		local pick = survivors[math.random(1, #survivors)]
+		setQueuedRole(pick, "Killer")
+		print(`[Matchmaker] role fill: {pick.Player.Name} is the Killer (nobody queued as Killer)`)
+	elseif #survivors < settings.MinSurvivors then
+		table.sort(killers, byJoinTime)
+		local survivorCount = #survivors
+		for index = #killers, 2, -1 do
+			if survivorCount >= settings.MaxSurvivors then
+				break
+			end
+			setQueuedRole(killers[index], "Survivor")
+			survivorCount += 1
+		end
+		print(`[Matchmaker] role fill: {#killers - 1} extra Killer(s) moved to Survivor`)
+	end
+end
+
 local function lobbyTick()
 	local settings = getSettings()
 	local now = os.clock()
+	fillRoles(settings, now)
 
 	local entries: { QueueEntry } = {}
 	for player, entry in queue do
@@ -672,7 +791,10 @@ function Matchmaker.ReturnToLobby(players: { Player }): boolean
 
 	local ok = false
 	if GameConfigs.LOBBY_PLACE_ID ~= 0 then
-		ok = teleportPlayers(GameConfigs.LOBBY_PLACE_ID, present, nil)
+		-- Display only: the lobby client skips the TV-room menu after a match.
+		local options = Instance.new("TeleportOptions")
+		options:SetTeleportData({ ReturnFromMatch = true })
+		ok = teleportPlayers(GameConfigs.LOBBY_PLACE_ID, present, options)
 	else
 		warn("[Matchmaker] LOBBY_PLACE_ID is not set")
 	end
@@ -692,6 +814,8 @@ end
 
 local function startLobby()
 	local function onPlayerAdded(player: Player)
+		joinCounter += 1
+		joinOrder[player] = joinCounter
 		selectedRoles[player] = "Survivor"
 		player:SetAttribute("SelectedRole", "Survivor")
 		setIdle(player)
@@ -707,6 +831,7 @@ local function startLobby()
 		states[player] = nil
 		selectedRoles[player] = nil
 		lastRemoteCall[player] = nil
+		joinOrder[player] = nil
 		local matchId = playerLocalMatch[player]
 		playerLocalMatch[player] = nil
 		if matchId ~= nil then
@@ -760,6 +885,51 @@ local function startLobby()
 	end)
 end
 
+--[[
+	Studio, match place: there is no lobby UI here, so idle players who have been waiting
+	StudioArenaGatherSeconds are queued for Casual. The earliest to join is the Killer when
+	two or more wait; a lone player plays a solo Survivor match. Repeats after each match.
+]]
+local function runArenaTestQueue()
+	local waitingSince: number? = nil
+	while true do
+		task.wait(1)
+		local idle: { Player } = {}
+		for _, player in Players:GetPlayers() do
+			if (states[player] or "Idle") == "Idle" and PlayerDataManager.IsLoaded(player) then
+				table.insert(idle, player)
+			end
+		end
+		if #idle == 0 or next(localMatches) ~= nil or autoQueueHeld then
+			waitingSince = nil
+			continue
+		end
+		local now = os.clock()
+		waitingSince = waitingSince or now
+		if now - (waitingSince :: number) < MatchmakingConfig.StudioArenaGatherSeconds then
+			continue
+		end
+		waitingSince = nil
+		table.sort(idle, function(a: Player, b: Player): boolean
+			return (joinOrder[a] or 0) < (joinOrder[b] or 0)
+		end)
+		for index, player in idle do
+			local desired = workspace:GetAttribute("StudioTestRole")
+			local role: Role
+			if #idle >= 2 and index == 1 then
+				role = "Killer"
+			elseif #idle == 1 and (desired == "Killer" or desired == "Survivor") then
+				role = desired :: Role
+			else
+				role = "Survivor"
+			end
+			Matchmaker.SelectRole(player, role)
+			Matchmaker.JoinQueue(player, "Casual")
+			print(`[Matchmaker] arena test: {player.Name} queued as {role}`)
+		end
+	end
+end
+
 function Matchmaker.Start()
 	if started then
 		return
@@ -768,7 +938,7 @@ function Matchmaker.Start()
 	localTestMode = isLocalTestMode()
 
 	if GameConfigs.IsStudioTestMode and not RunService:IsStudio() then
-		warn("[Matchmaker] IsStudioTestMode is ignored on live servers (real teleports are used); set it to false")
+		print("[Matchmaker] live server: IsStudioTestMode only affects Studio playtests")
 	end
 
 	if Matchmaker.IsMatchServer() then
@@ -777,8 +947,13 @@ function Matchmaker.Start()
 		return
 	end
 
-	if localTestMode then
-		print("[Matchmaker] running as lobby, Studio test mode: matches run in this server")
+	if localTestMode and isMatchPlace() then
+		print("[Matchmaker] running as arena, Studio test mode: players are queued automatically")
+		startLobby()
+		task.spawn(runArenaTestQueue)
+		return
+	elseif localTestMode then
+		print("[Matchmaker] running as lobby, Studio test mode: matches are tested in the arena place")
 	else
 		print("[Matchmaker] running as lobby")
 		if GameConfigs.LOBBY_PLACE_ID == 0 or GameConfigs.MATCH_PLACE_ID == 0 then

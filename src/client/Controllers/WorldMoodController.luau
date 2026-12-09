@@ -5,15 +5,21 @@
 	WorldCorruption workspace attribute (set by GameManager), and lays WorldMoods.BloodFog
 	over it while that match event is active.
 
+	Scenes override the arena light: the TV-room main menu (LocalPlayer attribute
+	InMainMenu) uses WorldMoods.MenuRoom, and the lobby island uses the preset named by the
+	workspace attribute LobbyMood (e.g. "Eclipse"). Switching scenes blends over ~0.4 s.
+
 	It writes ClockTime, ambient colours, the atmosphere, bloom and clouds. Brightness and the
 	colour grade are only published (GetBase): AudioVFXController writes those, adding
 	lightning and the Terror Radius dread on top.
 ]]
 
 local Lighting = game:GetService("Lighting")
+local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 
+local GameConfigs = require(ReplicatedStorage.Shared.Configs.GameConfigs)
 local WorldMoods = require(ReplicatedStorage.Shared.Configs.WorldMoods)
 
 type Mood = WorldMoods.Mood
@@ -21,6 +27,7 @@ type Mood = WorldMoods.Mood
 local CORRUPTION_RATE = 0.35 -- share of the gap closed per second (about 3 s to settle)
 local FOG_RATE = 0.8
 local UPDATE_INTERVAL = 0.1
+local SCENE_RATE = 8 -- share of the gap between scenes closed per second
 
 local WorldMoodController = {}
 
@@ -28,17 +35,39 @@ local started = false
 local corruption = 0
 local fogWeight = 0
 local current: Mood = WorldMoods.Day
+local player = Players.LocalPlayer
 
 local function readTargetCorruption(): number
 	local value = workspace:GetAttribute(WorldMoods.CorruptionAttribute)
 	return if type(value) == "number" then math.clamp(value, 0, 1) else 0
 end
 
+local function scenePreset(): Mood?
+	if player ~= nil and player:GetAttribute("InMainMenu") == true then
+		return WorldMoods.MenuRoom
+	end
+	local sceneName = workspace:GetAttribute(WorldMoods.SceneAttribute)
+	if type(sceneName) == "string" then
+		local preset = (WorldMoods :: any)[sceneName]
+		if type(preset) == "table" and preset.ClockTime ~= nil then
+			return preset :: Mood
+		end
+	end
+	return nil
+end
+
 local function compute(): Mood
+	local scene = scenePreset()
+	if scene ~= nil then
+		return WorldMoods.Blend(scene, scene, 0)
+	end
 	local mood = WorldMoods.Blend(WorldMoods.Day, WorldMoods.Corrupted, corruption)
 	if fogWeight > 0.001 then
 		local fog = WorldMoods.BloodFog
 		mood.AtmosphereDensity += (fog.AtmosphereDensity - mood.AtmosphereDensity) * fogWeight
+		if type(fog.AtmosphereOffset) == "number" then
+			mood.AtmosphereOffset += (fog.AtmosphereOffset - mood.AtmosphereOffset) * fogWeight
+		end
 		mood.AtmosphereHaze += (fog.AtmosphereHaze - mood.AtmosphereHaze) * fogWeight
 		mood.AtmosphereColor = mood.AtmosphereColor:Lerp(fog.AtmosphereColor, fogWeight)
 		mood.AtmosphereDecay = mood.AtmosphereDecay:Lerp(fog.AtmosphereDecay, fogWeight)
@@ -67,6 +96,12 @@ local function apply(mood: Mood)
 	setColor(Lighting, "OutdoorAmbient", mood.OutdoorAmbient)
 
 	local atmosphere = Lighting:FindFirstChild(WorldMoods.Names.Atmosphere) or Lighting:FindFirstChildOfClass("Atmosphere")
+	if atmosphere == nil then
+		local created = Instance.new("Atmosphere")
+		created.Name = WorldMoods.Names.Atmosphere
+		created.Parent = Lighting
+		atmosphere = created
+	end
 	if atmosphere ~= nil and atmosphere:IsA("Atmosphere") then
 		setNumber(atmosphere, "Density", mood.AtmosphereDensity, 0.002)
 		setNumber(atmosphere, "Offset", mood.AtmosphereOffset, 0.002)
@@ -81,6 +116,19 @@ local function apply(mood: Mood)
 		setNumber(bloom, "Intensity", mood.BloomIntensity, 0.005)
 		setNumber(bloom, "Threshold", mood.BloomThreshold, 0.005)
 		setNumber(bloom, "Size", math.floor(mood.BloomSize + 0.5), 0.5)
+	end
+
+	local sky = Lighting:FindFirstChild(WorldMoods.Names.Sky) or Lighting:FindFirstChildOfClass("Sky")
+	if sky ~= nil and sky:IsA("Sky") and scenePreset() == nil then
+		local imgs = GameConfigs.Images
+		if type(imgs.SkyArenaFt) == "string" and imgs.SkyArenaFt ~= "" and sky.SkyboxFt ~= imgs.SkyArenaFt then
+			sky.SkyboxFt = imgs.SkyArenaFt
+			sky.SkyboxBk = imgs.SkyArenaBk
+			sky.SkyboxLf = imgs.SkyArenaLf
+			sky.SkyboxRt = imgs.SkyArenaRt
+			sky.SkyboxUp = imgs.SkyArenaUp
+			sky.SkyboxDn = imgs.SkyArenaDn
+		end
 	end
 
 	local clouds = workspace.Terrain:FindFirstChildOfClass("Clouds")
@@ -134,7 +182,7 @@ function WorldMoodController.Start()
 		local fogTarget = if workspace:GetAttribute("ActiveMatchEvent") == "BloodFog" then 1 else 0
 		fogWeight += (fogTarget - fogWeight) * (1 - math.exp(-FOG_RATE * 3 * step))
 
-		current = compute()
+		current = WorldMoods.Blend(current, compute(), 1 - math.exp(-SCENE_RATE * step))
 		apply(current)
 	end)
 end

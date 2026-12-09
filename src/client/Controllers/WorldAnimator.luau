@@ -466,6 +466,22 @@ function WorldAnimator.Start()
 				end
 			end
 		end
+
+		-- 4. Spin & bob 3D collectible rings in Workspace.MatchRings smoothly on client
+		local ringsFolder = workspace:FindFirstChild("MatchRings")
+		if ringsFolder ~= nil then
+			for _, child in ringsFolder:GetChildren() do
+				if child:IsA("BasePart") then
+					local baseY = child:GetAttribute("BaseY")
+					local phase = child:GetAttribute("Phase")
+					local py = if type(baseY) == "number" then baseY else child.Position.Y
+					local ph = if type(phase) == "number" then phase else 0
+					local pos = child.Position
+					local bob = math.sin(t * 3.0 + ph) * 0.35
+					child.CFrame = CFrame.new(pos.X, py + bob, pos.Z) * CFrame.Angles(0, t * 3.2 + ph, 0)
+				end
+			end
+		end
 	end)
 end
 

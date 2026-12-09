@@ -33,12 +33,14 @@ local TweenService = game:GetService("TweenService")
 local GameConfigs = require(ReplicatedStorage.Shared.Configs.GameConfigs)
 local Remotes = require(ReplicatedStorage.Shared.Remotes)
 local UI = require(script.Parent.Parent.Util.UI)
+local Sfx = require(script.Parent.Parent.Util.Sfx)
 local SettingsController = require(script.Parent.SettingsController)
 local MovementController = require(script.Parent.MovementController)
 local CameraFeelController = require(script.Parent.CameraFeelController)
 local WorldMoodController = require(script.Parent.WorldMoodController)
 local WorldMoods = require(ReplicatedStorage.Shared.Configs.WorldMoods)
 local TerrorMusic = require(script.Parent.TerrorMusic)
+local AbilityVFX = require(script.Parent.AbilityVFX)
 
 local player = Players.LocalPlayer
 local AudioConfig = GameConfigs.Audio
@@ -70,6 +72,8 @@ local SOUNDS = {
 	RingPickup = "rbxassetid://71438089326884",
 	RingScatter = "rbxassetid://85140085310070",
 	SuperTransform = "rbxassetid://135900887102076",
+	SuperRise = "rbxassetid://132733289343115", -- ABL_Levitate
+	SuperAwaken = "rbxassetid://84404912621698", -- ABL_Awaken
 	AltarComplete = "rbxassetid://117614987860006",
 	StormWind = "rbxassetid://90036473827436",
 	DistantThunder = "rbxassetid://97697617259404",
@@ -101,10 +105,15 @@ local duckTarget = 1.0
 local duckHoldUntil = 0
 local currentDuckVolume = 1.0
 
--- Looping ambience & terror sounds
+-- Looping ambience, terror & character movement/ability sounds (all routed through SoundGroups!)
 local heartbeatSound: Sound? = nil
 local heartbeatEQ: EqualizerSoundEffect? = nil
 local stormWindSound: Sound? = nil
+local ringBoostLoopSound: Sound? = nil
+local propellerLoopSound: Sound? = nil
+local hoverGlideLoopSound: Sound? = nil
+local pursuitFlightLoopSound: Sound? = nil
+local wasBloodlustFull = false
 
 -- Screen-space overlays (soft radial vignette + speed lines)
 local vignetteImage: ImageLabel? = nil
@@ -125,17 +134,53 @@ local baseGradeContrast = 0.08
 local baseGradeSaturation = -0.35
 local baseGradeTint = Color3.fromRGB(224, 232, 245)
 
--- Footsteps & local speed trail state
+-- Footsteps & local speed trail state.
+-- A step sounds at heel strike, read from the animated feet: the moment a foot reaches the
+-- front of its swing and starts travelling back under the body. One sound per foot plant,
+-- in time with the walk and run animations (blocky rigs swing their legs like pendulums
+-- and barely lift the feet, so foot height alone is not a usable signal).
+type FootTrack = { part: BasePart, swinging: boolean, front: number, back: number, lastStepAt: number }
+local footTracks: { FootTrack } = {}
+local footTrackChar: Model? = nil
+local lastFootBindAt = 0
+local lastFootMotionAt = 0 -- last heel strike seen from the animation
+local movingSince = 0
+local lastAnyStepAt = 0
+local lastAirborneAt = 0
 local lastFootPos: Vector3? = nil
-local strideAccum = 0
+local distSinceFootMotion = 0
 local lastFootPitch = 1
 local speedTrailObj: Trail? = nil
 local speedTrailChar: Model? = nil
 
--- Terror & injured effects
+-- Terror, injured, Lobby Rarity Auras & Match Movement Light Trails
 local lastAmbientRollAt = 0
 local currentTerrorCloseness = 0
 local injuredEffects: { [Player]: { Instance } } = {}
+local shieldVisuals: { [Player]: BasePart } = {}
+
+type LobbyAuraRig = {
+	Key: string,
+	Root: BasePart,
+	Rarity: string,
+	Instances: { Instance },
+	Rings: { { Part: BasePart, Speed: number, YOffset: number } },
+	Shards: { { Part: BasePart, Radius: number, Height: number, Speed: number, Phase: number, Tilt: number } },
+}
+type MatchTrailRig = {
+	Key: string,
+	Root: BasePart,
+	Rarity: string,
+	IsMythicOrSuper: boolean,
+	Instances: { Instance },
+	Trails: { Trail },
+	HelixAtts: { { Top: Attachment, Bot: Attachment, Phase: number, Radius: number } },
+	WakeEmitter: ParticleEmitter?,
+	GlowLight: PointLight?,
+}
+local lobbyAuras: { [Player]: LobbyAuraRig } = {}
+local matchTrails: { [Player]: MatchTrailRig } = {}
+local lastLowVFXSynced: boolean? = nil
 
 -- Adaptive Music Crossfader
 local CROSSFADE_SECONDS = 0.85
@@ -296,6 +341,141 @@ local function play3D(soundId: string, position: Vector3, volume: number, speed:
 	sound.Parent = anchor
 	sound:Play()
 	Debris:AddItem(anchor, 5)
+end
+
+-- Plays a dedicated Phase 2 custom SFX from GameConfigs.Audio.Sfx when uploaded,
+-- or falls back seamlessly to curated multi-layer verified Roblox SFX with anti-repetition pitch/vol jitter!
+type SfxLayer = { Id: string, Vol: number, Pitch: number }
+local function playPhase2Sfx(
+	configKey: string,
+	fallbacks: { SfxLayer },
+	position: Vector3?,
+	is2D: boolean,
+	maxDist: number?,
+	customVol: number?
+)
+	local pitchJitter = 0.96 + math.random() * 0.08
+	local volJitter = 0.92 + math.random() * 0.14
+	local customId = (GameConfigs.Audio.Sfx :: { [string]: string })[configKey]
+	if type(customId) == "string" and customId ~= "" then
+		local v = (customVol or 0.86) * volJitter
+		if is2D or position == nil then
+			play2D(customId, v, pitchJitter, busSFX)
+		else
+			play3D(customId, position, v, pitchJitter, maxDist or 140, busSFX)
+		end
+		return
+	end
+	for _, layer in fallbacks do
+		local v = layer.Vol * volJitter
+		local p = layer.Pitch * pitchJitter
+		if is2D or position == nil then
+			play2D(layer.Id, v, p, busSFX)
+		else
+			play3D(layer.Id, position, v, p, maxDist or 140, busSFX)
+		end
+	end
+end
+
+local function makeLoopSound(name: string, configKey: string, fallbackId: string, bus: SoundGroup): Sound
+	local customId = (GameConfigs.Audio.Sfx :: { [string]: string })[configKey]
+	local s = Instance.new("Sound")
+	s.Name = name
+	s.SoundId = if type(customId) == "string" and customId ~= "" then customId else fallbackId
+	s.Looped = true
+	s.Volume = 0
+	s.SoundGroup = bus
+	s.Parent = SoundService
+	return s
+end
+
+local function updateLoopSound(sound: Sound?, targetVol: number, targetPitch: number, dt: number)
+	if sound == nil then
+		return
+	end
+	if targetVol > 0.01 and not sound.IsPlaying then
+		sound:Play()
+	end
+	local rate = if targetVol > sound.Volume then 10 else 6
+	sound.Volume += (targetVol - sound.Volume) * expAlpha(rate, dt)
+	sound.PlaybackSpeed += (targetPitch - sound.PlaybackSpeed) * expAlpha(8, dt)
+	if targetVol <= 0.005 and sound.Volume <= 0.008 and sound.IsPlaying then
+		sound.Volume = 0
+		sound:Stop()
+	end
+end
+
+-- Drives live character movement & signature passive loops (RingBoost, PropellerLift, Air-Shoe Hover Skate, CrimsonPursuit flight & Bloodlust 100% cue!)
+local function updateCharacterMovementLoops(dt: number)
+	local char = player.Character
+	local archAttr = if char then char:GetAttribute("MorphArchetype") else nil
+	local arch = if type(archAttr) == "string" then archAttr else ""
+	local hSpeed = MovementController.GetHorizontalSpeed()
+	local sNow = workspace:GetServerTimeNow()
+	local inMatch = player:GetAttribute("InMatch") == true
+
+	-- 1. Modern Speedster Ring Boost supersonic turbine loop
+	local ringBoostOn = player:GetAttribute("RingBoostActive") == true
+	updateLoopSound(
+		ringBoostLoopSound,
+		if ringBoostOn then 0.44 else 0,
+		if ringBoostOn then (1.08 + math.clamp(hSpeed / 70, 0, 0.28)) else 1.0,
+		dt
+	)
+
+	-- 2. TwinTail helicopter PropellerLift rotor loop
+	local levUntil = player:GetAttribute("LevitateUntil")
+	local propActive = arch == "TwinTail" and type(levUntil) == "number" and sNow < levUntil
+	updateLoopSound(
+		propellerLoopSound,
+		if propActive then 0.48 else 0,
+		if propActive then 1.32 else 1.0,
+		dt
+	)
+
+	-- 3. Hovering / Air-Shoe skating glide hum (Project50 Air Shoes, Psychic levitation, Overdrive turbine!)
+	local isHoverArchetype = arch == "Project50" or arch == "Psychic" or arch == "Overdrive"
+	local glideMoving = isHoverArchetype and hSpeed > 4.5 and not ringBoostOn
+	local glideTarget = if glideMoving then math.clamp((hSpeed - 4) / 38, 0.08, 0.28) else 0
+	local glidePitch = if arch == "Psychic" then (1.35 + hSpeed * 0.006) elseif arch == "Overdrive" then (1.18 + hSpeed * 0.005) else (0.96 + hSpeed * 0.007)
+	updateLoopSound(hoverGlideLoopSound, glideTarget, glidePitch, dt)
+
+	-- 4. OriginalX Crimson Pursuit terrifying swooping flight loop (audible to OriginalX & nearby prey!)
+	local pursuitVol = 0
+	local pursuitPitch = 0.86
+	local myRoot = if char then char:FindFirstChild("HumanoidRootPart") else nil
+	local myPos = if myRoot ~= nil and myRoot:IsA("BasePart") then myRoot.Position else nil
+	for _, plr in Players:GetPlayers() do
+		if plr:GetAttribute("CrimsonPursuitState") == "Flying" then
+			if plr == player then
+				pursuitVol = 0.48
+				pursuitPitch = 0.90
+				break
+			elseif myPos ~= nil and plr.Character ~= nil then
+				local kRoot = plr.Character:FindFirstChild("HumanoidRootPart")
+				if kRoot ~= nil and kRoot:IsA("BasePart") then
+					local d = (kRoot.Position - myPos).Magnitude
+					if d < 120 then
+						pursuitVol = math.max(pursuitVol, (1 - d / 120) * 0.46)
+						pursuitPitch = 0.84 + (1 - d / 120) * 0.22
+					end
+				end
+			end
+		end
+	end
+	updateLoopSound(pursuitFlightLoopSound, pursuitVol, pursuitPitch, dt)
+
+	-- 5. OriginalX Bloodlust 100% Ready menacing heartbeat cue (plays once when hitting 100%!)
+	local bl = player:GetAttribute("KillerBloodlust")
+	local blFull = inMatch and player:GetAttribute("MatchRole") == "Killer" and type(bl) == "number" and bl >= 100
+	if blFull and not wasBloodlustFull then
+		playPhase2Sfx("ABL_BloodlustReady", {
+			{ Id = SOUNDS.Heartbeat, Vol = 0.72, Pitch = 0.82 },
+			{ Id = SOUNDS.ElectricBlast, Vol = 0.36, Pitch = 0.62 },
+		}, nil, true, nil, 0.78)
+		triggerMusicDuck(0.28, 0.55)
+	end
+	wasBloodlustFull = blFull
 end
 
 --------------------------------------------------------------------------------
@@ -777,38 +957,12 @@ local function updateSpeedVisuals(dt: number)
 	local lowVFX = SettingsController.GetBool("LowVFX", false)
 	local reduceGlitch = SettingsController.GetBool("ReduceGlitch", false)
 
-	local char = player.Character
-	local root = if char then char:FindFirstChild("HumanoidRootPart") else nil
 	local hSpeed = MovementController.GetHorizontalSpeed()
 	local isBoosting = MovementController.IsBoosting()
 	local isLooping = MovementController.IsLooping()
 	local isSuper = player:GetAttribute("IsSuper") == true
 
-	-- 1. Character Speed Trail
-	if char ~= nil and root ~= nil and root:IsA("BasePart") then
-		local trail = ensureSpeedTrail(char, root)
-		if trail ~= nil then
-			local wantTrail = not lowVFX and (isBoosting or isLooping or (isSuper and hSpeed > 18))
-			trail.Enabled = wantTrail
-			if wantTrail then
-				if isSuper then
-					trail.Color = ColorSequence.new({
-						ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 232, 105)),
-						ColorSequenceKeypoint.new(1, Color3.fromRGB(255, 165, 35)),
-					})
-					trail.Lifetime = 0.42
-				else
-					trail.Color = ColorSequence.new({
-						ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 95, 55)),
-						ColorSequenceKeypoint.new(1, Color3.fromRGB(210, 22, 42)),
-					})
-					trail.Lifetime = 0.34
-				end
-			end
-		end
-	end
-
-	-- 2. Screen-Space Radial Speed Lines (> 32 studs/s or Boosting / Looping)
+	-- Screen-Space Radial Speed Lines (> 39 studs/s or Boosting / Looping)
 	local sl = speedLinesImage
 	if sl == nil then
 		return
@@ -817,8 +971,8 @@ local function updateSpeedVisuals(dt: number)
 	if not lowVFX and not reduceGlitch and player:GetAttribute("InMainMenu") ~= true then
 		if isLooping or isBoosting then
 			wantRatio = 0.72
-		elseif hSpeed > 32 then
-			wantRatio = math.clamp((hSpeed - 32) / 42, 0, 0.75)
+		elseif hSpeed > 39 then
+			wantRatio = math.clamp((hSpeed - 39) / 42, 0, 0.75)
 		end
 	end
 	speedLinesAlpha += (wantRatio - speedLinesAlpha) * expAlpha(10, dt)
@@ -849,61 +1003,192 @@ local function pickFootstepSound(material: Enum.Material, isKiller: boolean): (s
 	return if isKiller then SOUNDS.KillerStepStone else SOUNDS.FootstepStone, Color3.fromRGB(142, 146, 155), 1.0
 end
 
+local FOOT_TURN = 0.03 -- studs (x leg scale) a foot must come back from its extreme to count as turned
+local FOOT_MIN_SWING = 0.5 -- studs (x leg scale) of fore-aft swing for a real step (filters idle sway)
+local FOOT_MIN_GAP_SAME = 0.16 -- seconds between two plants of the same foot
+local FOOT_MIN_GAP_ANY = 0.09 -- seconds between any two steps
+local FOOT_AFTER_LANDING = 0.2 -- the landing sound covers the first plant after a jump
+
+local function bindFootTracks(char: Model)
+	table.clear(footTracks)
+	footTrackChar = char
+	for _, names in { { "LeftFoot", "Left Leg" }, { "RightFoot", "Right Leg" } } do
+		local part = char:FindFirstChild(names[1]) or char:FindFirstChild(names[2])
+		if part ~= nil and part:IsA("BasePart") then
+			table.insert(footTracks, { part = part, swinging = false, front = 0, back = math.huge, lastStepAt = 0 })
+		end
+	end
+end
+
+local function playFootstep(hum: Humanoid, footPos: Vector3, isKiller: boolean, source: string)
+	local char = player.Character
+	local archAttr = if char then char:GetAttribute("MorphArchetype") else nil
+	local arch = if type(archAttr) == "string" then archAttr else ""
+
+	-- Hovering / floating / Air-Shoe skating characters glide silently instead of loud stone stomps!
+	if arch == "CursedPlush" then
+		-- Weightless haunted plush doll: silent ominous creak on rare steps!
+		if math.random() < 0.35 then
+			local creakId = (GameConfigs.Audio.Sfx :: { [string]: string }).MENU_PlushCreak
+			if type(creakId) == "string" and creakId ~= "" then
+				play3D(creakId, footPos, 0.16, 0.90 + math.random() * 0.20, 36, busSFX)
+			end
+		end
+		lastAnyStepAt = os.clock()
+		return
+	elseif arch == "Project50" or arch == "Psychic" or arch == "Overdrive" then
+		-- HoverSkateLoop carries the continuous glide sound; emit subtle dust puff only!
+		if MovementController.IsSprinting() or MovementController.IsBoosting() then
+			spawnFootDust(footPos, 2, 4.5, Color3.fromRGB(165, 195, 225))
+		end
+		lastAnyStepAt = os.clock()
+		return
+	end
+
+	local soundId, dustTint, matPitch = pickFootstepSound(hum.FloorMaterial, isKiller)
+
+	-- Avoid identical back-to-back pitch ("machine-gun" repetition)
+	local jitter = 0.91 + math.random() * 0.18
+	if math.abs(jitter - lastFootPitch) < 0.04 then
+		jitter = if jitter >= 1 then jitter - 0.07 else jitter + 0.07
+	end
+	lastFootPitch = jitter
+
+	local sprinting = MovementController.IsSprinting()
+	local isHeavyChar = arch == "AncientX" or arch == "Mimic_TrueForm" or arch == "Crocodile" or arch == "Guardian"
+	local isLightChar = arch == "TwinTail" or arch == "Rabbit" or arch == "Hammer"
+	local archPitch = if isHeavyChar then 0.80 elseif isLightChar then 1.15 else 1.0
+	local archVol = if isHeavyChar then 1.22 elseif isLightChar then 0.82 else 1.0
+
+	local basePitch = (if isKiller then 0.92 elseif sprinting then 1.06 else 0.98) * matPitch * archPitch
+	local baseVol = (if isKiller then 0.62 elseif sprinting then 0.42 else 0.30) * archVol
+	local volJitter = 0.88 + math.random() * 0.24
+
+	play3D(soundId, footPos, baseVol * volJitter, basePitch * jitter, if isKiller or isHeavyChar then 78 else 44, busSFX)
+
+	if isKiller or isHeavyChar then
+		spawnFootDust(footPos, 3, 4.8, dustTint)
+	elseif sprinting or MovementController.IsBoosting() then
+		spawnFootDust(footPos, 2, 5.5, dustTint)
+	end
+
+	lastAnyStepAt = os.clock()
+	if workspace:GetAttribute("DebugFootsteps") == true then
+		print(string.format("[Footstep] %s (%s) t=%.3f", source, arch, lastAnyStepAt))
+	end
+end
+
 local function updateFootsteps()
 	local char = player.Character
 	local hum = if char then char:FindFirstChildOfClass("Humanoid") else nil
 	local root = if char then char:FindFirstChild("HumanoidRootPart") else nil
-	if hum == nil or root == nil or not root:IsA("BasePart") or hum.Health <= 0 then
+	if char == nil or hum == nil or root == nil or not root:IsA("BasePart") or hum.Health <= 0 then
 		lastFootPos = nil
 		return
 	end
 
-	local pos = root.Position
-	if lastFootPos == nil then
-		lastFootPos = pos
-		return
+	-- (Re)bind the feet: new character, morph swapped the body parts, or none found yet
+	local now = os.clock()
+	local needsBind = footTrackChar ~= char
+	for _, track in footTracks do
+		if track.part.Parent ~= char then
+			needsBind = true
+		end
+	end
+	if #footTracks == 0 and now - lastFootBindAt > 1 then
+		needsBind = true
+	end
+	if needsBind then
+		bindFootTracks(char)
+		lastFootBindAt = now
 	end
 
-	local deltaFlat = Vector3.new(pos.X - lastFootPos.X, 0, pos.Z - lastFootPos.Z).Magnitude
+	local pos = root.Position
+	local deltaFlat = if lastFootPos ~= nil
+		then Vector3.new(pos.X - lastFootPos.X, 0, pos.Z - lastFootPos.Z).Magnitude
+		else 0
 	lastFootPos = pos
 
-	-- Ignore teleports, airborne, loops, vaults, or downed crawling
+	local airborne = hum.FloorMaterial == Enum.Material.Air
+	if airborne then
+		lastAirborneAt = now
+	end
+
+	-- Ignore teleports, airborne, loops, vaults, or cocooned
 	if
 		deltaFlat > 12
-		or hum.FloorMaterial == Enum.Material.Air
+		or airborne
 		or MovementController.IsLooping()
 		or MovementController.IsVaulting()
 		or player:GetAttribute("HealthState") == "Cocooned"
 	then
+		distSinceFootMotion = 0
+		for _, track in footTracks do
+			track.swinging = false
+			track.back = math.huge
+		end
 		return
 	end
 
 	local isKiller = player:GetAttribute("InMatch") == true and player:GetAttribute("MatchRole") == "Killer"
-	local strideLen = if isKiller then 5.4 elseif MovementController.IsSprinting() then 4.8 else 4.1
-	strideAccum += deltaFlat
+	local vel = root.AssemblyLinearVelocity
+	local moving = Vector3.new(vel.X, 0, vel.Z).Magnitude > 1.5
+	if not moving then
+		movingSince = now
+	end
+	local canStep = moving and now - lastAirborneAt > FOOT_AFTER_LANDING
 
-	if strideAccum >= strideLen then
-		strideAccum %= strideLen
-		local soundId, dustTint, matPitch = pickFootstepSound(hum.FloorMaterial, isKiller)
-
-		-- Avoid identical back-to-back pitch ("machine-gun" repetition)
-		local jitter = 0.91 + math.random() * 0.18
-		if math.abs(jitter - lastFootPitch) < 0.04 then
-			jitter = if jitter >= 1 then jitter - 0.07 else jitter + 0.07
+	if #footTracks >= 2 then
+		local legScale = if hum.RigType == Enum.HumanoidRigType.R15 then math.clamp(hum.HipHeight / 2, 0.5, 3) else 1
+		local turn = FOOT_TURN * legScale
+		local rootCF = root.CFrame
+		for _, track in footTracks do
+			-- how far ahead of the root the foot is, along the facing direction
+			local fwd = -rootCF:PointToObjectSpace(track.part.Position).Z
+			if track.swinging then
+				if fwd > track.front then
+					track.front = fwd
+				elseif fwd < track.front - turn then
+					-- front of the swing reached, the foot now travels back: heel strike
+					local swing = track.front - track.back
+					track.swinging = false
+					track.back = fwd
+					if swing > FOOT_MIN_SWING * legScale then
+						lastFootMotionAt = now
+						distSinceFootMotion = 0
+						if
+							canStep
+							and now - track.lastStepAt > FOOT_MIN_GAP_SAME
+							and now - lastAnyStepAt > FOOT_MIN_GAP_ANY
+						then
+							track.lastStepAt = now
+							local p = track.part
+							playFootstep(hum, p.Position - Vector3.new(0, p.Size.Y * 0.5, 0), isKiller, p.Name)
+						end
+					end
+				end
+			elseif fwd < track.back then
+				track.back = fwd
+			elseif fwd > track.back + turn then
+				-- back of the stance reached, the foot swings forward again
+				track.swinging = true
+				track.front = fwd
+			end
 		end
-		lastFootPitch = jitter
+	end
 
-		local basePitch = (if isKiller then 0.92 elseif MovementController.IsSprinting() then 1.06 else 0.98) * matPitch
-		local baseVol = if isKiller then 0.62 elseif MovementController.IsSprinting() then 0.42 else 0.30
-		local volJitter = 0.88 + math.random() * 0.24
-		local footPos = pos - Vector3.new(0, hum.HipHeight + root.Size.Y * 0.5, 0)
-
-		play3D(soundId, footPos, baseVol * volJitter, basePitch * jitter, if isKiller then 75 else 44, busSFX)
-
-		if isKiller then
-			spawnFootDust(footPos, 3, 4.5, dustTint)
-		elseif MovementController.IsSprinting() or MovementController.IsBoosting() then
-			spawnFootDust(footPos, 2, 5.5, dustTint)
+	-- Fallback for rigs without feet, or animations with no leg swing (slides, crawls):
+	-- distance-based steps, only once the animation has shown no heel strike for a while.
+	if moving then
+		distSinceFootMotion += deltaFlat
+	end
+	if now - lastFootMotionAt > 0.9 and now - movingSince > 0.9 then
+		local strideLen = if isKiller then 5.4 elseif MovementController.IsSprinting() then 4.8 else 4.1
+		if distSinceFootMotion >= strideLen then
+			distSinceFootMotion = 0
+			if canStep and now - lastAnyStepAt > FOOT_MIN_GAP_ANY then
+				playFootstep(hum, pos - Vector3.new(0, hum.HipHeight + root.Size.Y * 0.5, 0), isKiller, "stride")
+			end
 		end
 	end
 end
@@ -1051,20 +1336,33 @@ local function updateStormAtmosphere(dt: number)
 		Lighting.Brightness = baseLightingBrightness
 	end
 
-	-- 4. Smooth ColorCorrection dread grade under Terror Radius & Injured state
+	-- 4. Smooth ColorCorrection dread grade under Terror Radius & Injured state (clamped so shadows NEVER crush!)
 	local cc = stormGrade
 	if cc ~= nil and cc.Parent ~= nil then
 		local isInjured = player:GetAttribute("InMatch") == true
 			and (player:GetAttribute("HealthState") == "Injured" or player:GetAttribute("HealthState") == "Downed")
-		local dread = math.clamp(currentTerrorCloseness + (if isInjured then 0.25 else 0), 0, 1)
-		local targetContrast = baseGradeContrast + dread * 0.12
-		local targetSat = baseGradeSaturation - dread * 0.10
-		local targetTint = baseGradeTint:Lerp(Color3.fromRGB(235, 198, 204), dread * 0.45)
+		local dread = math.clamp(currentTerrorCloseness + (if isInjured then 0.20 else 0), 0, 1)
+		local targetContrast = math.min(0.18, baseGradeContrast + dread * 0.04)
+		local targetSat = baseGradeSaturation - dread * 0.06
+		local targetTint = baseGradeTint:Lerp(Color3.fromRGB(246, 214, 218), dread * 0.32)
 
 		local a = expAlpha(5, dt)
 		cc.Contrast += (targetContrast - cc.Contrast) * a
 		cc.Saturation += (targetSat - cc.Saturation) * a
 		cc.TintColor = cc.TintColor:Lerp(targetTint, a)
+	end
+
+	-- 5. Sync LowVFX onto ArenaSightlineBlockers ground mist pockets (60 FPS mobile optimization)
+	if lastLowVFXSynced ~= lowVFX then
+		lastLowVFXSynced = lowVFX
+		local cover = workspace:FindFirstChild("ArenaSightlineBlockers")
+		if cover ~= nil then
+			for _, desc in cover:GetDescendants() do
+				if desc:IsA("ParticleEmitter") and desc.Name == "GroundMist" then
+					desc.Enabled = not lowVFX
+				end
+			end
+		end
 	end
 end
 
@@ -1155,17 +1453,606 @@ local function syncInjuredTrail(target: Player)
 	injuredEffects[target] = { topAtt, botAtt, trail, emitter }
 end
 
+local function clearLobbyAura(target: Player)
+	local rig = lobbyAuras[target]
+	if rig ~= nil then
+		for _, inst in rig.Instances do
+			if inst.Parent ~= nil then
+				inst:Destroy()
+			end
+		end
+		lobbyAuras[target] = nil
+	end
+end
+
+local function clearMatchTrail(target: Player)
+	local rig = matchTrails[target]
+	if rig ~= nil then
+		for _, inst in rig.Instances do
+			if inst.Parent ~= nil then
+				inst:Destroy()
+			end
+		end
+		matchTrails[target] = nil
+	end
+end
+
+local function clearCharacterAura(target: Player)
+	clearLobbyAura(target)
+	clearMatchTrail(target)
+	local sh = shieldVisuals[target]
+	if sh ~= nil then
+		if sh.Parent ~= nil then
+			sh:Destroy()
+		end
+		shieldVisuals[target] = nil
+	end
+end
+
+local function resolveStyleVisuals(target: Player, inMatch: boolean): (Color3, Color3, string, string, string)
+	local isSuper = inMatch and target:GetAttribute("IsSuper") == true
+	local role = target:GetAttribute("MatchRole")
+	if inMatch and role == "Killer" then
+		local killerId = tostring(target:GetAttribute("KillerId") or "OriginalX")
+		if killerId == "Mimic" and target:GetAttribute("MimicForm") == "TrueForm" then
+			return Color3.fromRGB(238, 18, 48), Color3.fromRGB(36, 8, 48), "Mythic", "Mimic_TrueForm", "Killer"
+		end
+		local cfg = GameConfigs.CharacterAuras[killerId]
+		local p = if cfg then cfg.Primary else Color3.fromRGB(235, 34, 58)
+		local s = if cfg then cfg.Secondary else Color3.fromRGB(255, 120, 140)
+		return p, s, "Epic", killerId, "Killer"
+	end
+
+	local styleId = tostring(
+		(if inMatch then target:GetAttribute("StyleId") else nil)
+			or target:GetAttribute("EquippedStyle")
+			or GameConfigs.Data.StarterStyles[1]
+			or "TwinTail_Default"
+	)
+	local styleDef = GameConfigs.Styles[styleId]
+	local heroId = tostring(
+		(if inMatch then target:GetAttribute("HeroId") else nil)
+			or target:GetAttribute("EquippedStyleHero")
+			or (if styleDef then styleDef.Hero else "Speedster")
+	)
+	local rarity = tostring(
+		(if inMatch then target:GetAttribute("StyleRarity") else nil)
+			or target:GetAttribute("EquippedStyleRarity")
+			or (if styleDef then styleDef.Rarity else "Common")
+	)
+	local auraCfg = GameConfigs.CharacterAuras[heroId]
+	local primary = if auraCfg then auraCfg.Primary else Color3.fromRGB(72, 224, 255)
+	local secondary = if auraCfg then auraCfg.Secondary else Color3.fromRGB(190, 245, 255)
+
+	-- Bespoke signature Mythic & GamePass palettes!
+	if styleId == "Speedster_Dark" then
+		primary = Color3.fromRGB(36, 14, 58)
+		secondary = Color3.fromRGB(178, 48, 255)
+	elseif styleId == "Project50_Default" then
+		primary = Color3.fromRGB(255, 198, 52)
+		secondary = Color3.fromRGB(232, 34, 62)
+	end
+
+	if isSuper then
+		if styleId == "Speedster_Hyper" or (styleDef ~= nil and styleDef.AuraOverride == "Hyper") then
+			return Color3.fromRGB(255, 255, 255), Color3.fromRGB(142, 248, 255), "Mythic", styleId, "Super"
+		elseif styleId == "Speedster_Dark" or (styleDef ~= nil and styleDef.AuraOverride == "Dark") then
+			return Color3.fromRGB(24, 10, 38), Color3.fromRGB(178, 48, 255), "Mythic", styleId, "Super"
+		elseif styleId == "Project50_Default" then
+			return Color3.fromRGB(255, 218, 72), Color3.fromRGB(255, 58, 72), "Mythic", styleId, "Super"
+		end
+		return Color3.fromRGB(255, 224, 64), Color3.fromRGB(255, 252, 200), "Legendary", styleId, "Super"
+	end
+
+	return primary, secondary, rarity, styleId, heroId
+end
+
+local function makeHaloRing(name: string, radius: number, color: Color3, transparency: number, parent: Instance): BasePart
+	local p = Instance.new("Part")
+	p.Name = name
+	p.Shape = Enum.PartType.Cylinder
+	p.Size = Vector3.new(0.16, radius * 2, radius * 2)
+	p.Material = Enum.Material.Neon
+	p.Color = color
+	p.Transparency = transparency
+	p.Anchored = true
+	p.CanCollide = false
+	p.CanQuery = false
+	p.CanTouch = false
+	p.CastShadow = false
+	p.Parent = parent
+	return p
+end
+
+local function buildLobbyAura(target: Player, root: BasePart, primary: Color3, secondary: Color3, rarity: string, styleId: string, lowVFX: boolean)
+	clearLobbyAura(target)
+	local vfxFolder = getClientVFXFolder()
+	local key = `L:{styleId}:{rarity}:{lowVFX}`
+	local instances: { Instance } = {}
+	local rings: { { Part: BasePart, Speed: number, YOffset: number } } = {}
+	local shards: { { Part: BasePart, Radius: number, Height: number, Speed: number, Phase: number, Tilt: number } } = {}
+
+	local att = Instance.new("Attachment")
+	att.Name = "LobbyAuraAttachment"
+	att.Parent = root
+	table.insert(instances, att)
+
+	local rank = if rarity == "Mythic" then 5
+		elseif rarity == "Legendary" then 4
+		elseif rarity == "Epic" then 3
+		elseif rarity == "Rare" then 2
+		else 1
+
+	-- Tier 1..5 escalating primary particle aura
+	local baseEmitter = Instance.new("ParticleEmitter")
+	baseEmitter.Name = "LobbyAuraCore"
+	baseEmitter.Color = if rank == 1
+		then ColorSequence.new(primary)
+		elseif rank == 5 then ColorSequence.new({
+			ColorSequenceKeypoint.new(0, Color3.fromRGB(16, 6, 20)),
+			ColorSequenceKeypoint.new(0.35, primary),
+			ColorSequenceKeypoint.new(0.8, secondary),
+			ColorSequenceKeypoint.new(1, Color3.fromRGB(255, 255, 255)),
+		})
+		else ColorSequence.new(primary, secondary)
+	baseEmitter.LightEmission = if rank >= 3 then 0.96 else 0.72
+	baseEmitter.Size = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 0.22 + rank * 0.08),
+		NumberSequenceKeypoint.new(0.5, 0.18 + rank * 0.09),
+		NumberSequenceKeypoint.new(1, 0),
+	})
+	baseEmitter.Transparency = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, if rank >= 4 then 0.14 else 0.34),
+		NumberSequenceKeypoint.new(1, 1),
+	})
+	baseEmitter.Lifetime = NumberRange.new(0.55, 0.85 + rank * 0.14)
+	baseEmitter.Speed = NumberRange.new(1.2 + rank * 0.4, 2.4 + rank * 0.85)
+	baseEmitter.SpreadAngle = Vector2.new(180, 180)
+	baseEmitter.Acceleration = Vector3.new(0, 2.8 + rank * 1.1, 0)
+	baseEmitter.Rate = math.max(4, math.floor((5 + rank * 6) * (if lowVFX then 0.45 else 1)))
+	baseEmitter.Parent = att
+	table.insert(instances, baseEmitter)
+
+	-- Soft rim PointLight scaling cleanly by rarity
+	if not lowVFX or rank >= 4 then
+		local light = Instance.new("PointLight")
+		light.Name = "LobbyAuraLight"
+		light.Color = primary
+		light.Range = 8 + rank * 2.8
+		light.Brightness = 0.65 + rank * 0.32
+		light.Shadows = false
+		light.Parent = att
+		table.insert(instances, light)
+	end
+
+	-- Tier 2+ (Rare / Epic / Legendary / Mythic): Glowing floor halo ring
+	if rank >= 2 and not lowVFX then
+		local r1 = makeHaloRing("AuraHalo1", 2.3 + rank * 0.28, primary, if rank >= 4 then 0.58 else 0.74, vfxFolder)
+		table.insert(instances, r1)
+		table.insert(rings, { Part = r1, Speed = 1.4, YOffset = -2.65 })
+	end
+
+	-- Tier 3+ (Epic / Legendary / Mythic): Secondary crackling spark / ember layer
+	if rank >= 3 and not lowVFX then
+		local sparks = Instance.new("ParticleEmitter")
+		sparks.Name = "LobbyAuraSparks"
+		sparks.Color = ColorSequence.new(secondary, Color3.fromRGB(255, 255, 255))
+		sparks.LightEmission = 1
+		sparks.Size = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 0.16 + (rank - 2) * 0.05),
+			NumberSequenceKeypoint.new(1, 0),
+		})
+		sparks.Transparency = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 0.1),
+			NumberSequenceKeypoint.new(1, 1),
+		})
+		sparks.Lifetime = NumberRange.new(0.35, 0.75)
+		sparks.Speed = NumberRange.new(3.5, 7.0 + rank)
+		sparks.SpreadAngle = Vector2.new(180, 180)
+		sparks.Drag = 3.5
+		sparks.Rate = 6 + rank * 4
+		sparks.Parent = att
+		table.insert(instances, sparks)
+	end
+
+	-- Tier 4+ (Legendary / Mythic): Counter-rotating outer glyph ring + rising flare crown!
+	if rank >= 4 and not lowVFX then
+		local r2 = makeHaloRing(
+			"AuraHalo2",
+			3.8 + (rank - 4) * 0.5,
+			if rank == 5 then Color3.fromRGB(14, 6, 22) else secondary,
+			if rank == 5 then 0.42 else 0.68,
+			vfxFolder
+		)
+		table.insert(instances, r2)
+		table.insert(rings, { Part = r2, Speed = -2.2, YOffset = -2.72 })
+	end
+
+	-- Tier 5 (MYTHIC EXCLUSIVE!): 4 orbiting 3D Chaos/Glitch Rift Shards + Singularity vortex!
+	if rank == 5 and not lowVFX then
+		local isFatal = styleId == "Speedster_Dark"
+		for i = 1, 4 do
+			local shard = Instance.new("Part")
+			shard.Name = `MythicShard_{i}`
+			shard.Size = if isFatal then Vector3.new(0.42, 0.92, 0.42) else Vector3.new(0.48, 1.05, 0.48)
+			shard.Material = Enum.Material.Neon
+			shard.Color = if i % 2 == 1 then primary else (if isFatal then Color3.fromRGB(16, 6, 22) else secondary)
+			shard.Transparency = 0.12
+			shard.Anchored = true
+			shard.CanCollide = false
+			shard.CanQuery = false
+			shard.CanTouch = false
+			shard.CastShadow = false
+			shard.Parent = vfxFolder
+			table.insert(instances, shard)
+			table.insert(shards, {
+				Part = shard,
+				Radius = 3.25 + (i % 2) * 0.55,
+				Height = (i - 2.5) * 0.65,
+				Speed = if i % 2 == 1 then 2.6 else -2.1,
+				Phase = (i / 4) * math.pi * 2,
+				Tilt = if i % 2 == 1 then 0.35 else -0.35,
+			})
+		end
+	end
+
+	lobbyAuras[target] = {
+		Key = key,
+		Root = root,
+		Rarity = rarity,
+		Instances = instances,
+		Rings = rings,
+		Shards = shards,
+	}
+end
+
+local function buildMatchTrail(target: Player, root: BasePart, primary: Color3, secondary: Color3, rarity: string, styleId: string, lowVFX: boolean)
+	clearMatchTrail(target)
+	local key = `M:{styleId}:{rarity}:{lowVFX}`
+	local instances: { Instance } = {}
+	local trails: { Trail } = {}
+	local helixAtts: { { Top: Attachment, Bot: Attachment, Phase: number, Radius: number } } = {}
+	local wakeEmitter: ParticleEmitter? = nil
+	local glowLight: PointLight? = nil
+
+	local rank = if rarity == "Mythic" then 5
+		elseif rarity == "Legendary" then 4
+		elseif rarity == "Epic" then 3
+		elseif rarity == "Rare" then 2
+		else 1
+
+	local function addRibbon(name: string, halfH: number, colSeq: ColorSequence, life: number, trans0: number, lightEm: number): Trail
+		local a0 = Instance.new("Attachment")
+		a0.Name = `{name}_Top`
+		a0.Position = Vector3.new(0, halfH, 0)
+		a0.Parent = root
+		local a1 = Instance.new("Attachment")
+		a1.Name = `{name}_Bot`
+		a1.Position = Vector3.new(0, -halfH, 0)
+		a1.Parent = root
+
+		local tr = Instance.new("Trail")
+		tr.Name = name
+		tr.Attachment0 = a0
+		tr.Attachment1 = a1
+		tr.Color = colSeq
+		tr.Lifetime = life
+		tr.MinLength = 0.12
+		tr.LightEmission = lightEm
+		tr.FaceCamera = true
+		tr.Transparency = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, trans0),
+			NumberSequenceKeypoint.new(0.65, math.min(0.88, trans0 + 0.42)),
+			NumberSequenceKeypoint.new(1, 1),
+		})
+		tr.WidthScale = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 1),
+			NumberSequenceKeypoint.new(1, 0.08),
+		})
+		tr.Enabled = false
+		tr.Parent = root
+		table.insert(instances, a0)
+		table.insert(instances, a1)
+		table.insert(instances, tr)
+		table.insert(trails, tr)
+		return tr
+	end
+
+	-- Tier 1..5 Main Light Ribbon
+	local outerColor = if rank == 1
+		then ColorSequence.new(primary)
+		elseif rank == 5 then ColorSequence.new({
+			ColorSequenceKeypoint.new(0, Color3.fromRGB(16, 6, 20)),
+			ColorSequenceKeypoint.new(0.28, primary),
+			ColorSequenceKeypoint.new(0.75, secondary),
+			ColorSequenceKeypoint.new(1, primary),
+		})
+		else ColorSequence.new(primary, secondary)
+
+	addRibbon(
+		"MatchTrailOuter",
+		0.72 + rank * 0.18,
+		outerColor,
+		0.24 + rank * 0.06,
+		math.max(0.12, 0.48 - rank * 0.08),
+		if rank >= 2 then 0.94 else 0.65
+	)
+
+	-- Tier 3+ (Epic / Legendary / Mythic): Sharp white-hot inner plasma core filament!
+	if rank >= 3 and not lowVFX then
+		addRibbon(
+			"MatchTrailCore",
+			0.26 + (rank - 3) * 0.08,
+			ColorSequence.new(Color3.fromRGB(255, 255, 255), secondary),
+			0.20 + rank * 0.04,
+			0.08,
+			1.0
+		)
+	end
+
+	-- Tier 5 (MYTHIC EXCLUSIVE!): Live 3D Double-Helix weaving ribbons!
+	if rank == 5 and not lowVFX then
+		for hIdx = 1, 2 do
+			local phase = (hIdx - 1) * math.pi
+			local topA = Instance.new("Attachment")
+			topA.Name = `MythicHelix{hIdx}_A`
+			topA.Position = Vector3.new(1.1, 0.2, 0)
+			topA.Parent = root
+			local botA = Instance.new("Attachment")
+			botA.Name = `MythicHelix{hIdx}_B`
+			botA.Position = Vector3.new(1.1, -0.2, 0)
+			botA.Parent = root
+
+			local hTrail = Instance.new("Trail")
+			hTrail.Name = `MythicHelixTrail_{hIdx}`
+			hTrail.Attachment0 = topA
+			hTrail.Attachment1 = botA
+			hTrail.Color = if hIdx == 1
+				then ColorSequence.new(primary, Color3.fromRGB(255, 255, 255))
+				else ColorSequence.new(Color3.fromRGB(18, 6, 24), secondary)
+			hTrail.Lifetime = 0.48
+			hTrail.MinLength = 0.08
+			hTrail.LightEmission = if hIdx == 1 then 1.0 else 0.7
+			hTrail.FaceCamera = true
+			hTrail.Transparency = NumberSequence.new({
+				NumberSequenceKeypoint.new(0, 0.05),
+				NumberSequenceKeypoint.new(1, 1),
+			})
+			hTrail.WidthScale = NumberSequence.new({
+				NumberSequenceKeypoint.new(0, 1.0),
+				NumberSequenceKeypoint.new(1, 0.05),
+			})
+			hTrail.Enabled = false
+			hTrail.Parent = root
+
+			table.insert(instances, topA)
+			table.insert(instances, botA)
+			table.insert(instances, hTrail)
+			table.insert(trails, hTrail)
+			table.insert(helixAtts, { Top = topA, Bot = botA, Phase = phase, Radius = 1.25 })
+		end
+	end
+
+	-- Tier 3+ Spark / Stardust / Rift Wake Emitter while running!
+	if rank >= 3 and not lowVFX then
+		local wakeAtt = Instance.new("Attachment")
+		wakeAtt.Name = "MatchTrailWakeAtt"
+		wakeAtt.Position = Vector3.new(0, -1.2, 0.6)
+		wakeAtt.Parent = root
+		local em = Instance.new("ParticleEmitter")
+		em.Name = "MatchTrailWake"
+		em.Color = ColorSequence.new(primary, secondary)
+		em.LightEmission = 1
+		em.Size = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 0.22 + (rank - 2) * 0.09),
+			NumberSequenceKeypoint.new(1, 0),
+		})
+		em.Transparency = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 0.15),
+			NumberSequenceKeypoint.new(1, 1),
+		})
+		em.Lifetime = NumberRange.new(0.28, 0.45 + (rank - 2) * 0.1)
+		em.Speed = NumberRange.new(1.5, 4.5)
+		em.SpreadAngle = Vector2.new(65, 65)
+		em.Rate = if rank == 5 then 32 elseif rank == 4 then 20 else 10
+		em.Enabled = false
+		em.Parent = wakeAtt
+		table.insert(instances, wakeAtt)
+		table.insert(instances, em)
+		wakeEmitter = em
+	end
+
+	if rank >= 4 and not lowVFX then
+		local gl = Instance.new("PointLight")
+		gl.Name = "MatchTrailLight"
+		gl.Color = primary
+		gl.Range = 11 + (rank - 3) * 3
+		gl.Brightness = 0
+		gl.Shadows = false
+		gl.Parent = root
+		table.insert(instances, gl)
+		glowLight = gl
+	end
+
+	matchTrails[target] = {
+		Key = key,
+		Root = root,
+		Rarity = rarity,
+		IsMythicOrSuper = rank >= 5,
+		Instances = instances,
+		Trails = trails,
+		HelixAtts = helixAtts,
+		WakeEmitter = wakeEmitter,
+		GlowLight = glowLight,
+	}
+end
+
+local function syncCharacterAura(target: Player)
+	local character = target.Character
+	local root = if character then character:FindFirstChild("HumanoidRootPart") else nil
+	if root == nil or not root:IsA("BasePart") then
+		clearCharacterAura(target)
+		return
+	end
+
+	local inMatch = target:GetAttribute("InMatch") == true
+	local inMenu = target:GetAttribute("InMainMenu") == true
+	local stealthed = target:GetAttribute("KillerStealth") == true
+	local healthState = target:GetAttribute("HealthState")
+	local alive = healthState ~= "Eliminated" and healthState ~= "Escaped" and healthState ~= "Cocooned"
+	local lowVFX = SettingsController.GetBool("LowVFX", false)
+
+	local primary, secondary, rarity, styleId = resolveStyleVisuals(target, inMatch)
+
+	if not inMatch then
+		-- LOBBY MODE: 5-tier Rarity Aura around clean avatar (NO accessories!), no match trail
+		clearMatchTrail(target)
+		if inMenu then
+			clearLobbyAura(target)
+		else
+			local wantKey = `L:{styleId}:{rarity}:{lowVFX}`
+			local cur = lobbyAuras[target]
+			if cur == nil or cur.Root ~= root or cur.Key ~= wantKey then
+				buildLobbyAura(target, root, primary, secondary, rarity, styleId, lowVFX)
+			end
+		end
+	else
+		-- MATCH MODE: Static Lobby Aura OFF -> 5-tier Rarity Movement Light Trail!
+		clearLobbyAura(target)
+		if stealthed or not alive then
+			clearMatchTrail(target)
+		else
+			local wantKey = `M:{styleId}:{rarity}:{lowVFX}`
+			local cur = matchTrails[target]
+			if cur == nil or cur.Root ~= root or cur.Key ~= wantKey then
+				buildMatchTrail(target, root, primary, secondary, rarity, styleId, lowVFX)
+			end
+		end
+	end
+
+	-- Energy Shield / Kinetic Barrier visual dome when active in match!
+	local shieldUntil = target:GetAttribute("EnergyShieldUntil")
+	local shieldHits = target:GetAttribute("EnergyShieldHits")
+	local hasShield = inMatch and alive and type(shieldUntil) == "number" and workspace:GetServerTimeNow() < shieldUntil and type(shieldHits) == "number" and shieldHits > 0
+	if hasShield then
+		local dome = shieldVisuals[target]
+		if dome == nil or dome.Parent ~= root then
+			if dome ~= nil then dome:Destroy() end
+			local sphere = Instance.new("Part")
+			sphere.Name = "EnergyShieldDome"
+			sphere.Shape = Enum.PartType.Ball
+			sphere.Size = Vector3.new(7.2, 7.2, 7.2)
+			sphere.Material = Enum.Material.ForceField
+			sphere.Color = primary
+			sphere.Transparency = 0.35
+			sphere.CanCollide = false
+			sphere.CanQuery = false
+			sphere.CanTouch = false
+			sphere.Massless = true
+			sphere.CastShadow = false
+			sphere.CFrame = root.CFrame
+			sphere.Parent = root
+			local wc = Instance.new("WeldConstraint")
+			wc.Part0 = root
+			wc.Part1 = sphere
+			wc.Parent = sphere
+			shieldVisuals[target] = sphere
+		end
+	elseif shieldVisuals[target] ~= nil then
+		shieldVisuals[target]:Destroy()
+		shieldVisuals[target] = nil
+	end
+end
+
+-- Per-frame update for Lobby 3D Aura rings/Mythic orbiting shards & Match movement-driven Light Trails + 3D Helix!
+local function updateAurasAndTrails()
+	local t = os.clock()
+
+	for plr, rig in lobbyAuras do
+		if plr.Parent == nil or rig.Root.Parent == nil then
+			clearLobbyAura(plr)
+		else
+			local basePos = rig.Root.Position
+			for _, ring in rig.Rings do
+				if ring.Part.Parent ~= nil then
+					local pulse = 1 + math.sin(t * 3.5 + ring.Speed) * 0.06
+					ring.Part.CFrame = CFrame.new(basePos + Vector3.new(0, ring.YOffset, 0))
+						* CFrame.Angles(0, t * ring.Speed, math.rad(90))
+					ring.Part.Transparency = math.clamp(0.48 + math.sin(t * 4) * 0.12, 0.25, 0.85) * pulse
+				end
+			end
+			for _, shard in rig.Shards do
+				if shard.Part.Parent ~= nil then
+					local a = t * shard.Speed + shard.Phase
+					local localOff = Vector3.new(math.cos(a) * shard.Radius, shard.Height + math.sin(t * 3.2 + shard.Phase) * 0.35, math.sin(a) * shard.Radius)
+					local tilted = CFrame.Angles(shard.Tilt, 0, shard.Tilt * 0.6):VectorToWorldSpace(localOff)
+					shard.Part.CFrame = CFrame.new(basePos + tilted) * CFrame.Angles(t * 2.2, -a, t * 1.6)
+				end
+			end
+		end
+	end
+
+	for plr, rig in matchTrails do
+		if plr.Parent == nil or rig.Root.Parent == nil then
+			clearMatchTrail(plr)
+		else
+			local vel = rig.Root.AssemblyLinearVelocity
+			local speed = Vector3.new(vel.X, 0, vel.Z).Magnitude
+			local moving = speed > 4.5 or math.abs(vel.Y) > 10
+			local fast = speed > 24 or plr:GetAttribute("IsSuper") == true
+			for _, tr in rig.Trails do
+				if tr.Parent ~= nil then
+					tr.Enabled = moving
+				end
+			end
+			if rig.WakeEmitter ~= nil and rig.WakeEmitter.Parent ~= nil then
+				rig.WakeEmitter.Enabled = fast
+			end
+			if rig.GlowLight ~= nil and rig.GlowLight.Parent ~= nil then
+				rig.GlowLight.Brightness = if fast then 1.45 elseif moving then 0.75 else 0
+			end
+			if moving and #rig.HelixAtts > 0 then
+				-- Real-time 3D Double-Helix oscillation around runner's body!
+				for _, hx in rig.HelixAtts do
+					local a = t * 13.5 + hx.Phase
+					local ox = math.cos(a) * hx.Radius
+					local oy = math.sin(a) * hx.Radius
+					hx.Top.Position = Vector3.new(ox, oy + 0.18, 0.4)
+					hx.Bot.Position = Vector3.new(ox, oy - 0.18, 0.4)
+				end
+			end
+		end
+	end
+end
+
 local function watchPlayerForTrails(target: Player)
 	target.AttributeChanged:Connect(function(name: string)
-		if name == "HealthState" or name == "InMatch" then
+		if name == "HealthState" or name == "InMatch" or name == "InMainMenu" then
 			syncInjuredTrail(target)
+			syncCharacterAura(target)
+		elseif
+			name == "HeroId"
+			or name == "KillerId"
+			or name == "StyleId"
+			or name == "StyleRarity"
+			or name == "EquippedStyle"
+			or name == "EquippedStyleHero"
+			or name == "EquippedStyleRarity"
+			or name == "IsSuper"
+			or name == "KillerStealth"
+			or name == "EnergyShieldUntil"
+			or name == "EnergyShieldHits"
+		then
+			syncCharacterAura(target)
 		end
 	end)
 	target.CharacterAdded:Connect(function(character: Model)
 		character:WaitForChild("HumanoidRootPart", 5)
 		syncInjuredTrail(target)
+		syncCharacterAura(target)
 	end)
 	syncInjuredTrail(target)
+	syncCharacterAura(target)
 end
 
 --------------------------------------------------------------------------------
@@ -1213,6 +2100,10 @@ local function updateTerrorAndAmbient(dt: number)
 			distance = (killerRoot.Position - myRoot.Position).Magnitude
 			local radiusMult = workspace:GetAttribute("MatchEvent_TerrorRadiusMultiplier")
 			local mult = if type(radiusMult) == "number" and radiusMult > 0 then radiusMult else 1
+			local killerRadiusMult = killer:GetAttribute("TerrorRadiusMultiplier")
+			if type(killerRadiusMult) == "number" and killerRadiusMult > 0 then
+				mult *= killerRadiusMult
+			end
 			local radius = AudioConfig.BaseTerrorRadius * mult
 			if not stealthed and distance < radius then
 				inRadius = true
@@ -1305,6 +2196,180 @@ end
 -- GameVFX dispatch (upgraded with custom SFX, multi-layer rings & music ducking)
 --------------------------------------------------------------------------------
 
+local EMERALD_SPECS = {
+	{ Name = "Emerald_Red", Color = Color3.fromRGB(255, 42, 58) },
+	{ Name = "Emerald_Blue", Color = Color3.fromRGB(48, 130, 255) },
+	{ Name = "Emerald_Yellow", Color = Color3.fromRGB(255, 225, 45) },
+	{ Name = "Emerald_Green", Color = Color3.fromRGB(45, 235, 110) },
+	{ Name = "Emerald_Cyan", Color = Color3.fromRGB(55, 240, 255) },
+	{ Name = "Emerald_Purple", Color = Color3.fromRGB(185, 65, 255) },
+	{ Name = "Emerald_White", Color = Color3.fromRGB(245, 250, 255) },
+}
+
+-- 3-beat 7 Rift Shards orbiting & converging vortex for Super Transformation!
+local function playSuperEmeraldOrbitVFX(startPos: Vector3, data: { [string]: any }?)
+	local targetUserId = if data and type(data.UserId) == "number" then data.UserId else 0
+	local duration = if data and type(data.Duration) == "number" then data.Duration else 1.75
+	local liftY = if data and type(data.LiftY) == "number" then data.LiftY else 7.0
+	local targetPlayer = if targetUserId ~= 0 then Players:GetPlayerByUserId(targetUserId) else nil
+
+	play2D(SOUNDS.SuperRise, 0.72, 0.94, busSFX)
+	triggerMusicDuck(0.56, duration + 1.0)
+	spawnRing(CFrame.new(startPos + Vector3.new(0, 0.5, 0)), Color3.fromRGB(255, 225, 85), 14, 0.55, 0.38)
+
+	local container = Instance.new("Folder")
+	container.Name = "SuperEmeraldOrbitVFX"
+	container.Parent = getClientVFXFolder()
+
+	local repProps = ReplicatedStorage:FindFirstChild("WorldProps")
+	local emFolder = if repProps then repProps:FindFirstChild("ChaosEmeralds") else nil
+
+	local gems: { BasePart } = {}
+	for idx, spec in EMERALD_SPECS do
+		local tmpl = if emFolder then emFolder:FindFirstChild(spec.Name) else nil
+		local gem: BasePart
+		if tmpl ~= nil and tmpl:IsA("BasePart") then
+			gem = tmpl:Clone()
+			gem.Size = tmpl.Size * 0.72
+		else
+			local fallback = Instance.new("Part")
+			fallback.Shape = Enum.PartType.Ball
+			fallback.Size = Vector3.new(1.3, 1.3, 1.3)
+			fallback.Material = Enum.Material.Neon
+			fallback.Color = spec.Color
+			gem = fallback
+		end
+		gem.Name = `Orbit_{spec.Name}`
+		gem.Anchored = true
+		gem.CanCollide = false
+		gem.CanQuery = false
+		gem.CanTouch = false
+		gem.CastShadow = false
+		gem.Color = spec.Color
+		gem.Parent = container
+
+		-- Glowing ribbon trail behind each orbiting Rift Shard
+		local a0 = Instance.new("Attachment")
+		a0.Position = Vector3.new(0, 0.45, 0)
+		a0.Parent = gem
+		local a1 = Instance.new("Attachment")
+		a1.Position = Vector3.new(0, -0.45, 0)
+		a1.Parent = gem
+		local trail = Instance.new("Trail")
+		trail.Attachment0 = a0
+		trail.Attachment1 = a1
+		trail.Color = ColorSequence.new(spec.Color, Color3.new(1, 1, 1))
+		trail.LightEmission = 1
+		trail.Lifetime = 0.42
+		trail.Transparency = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 0.1),
+			NumberSequenceKeypoint.new(1, 1),
+		})
+		trail.Parent = gem
+
+		if gem:FindFirstChildOfClass("PointLight") == nil then
+			local pl = Instance.new("PointLight")
+			pl.Color = spec.Color
+			pl.Brightness = 1.8
+			pl.Range = 14
+			pl.Parent = gem
+		end
+
+		table.insert(gems, gem)
+	end
+
+	-- Rising golden aura sparks around the curled character
+	local corePart = Instance.new("Part")
+	corePart.Name = "TransformChargeCore"
+	corePart.Anchored = true
+	corePart.CanCollide = false
+	corePart.CanQuery = false
+	corePart.CanTouch = false
+	corePart.Transparency = 1
+	corePart.Size = Vector3.one
+	corePart.Position = startPos
+	corePart.Parent = container
+
+	local chargeLight = Instance.new("PointLight")
+	chargeLight.Color = Color3.fromRGB(255, 225, 80)
+	chargeLight.Brightness = 1.5
+	chargeLight.Range = 22
+	chargeLight.Parent = corePart
+
+	local chargeSparks = Instance.new("ParticleEmitter")
+	chargeSparks.Color = ColorSequence.new(Color3.fromRGB(255, 235, 110), Color3.fromRGB(255, 180, 40))
+	chargeSparks.LightEmission = 1
+	chargeSparks.Size = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 0.45),
+		NumberSequenceKeypoint.new(1, 0),
+	})
+	chargeSparks.Lifetime = NumberRange.new(0.25, 0.55)
+	chargeSparks.Speed = NumberRange.new(6, 16)
+	chargeSparks.SpreadAngle = Vector2.new(180, 180)
+	chargeSparks.Rate = 28
+	chargeSparks.Parent = corePart
+
+	local startedAt = os.clock()
+	local angle = 0
+	local lastT = startedAt
+	local conn: RBXScriptConnection? = nil
+	conn = RunService.RenderStepped:Connect(function()
+		local now = os.clock()
+		local dt = math.clamp(now - lastT, 0.001, 0.05)
+		lastT = now
+		local elapsedT = now - startedAt
+		local alpha = math.clamp(elapsedT / duration, 0, 1)
+
+		-- Track the live levitating Chosen character position
+		local center = startPos + Vector3.new(0, liftY * math.min(1, elapsedT / 0.85), 0)
+		if targetPlayer ~= nil and targetPlayer.Character ~= nil then
+			local r = targetPlayer.Character:FindFirstChild("HumanoidRootPart")
+			if r ~= nil and r:IsA("BasePart") then
+				center = r.Position
+			end
+		end
+		corePart.Position = center
+		chargeLight.Brightness = 1.5 + alpha * 4.5
+		chargeSparks.Rate = 24 + alpha * 55
+
+		-- Beat 1 (0..0.48): wide orbit R=11 accelerating 2.2->4.8 rad/s
+		-- Beat 2 (0.48..1.0): explosive inward spiral R=11->0.9 at 4.8->13.5 rad/s!
+		local omega: number
+		local radius: number
+		local tilt: number
+		if alpha < 0.48 then
+			local p = alpha / 0.48
+			omega = 2.2 + p * 2.6
+			radius = 11.0 - p * 1.2
+			tilt = p * 0.25
+		else
+			local p = (alpha - 0.48) / 0.52
+			local easeIn = p * p
+			omega = 4.8 + easeIn * 9.5
+			radius = 9.8 * (1 - easeIn * 0.90)
+			tilt = 0.25 + math.sin(p * math.pi) * 0.35
+		end
+		angle += omega * dt
+
+		for idx, gem in gems do
+			local a = angle + ((idx - 1) / 7) * math.pi * 2
+			local yWave = math.sin(a * 2 + elapsedT * 4.5) * (1.35 * (1 - alpha * 0.7))
+			local localOff = Vector3.new(math.cos(a) * radius, yWave, math.sin(a) * radius)
+			local tiltedOff = (CFrame.Angles(tilt, 0, tilt * 0.5)):VectorToWorldSpace(localOff)
+			gem.CFrame = CFrame.new(center + tiltedOff) * CFrame.Angles(0, -a * 1.8, elapsedT * 1.4)
+		end
+
+		if alpha >= 1 or container.Parent == nil then
+			if container.Parent ~= nil then
+				container:Destroy()
+			end
+			if conn ~= nil then
+				conn:Disconnect()
+			end
+		end
+	end)
+end
+
 local function handleVFX(effectType: string, position: Vector3, extra: any)
 	local data = if type(extra) == "table" then extra :: { [string]: any } else nil
 	if effectType == "RingPickup" then
@@ -1340,12 +2405,16 @@ local function handleVFX(effectType: string, position: Vector3, extra: any)
 		spawnPillar(position, Color3.fromRGB(235, 45, 55), 55, 0.9)
 		spawnShockwave(position, Color3.fromRGB(255, 195, 70), 18, 0.48)
 		triggerMusicDuck(0.42, 0.75)
+	elseif effectType == "SuperTransformStart" then
+		playSuperEmeraldOrbitVFX(position, data)
 	elseif effectType == "SuperTransform" then
-		play2D(SOUNDS.SuperTransform, 0.82, 1.0, busSFX)
-		spawnPillar(position, Color3.fromRGB(255, 220, 60), 72, 1.15)
-		spawnShockwave(position, Color3.fromRGB(255, 230, 80), 26, 0.6)
-		spawnBurst(position, Color3.fromRGB(255, 235, 120), 34, 24, 0.75)
-		triggerMusicDuck(0.62, 1.15)
+		play2D(SOUNDS.SuperTransform, 0.86, 1.0, busSFX)
+		play2D(SOUNDS.SuperAwaken, 0.72, 1.0, busSFX)
+		spawnPillar(position, Color3.fromRGB(255, 224, 65), 88, 1.25)
+		spawnShockwave(position, Color3.fromRGB(255, 230, 80), 28, 0.65)
+		spawnShockwave(position, Color3.fromRGB(255, 252, 220), 20, 0.45)
+		spawnBurst(position, Color3.fromRGB(255, 238, 130), 48, 28, 0.85)
+		triggerMusicDuck(0.65, 1.25)
 	elseif effectType == "SuperHit" then
 		play3D(SOUNDS.Shockwave, position, 0.82, 1.12, 115, busSFX)
 		spawnShockwave(position, Color3.fromRGB(255, 215, 65), 12, 0.28)
@@ -1353,51 +2422,285 @@ local function handleVFX(effectType: string, position: Vector3, extra: any)
 		triggerMusicDuck(0.36, 0.45)
 	elseif effectType == "ChaosBurst" then
 		local r = if data and type(data.Radius) == "number" then data.Radius else 16
-		play3D(SOUNDS.Shockwave, position, 0.84, 1.02, 120, busSFX)
-		play3D(SOUNDS.ElectricBlast, position, 0.52, 1.15, 110, busSFX)
+		local isCaster = data ~= nil and data.UserId == player.UserId
+		if isCaster then
+			play2D(SOUNDS.Shockwave, 0.90, 1.02, busSFX)
+			play2D(SOUNDS.ElectricBlast, 0.62, 1.18, busSFX)
+		else
+			play3D(SOUNDS.Shockwave, position, 0.86, 1.02, 140, busSFX)
+			play3D(SOUNDS.ElectricBlast, position, 0.56, 1.15, 130, busSFX)
+		end
 		spawnShockwave(position, Color3.fromRGB(255, 215, 65), r, 0.38)
 		spawnBurst(position, Color3.fromRGB(255, 230, 95), 28, 24, 0.55)
 		triggerMusicDuck(0.42, 0.55)
 	elseif effectType == "AuraDash" then
-		play3D(SOUNDS.HomingDash, position, 0.72, 1.08, 85, busSFX)
+		local isCaster = data ~= nil and data.UserId == player.UserId
+		if isCaster then
+			play2D(SOUNDS.HomingDash, 0.82, 1.08, busSFX)
+		else
+			play3D(SOUNDS.HomingDash, position, 0.76, 1.08, 100, busSFX)
+		end
 		spawnRing(CFrame.new(position), Color3.fromRGB(255, 230, 90), 5.5, 0.24, 0.3)
 		spawnBurst(position, Color3.fromRGB(255, 230, 90), 16, 16, 0.35)
 	elseif effectType == "StunnerBash" then
 		local r = if data and type(data.Radius) == "number" then data.Radius else 11
-		play3D(SOUNDS.KillerSmash, position, 0.76, 1.12, 95, busSFX)
+		play3D(SOUNDS.KillerSmash, position, 0.80, 1.12, 110, busSFX)
 		spawnShockwave(position, Color3.fromRGB(255, 140, 45), r, 0.32)
 		spawnBurst(position, Color3.fromRGB(255, 170, 65), 18, 16, 0.45)
 	elseif effectType == "TelekineticWave" then
-		play3D(SOUNDS.ElectricBlast, position, 0.64, 1.42, 95, busSFX)
+		play3D(SOUNDS.ElectricBlast, position, 0.72, 1.42, 110, busSFX)
 		spawnShockwave(position, Color3.fromRGB(100, 245, 235), 14, 0.36)
 		spawnBurst(position, Color3.fromRGB(100, 245, 235), 20, 18, 0.45)
 	elseif effectType == "KillerStunned" then
-		play3D(SOUNDS.KillerSmash, position, 0.70, 1.15, 95, busSFX)
+		play3D(SOUNDS.KillerSmash, position, 0.76, 1.15, 110, busSFX)
 		spawnBurst(position, Color3.fromRGB(255, 220, 60), 18, 15, 0.5)
 	elseif effectType == "KillerSurge" then
 		local c = if data and typeof(data.Color) == "Color3" then data.Color else Color3.fromRGB(230, 35, 55)
-		play3D(SOUNDS.KillerSurge, position, 0.74, 0.96, 105, busSFX)
+		local isCaster = data ~= nil and data.UserId == player.UserId
+		if isCaster then
+			play2D(SOUNDS.KillerSurge, 0.88, 0.96, busSFX)
+			play2D(SOUNDS.BoostPad, 0.52, 0.84, busSFX)
+		else
+			play3D(SOUNDS.KillerSurge, position, 0.82, 0.96, 130, busSFX)
+		end
 		spawnRing(CFrame.new(position), c, 6.5, 0.28, 0.35)
 		spawnBurst(position, c, 20, 16, 0.45)
 	elseif effectType == "StealthSmoke" then
-		play3D(SOUNDS.GlitchStatic, position, 0.48, 0.85, 75, busSFX)
+		local isCaster = data ~= nil and data.UserId == player.UserId
+		if isCaster then
+			play2D(SOUNDS.GlitchStatic, 0.65, 0.82, busSFX)
+			play2D(SOUNDS.LoopRush, 0.45, 0.72, busSFX)
+		else
+			play3D(SOUNDS.GlitchStatic, position, 0.58, 0.85, 95, busSFX)
+		end
 		spawnBurst(position, Color3.fromRGB(40, 20, 55), 24, 10, 0.7)
 	elseif effectType == "VoidShockwave" then
 		local r = if data and type(data.Radius) == "number" then data.Radius else 24
-		play3D(SOUNDS.Shockwave, position, 0.88, 0.82, 130, busSFX)
-		play3D(SOUNDS.ElectricBlast, position, 0.52, 0.68, 120, busSFX)
+		local isCaster = data ~= nil and data.UserId == player.UserId
+		if isCaster then
+			play2D(SOUNDS.Shockwave, 0.94, 0.82, busSFX)
+			play2D(SOUNDS.ElectricBlast, 0.64, 0.68, busSFX)
+		else
+			play3D(SOUNDS.Shockwave, position, 0.88, 0.82, 140, busSFX)
+			play3D(SOUNDS.ElectricBlast, position, 0.58, 0.68, 130, busSFX)
+		end
 		spawnShockwave(position, Color3.fromRGB(155, 35, 210), r, 0.48)
 		spawnBurst(position, Color3.fromRGB(185, 55, 245), 28, 20, 0.6)
 		triggerMusicDuck(0.45, 0.6)
 	elseif effectType == "JuggernautShell" then
-		play3D(SOUNDS.Shockwave, position, 0.70, 0.78, 95, busSFX)
+		local isCaster = data ~= nil and data.UserId == player.UserId
+		if isCaster then
+			play2D(SOUNDS.Shockwave, 0.82, 0.76, busSFX)
+			play2D(SOUNDS.ElectricBlast, 0.48, 0.88, busSFX)
+		else
+			play3D(SOUNDS.Shockwave, position, 0.76, 0.78, 110, busSFX)
+		end
 		spawnShockwave(position, Color3.fromRGB(190, 50, 255), 10, 0.36)
 	elseif effectType == "SnarePlaced" then
-		play3D(SOUNDS.Click, position, 0.45, 0.8, 55, busSFX)
-		spawnBurst(position, Color3.fromRGB(240, 105, 30), 10, 8, 0.4)
+		local isCaster = data ~= nil and data.UserId == player.UserId
+		playPhase2Sfx("ABL_CursedPlushGiggle", {
+			{ Id = SOUNDS.GlitchStatic, Vol = 0.50, Pitch = 1.28 },
+		}, position, isCaster, 85, 0.72)
+		spawnBurst(position, Color3.fromRGB(240, 105, 30), 12, 8, 0.4)
 	elseif effectType == "SnareTriggered" then
-		play3D(SOUNDS.GlitchStatic, position, 0.72, 1.18, 95, busSFX)
+		playPhase2Sfx("ABL_CursedPlushGiggle", {
+			{ Id = SOUNDS.GlitchStatic, Vol = 0.74, Pitch = 1.18 },
+		}, position, false, 110, 0.86)
 		spawnShockwave(position, Color3.fromRGB(245, 95, 25), 8, 0.3)
+	elseif effectType == "HeroAbility" then
+		local sfxName = if data and type(data.Sfx) == "string" then data.Sfx else ""
+		local abilityId = if data and type(data.AbilityId) == "string" then data.AbilityId else ""
+		local casterUid = if data and type(data.UserId) == "number" then data.UserId else 0
+		local isLocalCaster = casterUid ~= 0 and casterUid == player.UserId
+		local col = if data and typeof(data.Color) == "Color3" then data.Color else Color3.fromRGB(72, 224, 255)
+		local rng = if data and type(data.Range) == "number" then math.clamp(data.Range, 8, 28) else 12
+
+		local casterPlr = if casterUid ~= 0 then Players:GetPlayerByUserId(casterUid) else nil
+		local casterRoot = if casterPlr and casterPlr.Character then casterPlr.Character:FindFirstChild("HumanoidRootPart") else nil
+		local function playAbilityLayer(soundId: string, vol: number, pitch: number)
+			if soundId == "" then
+				return
+			end
+			if isLocalCaster then
+				play2D(soundId, vol, pitch, busSFX)
+			elseif casterRoot ~= nil and casterRoot:IsA("BasePart") then
+				-- Attach 3D sound directly to moving caster RootPart so it travels with them!
+				local s = Instance.new("Sound")
+				s.SoundId = soundId
+				s.Volume = vol * 0.9
+				s.PlaybackSpeed = pitch
+				s.RollOffMode = Enum.RollOffMode.InverseTapered
+				s.RollOffMinDistance = 10
+				s.RollOffMaxDistance = 140
+				s.SoundGroup = busSFX
+				s.Parent = casterRoot
+				s:Play()
+				s.Ended:Once(function()
+					s:Destroy()
+				end)
+				Debris:AddItem(s, 8)
+			else
+				play3D(soundId, position, vol * 0.85, pitch, 140, busSFX)
+			end
+		end
+
+		if sfxName ~= "" and Sfx.has(sfxName) then
+			local soundId = (GameConfigs.Audio.Sfx :: { [string]: string })[sfxName]
+			if soundId ~= nil and soundId ~= "" then
+				playAbilityLayer(soundId, 0.92, 1.0)
+			end
+		end
+
+		-- Punchy signature Phase 2 SFX layer tailored to each Hero's iconic skill!
+		if abilityId == "PikoHammerSmash" then
+			playPhase2Sfx("ABL_PikoHammerSmash", {
+				{ Id = SOUNDS.KillerSmash, Vol = 0.86, Pitch = 1.08 },
+				{ Id = SOUNDS.Spring, Vol = 0.38, Pitch = 1.32 },
+			}, position, isLocalCaster, 140, 0.92)
+			triggerMusicDuck(0.32, 0.48)
+		elseif abilityId == "BassDrop" then
+			playPhase2Sfx("ABL_BassDrop", {
+				{ Id = SOUNDS.Shockwave, Vol = 0.90, Pitch = 0.72 },
+				{ Id = SOUNDS.KillerSmash, Vol = 0.60, Pitch = 0.76 },
+			}, position, isLocalCaster, 150, 0.94)
+			triggerMusicDuck(0.36, 0.52)
+		elseif abilityId == "FireTornado" then
+			playPhase2Sfx("ABL_FireTornado", {
+				{ Id = SOUNDS.LoopRush, Vol = 0.80, Pitch = 0.92 },
+				{ Id = SOUNDS.Shockwave, Vol = 0.62, Pitch = 1.22 },
+			}, position, isLocalCaster, 145, 0.90)
+			triggerMusicDuck(0.28, 0.45)
+		elseif abilityId == "PsychicHold" then
+			playPhase2Sfx("ABL_PsychicHold", {
+				{ Id = SOUNDS.ElectricBlast, Vol = 0.64, Pitch = 1.48 },
+				{ Id = SOUNDS.SuperRise, Vol = 0.58, Pitch = 1.12 },
+			}, position, isLocalCaster, 140, 0.88)
+			triggerMusicDuck(0.26, 0.45)
+		elseif abilityId == "HealPulse" then
+			playPhase2Sfx("ABL_HealPulse", {
+				{ Id = SOUNDS.AltarComplete, Vol = 0.62, Pitch = 1.28 },
+				{ Id = SOUNDS.RingPickup, Vol = 0.52, Pitch = 1.18 },
+			}, position, isLocalCaster, 130, 0.86)
+		elseif abilityId == "SpinCharge" or abilityId == "Overclock" or abilityId == "FlameDash" or abilityId == "BreakawayBurst" or abilityId == "AdrenalineRush" or abilityId == "QuickStep" then
+			playAbilityLayer(SOUNDS.BoostPad, 0.62, 1.12)
+			spawnRing(CFrame.new(position + Vector3.new(0, 1, 0)), col, 7.5, 0.32, 0.36)
+		elseif abilityId == "PhaseWarp" then
+			playAbilityLayer(SOUNDS.HomingDash, 0.78, 1.24)
+			playAbilityLayer(SOUNDS.ElectricBlast, 0.48, 1.32)
+			spawnPillar(position, col, 32, 0.42)
+		elseif abilityId == "CounterGuard" or abilityId == "KineticBarrier" or abilityId == "ScaleGuard" then
+			playAbilityLayer(SOUNDS.ElectricBlast, 0.56, 1.38)
+			spawnRing(CFrame.new(position + Vector3.new(0, 1.5, 0)), col, 9.0, 0.40, 0.38)
+		elseif abilityId == "ChaosSpear" or abilityId == "TelekineticPush" then
+			playAbilityLayer(SOUNDS.Shockwave, 0.72, 1.18)
+			triggerMusicDuck(0.28, 0.45)
+		elseif abilityId == "PropellerLift" or abilityId == "Levitate" or abilityId == "EarGlide" or abilityId == "HammerVault" then
+			playAbilityLayer(SOUNDS.LoopRush, 0.66, 1.22)
+		elseif abilityId == "RingDrop" or abilityId == "RingMagnet" or abilityId == "EmeraldLink" then
+			playAbilityLayer(SOUNDS.Ping, 0.68, 1.15)
+		elseif abilityId == "GuardBash" or abilityId == "EarthquakeSlam" then
+			playAbilityLayer(SOUNDS.KillerSmash, 0.84, 1.02)
+			triggerMusicDuck(0.32, 0.48)
+		end
+
+		AbilityVFX.Handle("HeroAbility", position, data)
+		spawnShockwave(position, col, rng, 0.38)
+		spawnBurst(position, col, 22, 18, 0.48)
+	elseif effectType == "CounterParry" then
+		playPhase2Sfx("ABL_CounterGuardParry", {
+			{ Id = SOUNDS.KillerSmash, Vol = 0.88, Pitch = 1.22 },
+			{ Id = SOUNDS.ElectricBlast, Vol = 0.74, Pitch = 1.42 },
+		}, position, false, 150, 0.94)
+		playPhase2Sfx("ABL_ComicHitConfirm", { { Id = SOUNDS.Click, Vol = 0.45, Pitch = 1.35 } }, position, false, 120, 0.72)
+		AbilityVFX.Handle(effectType, position, data)
+		triggerMusicDuck(0.38, 0.52)
+	elseif effectType == "CrimsonPursuitTelegraph" then
+		local isTarget = data ~= nil and data.TargetUserId == player.UserId
+		local isCaster = data ~= nil and data.UserId == player.UserId
+		playPhase2Sfx("ABL_CrimsonPursuitLock", {
+			{ Id = SOUNDS.GlitchStatic, Vol = 0.88, Pitch = 0.72 },
+			{ Id = SOUNDS.ElectricBlast, Vol = 0.64, Pitch = 0.62 },
+		}, position, isTarget or isCaster, 170, 0.94)
+		AbilityVFX.Handle(effectType, position, data)
+		triggerMusicDuck(0.48, 0.82)
+	elseif effectType == "CrimsonPursuitStart" then
+		playPhase2Sfx("ABL_CrimsonPursuitFlight", {
+			{ Id = SOUNDS.HomingDash, Vol = 0.92, Pitch = 0.74 },
+			{ Id = SOUNDS.LoopRush, Vol = 0.82, Pitch = 0.82 },
+		}, position, false, 185, 0.92)
+		AbilityVFX.Handle(effectType, position, data)
+	elseif effectType == "CrimsonPursuitImpact" then
+		playPhase2Sfx("ABL_CrimsonPursuitImpact", {
+			{ Id = SOUNDS.KillerSmash, Vol = 0.96, Pitch = 0.80 },
+			{ Id = SOUNDS.Shockwave, Vol = 0.86, Pitch = 0.88 },
+		}, position, false, 170, 0.98)
+		playPhase2Sfx("ABL_ComicHitConfirm", { { Id = SOUNDS.Click, Vol = 0.50, Pitch = 1.10 } }, position, false, 140, 0.78)
+		AbilityVFX.Handle(effectType, position, data)
+		triggerMusicDuck(0.48, 0.62)
+	elseif effectType == "CrimsonPursuitEnd" then
+		play3D(SOUNDS.GlitchStatic, position, 0.62, 0.65, 120, busSFX)
+		AbilityVFX.Handle(effectType, position, data)
+	elseif effectType == "MimicTransform" then
+		local toTrueForm = data ~= nil and (data.ToForm == "TrueForm" or data.ToTrueForm == true)
+		if toTrueForm then
+			playPhase2Sfx("ABL_MimicTransform", {
+				{ Id = SOUNDS.Shockwave, Vol = 0.95, Pitch = 0.66 },
+				{ Id = SOUNDS.GlitchStatic, Vol = 0.82, Pitch = 0.72 },
+			}, position, false, 185, 0.96)
+			triggerMusicDuck(0.55, 0.95)
+		else
+			playPhase2Sfx("ABL_MimicRevert", {
+				{ Id = SOUNDS.LoopRush, Vol = 0.70, Pitch = 1.24 },
+				{ Id = SOUNDS.GlitchStatic, Vol = 0.55, Pitch = 1.05 },
+			}, position, false, 140, 0.82)
+		end
+		AbilityVFX.Handle(effectType, position, data)
+	elseif effectType == "BlackSunPounce" or effectType == "BlackSunSlam" then
+		if effectType == "BlackSunSlam" then
+			playPhase2Sfx("ABL_BlackSunPounce", {
+				{ Id = SOUNDS.KillerSmash, Vol = 0.94, Pitch = 0.74 },
+				{ Id = SOUNDS.Shockwave, Vol = 0.78, Pitch = 0.82 },
+			}, position, false, 165, 0.96)
+			triggerMusicDuck(0.44, 0.58)
+		else
+			play3D(SOUNDS.HomingDash, position, 0.86, 0.78, 150, busSFX)
+		end
+		AbilityVFX.Handle(effectType, position, data)
+	elseif effectType == "SpinJump" or effectType == "CrimsonSpin" then
+		local isCaster = data ~= nil and data.UserId == player.UserId
+		playPhase2Sfx("ABL_SpinJump", {
+			{ Id = SOUNDS.BoostPad, Vol = 0.56, Pitch = 1.32 },
+			{ Id = SOUNDS.Jump, Vol = 0.50, Pitch = 1.18 },
+		}, position, isCaster, 115, 0.84)
+		AbilityVFX.Handle(effectType, position, data)
+	elseif effectType == "RingBoostStart" or effectType == "RingBoostStop" or effectType == "QuickStepArrival" or effectType == "RingMagnetPulse" then
+		local isCaster = data ~= nil and data.UserId == player.UserId
+		if effectType == "RingBoostStart" then
+			playPhase2Sfx("ABL_RingBoostIgnite", {
+				{ Id = SOUNDS.BoostPad, Vol = 0.78, Pitch = 1.22 },
+				{ Id = SOUNDS.Shockwave, Vol = 0.44, Pitch = 1.34 },
+			}, position, isCaster, 130, 0.88)
+		elseif effectType == "QuickStepArrival" then
+			play3D(SOUNDS.HomingDash, position, 0.66, 1.26, 110, busSFX)
+		elseif effectType == "RingMagnetPulse" then
+			if isCaster then
+				play2D(SOUNDS.RingPickup, 0.78, 1.16, busSFX)
+			else
+				play3D(SOUNDS.RingPickup, position, 0.65, 1.16, 100, busSFX)
+			end
+		end
+		AbilityVFX.Handle(effectType, position, data)
+	elseif effectType == "ShieldBlock" then
+		local blockId = (GameConfigs.Audio.Sfx :: { [string]: string }).ABL_ShieldBlock
+		if blockId ~= nil and blockId ~= "" then
+			play3D(blockId, position, 0.92, 1.0, 130, busSFX)
+		end
+		play3D(SOUNDS.Shockwave, position, 0.65, 1.25, 120, busSFX)
+		spawnShockwave(position, Color3.fromRGB(110, 245, 255), 11, 0.30)
+		spawnBurst(position, Color3.fromRGB(255, 245, 165), 24, 20, 0.45)
+	elseif effectType == "AwakenReady" then
+		spawnRing(CFrame.new(position), Color3.fromRGB(255, 218, 62), 10, 0.5, 0.55)
+		spawnBurst(position, Color3.fromRGB(255, 232, 96), 24, 16, 0.65)
 	end
 end
 
@@ -1417,6 +2720,10 @@ function AudioVFXController.Start()
 	player.AttributeChanged:Connect(function(attrName: string)
 		if attrName == "Setting_MusicVolume" or attrName == "Setting_SFXVolume" or attrName == "Setting_TerrorVolume" then
 			syncBusVolumes()
+		elseif attrName == "Setting_LowVFX" then
+			for _, plr in Players:GetPlayers() do
+				syncCharacterAura(plr)
+			end
 		end
 	end)
 
@@ -1436,6 +2743,12 @@ function AudioVFXController.Start()
 	hbEQ.LowGain = 0
 	hbEQ.Parent = hb
 	heartbeatEQ = hbEQ
+
+	-- Continuous character movement & signature passive audio loops (routed cleanly to SFX bus!)
+	ringBoostLoopSound = makeLoopSound("RingBoostLoop", "ABL_RingBoostLoop", SOUNDS.LoopRush, busSFX :: SoundGroup)
+	propellerLoopSound = makeLoopSound("PropellerLiftLoop", "ABL_PropellerLiftLoop", SOUNDS.LoopRush, busSFX :: SoundGroup)
+	hoverGlideLoopSound = makeLoopSound("HoverSkateLoop", "ABL_HoverSkateLoop", SOUNDS.StormWind, busSFX :: SoundGroup)
+	pursuitFlightLoopSound = makeLoopSound("CrimsonPursuitLoop", "ABL_CrimsonPursuitFlight", SOUNDS.LoopRush, busSFX :: SoundGroup)
 
 	-- Dual adaptive soundtrack channels (routed through MusicDuck -> Music -> Master)
 	local chA = Instance.new("Sound")
@@ -1494,18 +2807,22 @@ function AudioVFXController.Start()
 	end
 	player.CharacterAdded:Connect(function(character: Model)
 		lastFootPos = nil
-		strideAccum = 0
+		distSinceFootMotion = 0
+		footTrackChar = nil
 		speedTrailObj = nil
 		speedTrailChar = nil
 		task.spawn(muteDefaultRunningSound, character)
 	end)
 
-	-- Injured glitch trails for current and future players
+	-- Injured glitch trails & personal Hero/Killer auras for current and future players
 	for _, other in Players:GetPlayers() do
 		watchPlayerForTrails(other)
 	end
 	Players.PlayerAdded:Connect(watchPlayerForTrails)
-	Players.PlayerRemoving:Connect(clearInjuredTrail)
+	Players.PlayerRemoving:Connect(function(leaving: Player)
+		clearInjuredTrail(leaving)
+		clearCharacterAura(leaving)
+	end)
 
 	-- Traversal & physics SFX / VFX hooks from MovementController
 	MovementController.OnMovementEvent(function(eventName, data)
@@ -1637,12 +2954,14 @@ function AudioVFXController.Start()
 		updateTerrorAndAmbient(safeDt)
 		updateMusicDuck(safeDt)
 		updateFootsteps()
+		updateCharacterMovementLoops(safeDt)
 	end)
 
 	RunService.RenderStepped:Connect(function(dt: number)
 		local safeDt = math.clamp(dt, 0, 0.1)
 		updateSpeedVisuals(safeDt)
 		updateStormAtmosphere(safeDt)
+		updateAurasAndTrails()
 	end)
 end
 

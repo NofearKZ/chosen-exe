@@ -201,8 +201,47 @@ function InteractionController.SetTouchInteract(held: boolean)
 	end
 end
 
-function InteractionController.TriggerKillerAttack()
-	triggerAttack()
+local function isPointerOverInteractiveUI(screenPos: Vector3): boolean
+	if UserInputService:GetFocusedTextBox() ~= nil then
+		return true
+	end
+	local playerGui = player:FindFirstChildOfClass("PlayerGui")
+	if playerGui == nil then
+		return false
+	end
+	local hits = playerGui:GetGuiObjectsAtPosition(screenPos.X, screenPos.Y)
+	for _, obj in hits do
+		if obj.Visible then
+			if obj:IsA("GuiButton") or obj:IsA("TextBox") then
+				return true
+			end
+			-- Treat visible modal panels (e.g. Settings, Lobby panels) as blocking clicks
+			local guiRoot = obj:FindFirstAncestorOfClass("ScreenGui")
+			if guiRoot ~= nil and (guiRoot.Name == "SettingsGui" or guiRoot.Name == "LobbyGui" or guiRoot.Name == "DraftGui") then
+				if obj.BackgroundTransparency < 0.95 then
+					return true
+				end
+			end
+		end
+	end
+	return false
+end
+
+function InteractionController.TriggerKillerAttack(): boolean
+	if not inMatch() or not isKiller() then
+		return false
+	end
+	local now = os.clock()
+	if now - lastAttackAt >= HealthConfig.KillerAttackCooldownSeconds then
+		lastAttackAt = now
+		Remotes.Events.KillerAttack:FireServer()
+		return true
+	end
+	return false
+end
+
+function InteractionController.GetAttackCooldownRemaining(): number
+	return math.max(0, (lastAttackAt + HealthConfig.KillerAttackCooldownSeconds) - os.clock())
 end
 
 function InteractionController.GetActiveHoldKind(): TargetKind?
@@ -234,14 +273,22 @@ function InteractionController.Start()
 	})
 
 	UserInputService.InputBegan:Connect(function(input: InputObject, gameProcessed: boolean)
-		if gameProcessed or not inMatch() then
+		if not inMatch() then
+			return
+		end
+		if input.UserInputType == Enum.UserInputType.MouseButton1 and isKiller() then
+			-- Allow LMB Killer attack unless the user actually clicked a real UI button/textbox/modal
+			if not gameProcessed or not isPointerOverInteractiveUI(input.Position) then
+				triggerAttack()
+			end
+			return
+		end
+		if gameProcessed then
 			return
 		end
 		if input.KeyCode == Enum.KeyCode.E then
 			holdingE = true
 			triggerKickIfReady()
-		elseif input.UserInputType == Enum.UserInputType.MouseButton1 and isKiller() then
-			triggerAttack()
 		end
 	end)
 

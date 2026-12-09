@@ -15,6 +15,7 @@
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local ServerStorage = game:GetService("ServerStorage")
 
 local GameConfigs = require(ReplicatedStorage.Shared.Configs.GameConfigs)
 
@@ -80,18 +81,36 @@ function RingField._createRing(self: RingField, position: Vector3, lifetime: num
 	if #self._rings >= RingConfig.MaxMapRings then
 		return
 	end
-	local part = Instance.new("Part")
-	part.Name = "Ring"
-	part.Shape = Enum.PartType.Cylinder
-	part.Size = Vector3.new(0.4, 2.2, 2.2)
-	part.CFrame = CFrame.new(position) * CFrame.Angles(0, self._random:NextNumber(0, math.pi), 0)
-	part.Material = Enum.Material.Neon
-	part.Color = Color3.fromRGB(255, 210, 40)
-	part.Anchored = true
-	part.CanCollide = false
-	part.CanQuery = false
-	part.CanTouch = false
-	part.CastShadow = false
+	local propsFolder = ServerStorage:FindFirstChild(GameConfigs.World.WorldProps)
+	local template = if propsFolder then propsFolder:FindFirstChild("RingModel") else nil
+
+	local part: BasePart
+	if template ~= nil and template:IsA("BasePart") then
+		part = template:Clone()
+		part.Name = "Ring"
+		part.CFrame = CFrame.new(position) * CFrame.Angles(0, self._random:NextNumber(0, math.pi * 2), 0)
+		part.Anchored = true
+		part.CanCollide = false
+		part.CanQuery = false
+		part.CanTouch = false
+		part.CastShadow = false
+	else
+		local fallback = Instance.new("Part")
+		fallback.Name = "Ring"
+		fallback.Shape = Enum.PartType.Cylinder
+		fallback.Size = Vector3.new(0.4, 2.2, 2.2)
+		fallback.CFrame = CFrame.new(position) * CFrame.Angles(0, self._random:NextNumber(0, math.pi), 0)
+		fallback.Material = Enum.Material.Neon
+		fallback.Color = Color3.fromRGB(255, 210, 40)
+		fallback.Anchored = true
+		fallback.CanCollide = false
+		fallback.CanQuery = false
+		fallback.CanTouch = false
+		fallback.CastShadow = false
+		part = fallback
+	end
+	part:SetAttribute("BaseY", position.Y)
+	part:SetAttribute("Phase", self._random:NextNumber(0, math.pi * 2))
 	part.Parent = self._folder
 	table.insert(self._rings, { Part = part, ExpiresAt = os.clock() + lifetime })
 end
@@ -126,6 +145,26 @@ function RingField.ScatterAt(self: RingField, position: Vector3, count: number)
 		local offset = Vector3.new(math.cos(angle) * distance, 1.5, math.sin(angle) * distance)
 		self:_createRing(position + offset, RingConfig.ScatterLifetimeSeconds)
 	end
+end
+
+-- Pulls all active map rings within `radius` straight to `player` (used by ModernSpeedster Ring Magnet).
+function RingField.PullRingsToward(self: RingField, player: Player, origin: Vector3, radius: number): number
+	if not self._canCollect(player) then
+		return 0
+	end
+	local collected = 0
+	for index = #self._rings, 1, -1 do
+		local ring = self._rings[index]
+		if (ring.Part.Position - origin).Magnitude <= radius then
+			ring.Part:Destroy()
+			table.remove(self._rings, index)
+			collected += 1
+		end
+	end
+	if collected > 0 then
+		task.spawn(self._onCollected, player, collected)
+	end
+	return collected
 end
 
 function RingField._update(self: RingField)
