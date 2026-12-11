@@ -25,6 +25,7 @@ local ORDER = {
 	"LobbyWorldController",
 	"PropAnimator",
 	"CameraFeelController",
+	"HitFeedbackController",
 	"ShiftLockController",
 	"SpectatorController",
 	"AnimationController",

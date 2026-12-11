@@ -34,6 +34,7 @@ local GameConfigs = require(ReplicatedStorage.Shared.Configs.GameConfigs)
 local Remotes = require(ReplicatedStorage.Shared.Remotes)
 local UI = require(script.Parent.Parent.Util.UI)
 local Sfx = require(script.Parent.Parent.Util.Sfx)
+local AnimeVFX = require(script.Parent.Parent.Util.AnimeVFX)
 local SettingsController = require(script.Parent.SettingsController)
 local StyleAuraMotifs = require(script.Parent.StyleAuraMotifs)
 local MovementController = require(script.Parent.MovementController)
@@ -2168,11 +2169,104 @@ local function updateAurasAndTrails()
 	end
 end
 
+--------------------------------------------------------------------------------
+-- Anime particle layer (ReplicatedStorage.AnimeVFX) on top of the simple shapes below
+--------------------------------------------------------------------------------
+
+type AnimeLayer = { Name: string, Color: Color3?, Scale: number?, Amount: number? }
+
+local ANIME_CRIMSON = Color3.fromRGB(235, 30, 50)
+local ANIME_GOLD = Color3.fromRGB(255, 205, 60)
+local ANIME_CYAN = Color3.fromRGB(80, 225, 255)
+local ANIME_VIOLET = Color3.fromRGB(165, 55, 235)
+
+local ANIME_LAYERS: { [string]: { AnimeLayer } } = {
+	RingPickup = { { Name = "SmallHit", Color = ANIME_GOLD, Scale = 0.45 } },
+	RingHit = { { Name = "HeavyImpact" }, { Name = "SmallHit", Scale = 0.8 } },
+	Down = { { Name = "Pull", Color = ANIME_CRIMSON }, { Name = "HeavyImpact", Scale = 1.3 } },
+	Cocoon = { { Name = "Shockwave", Scale = 0.6 } },
+	CocoonRescue = { { Name = "Parry", Color = ANIME_CYAN }, { Name = "Heal", Color = ANIME_CYAN, Scale = 0.6 } },
+	KillerSwing = { { Name = "SlashHit", Color = ANIME_CRIMSON, Scale = 0.7, Amount = 0.6 } },
+	AltarKick = { { Name = "GuardBreak", Color = ANIME_CRIMSON } },
+	AltarCompleted = { { Name = "Crush", Color = ANIME_CRIMSON, Scale = 1.4 }, { Name = "Shockwave", Color = ANIME_GOLD } },
+	SuperTransform = { { Name = "Crush", Scale = 1.8 }, { Name = "Shockwave", Color = ANIME_GOLD, Scale = 1.4 } },
+	SuperHit = { { Name = "Punch", Color = ANIME_GOLD }, { Name = "SmallHit" } },
+	ChaosBurst = { { Name = "Crush", Scale = 1.2 } },
+	AuraDash = { { Name = "Pull", Color = ANIME_GOLD, Scale = 0.8 } },
+	StunnerBash = { { Name = "GuardBreak" } },
+	TelekineticWave = { { Name = "Shockwave", Color = ANIME_CYAN } },
+	KillerStunned = { { Name = "SwordSparks", Color = ANIME_GOLD } },
+	VoidShockwave = { { Name = "Shockwave", Scale = 1.3 }, { Name = "Pull", Color = ANIME_VIOLET } },
+	JuggernautShell = { { Name = "Parry", Color = ANIME_VIOLET } },
+	SnareTriggered = { { Name = "SmallHit" } },
+	CounterParry = { { Name = "Parry", Color = ANIME_CYAN }, { Name = "SwordSparks" } },
+	ShieldBlock = { { Name = "BlockBreak", Color = ANIME_CYAN } },
+	CrimsonPursuitImpact = { { Name = "HeavyImpact", Scale = 1.5 }, { Name = "Pull", Color = ANIME_CRIMSON } },
+	BlackSunSlam = { { Name = "Crush", Color = ANIME_VIOLET, Scale = 1.3 } },
+	MimicTransform = { { Name = "Pull", Color = ANIME_CRIMSON } },
+	AwakenReady = { { Name = "Charge", Scale = 1.5, Amount = 3 } },
+}
+
+local function playAnimeLayers(layers: { AnimeLayer }, position: Vector3)
+	for _, layer in layers do
+		AnimeVFX.Play(layer.Name, position, { Color = layer.Color, Scale = layer.Scale, Amount = layer.Amount })
+	end
+end
+
+local function playAnimeFor(effectType: string, position: Vector3, data: { [string]: any }?)
+	local fixed = ANIME_LAYERS[effectType]
+	if fixed ~= nil then
+		playAnimeLayers(fixed, position)
+		return
+	end
+	local color = if data and typeof(data.Color) == "Color3" then data.Color :: Color3 else nil
+	if effectType == "KillerSurge" then
+		AnimeVFX.Play("Pull", position, { Color = color or ANIME_CRIMSON })
+	elseif effectType == "HeroAbility" then
+		local abilityId = if data and type(data.AbilityId) == "string" then data.AbilityId else ""
+		local col = color or ANIME_CYAN
+		if abilityId == "HealPulse" then
+			AnimeVFX.Play("Heal", position, { Color = col })
+		elseif abilityId == "GuardBash" or abilityId == "EarthquakeSlam" then
+			AnimeVFX.Play("GuardBreak", position, { Color = col, Scale = 1.2 })
+		else
+			AnimeVFX.Play("Parry", position, { Color = col })
+		end
+	end
+end
+
+-- Chosen in Super form wears an anime flame aura in their style's colour.
+local superAnimeAuras: { [Player]: () -> () } = {}
+
+local function syncSuperAnimeAura(target: Player)
+	local stop = superAnimeAuras[target]
+	if stop ~= nil then
+		superAnimeAuras[target] = nil
+		stop()
+	end
+	if target.Parent == nil or target:GetAttribute("InMatch") ~= true or target:GetAttribute("IsSuper") ~= true then
+		return
+	end
+	local character = target.Character
+	local root = if character then character:FindFirstChild("HumanoidRootPart") else nil
+	if root == nil or not root:IsA("BasePart") then
+		return
+	end
+	local primary = resolveStyleVisuals(target, true)
+	superAnimeAuras[target] = AnimeVFX.Attach("AuraBurst", root, { Color = primary, Scale = 1.5 })
+end
+
 local function watchPlayerForTrails(target: Player)
 	target.AttributeChanged:Connect(function(name: string)
 		if name == "HealthState" or name == "InMatch" or name == "InMainMenu" then
 			syncInjuredTrail(target)
 			syncCharacterAura(target)
+			if name == "InMatch" then
+				syncSuperAnimeAura(target)
+			end
+		elseif name == "IsSuper" then
+			syncCharacterAura(target)
+			syncSuperAnimeAura(target)
 		elseif
 			name == "HeroId"
 			or name == "KillerId"
@@ -2181,7 +2275,6 @@ local function watchPlayerForTrails(target: Player)
 			or name == "EquippedStyle"
 			or name == "EquippedStyleHero"
 			or name == "EquippedStyleRarity"
-			or name == "IsSuper"
 			or name == "KillerStealth"
 			or name == "EnergyShieldUntil"
 			or name == "EnergyShieldHits"
@@ -2193,6 +2286,7 @@ local function watchPlayerForTrails(target: Player)
 		character:WaitForChild("HumanoidRootPart", 5)
 		syncInjuredTrail(target)
 		syncCharacterAura(target)
+		syncSuperAnimeAura(target)
 	end)
 	syncInjuredTrail(target)
 	syncCharacterAura(target)
@@ -2515,6 +2609,7 @@ end
 
 local function handleVFX(effectType: string, position: Vector3, extra: any)
 	local data = if type(extra) == "table" then extra :: { [string]: any } else nil
+	playAnimeFor(effectType, position, data)
 	if effectType == "RingPickup" then
 		play3D(SOUNDS.RingPickup, position, 0.48, 0.98 + math.random() * 0.08, 55, busSFX)
 		spawnBurst(position, Color3.fromRGB(255, 215, 45), 10, 9, 0.4)
@@ -2973,6 +3068,7 @@ function AudioVFXController.Start()
 	Players.PlayerRemoving:Connect(function(leaving: Player)
 		clearInjuredTrail(leaving)
 		clearCharacterAura(leaving)
+		syncSuperAnimeAura(leaving)
 	end)
 
 	-- Traversal & physics SFX / VFX hooks from MovementController
@@ -2997,10 +3093,12 @@ function AudioVFXController.Start()
 				else CFrame.new(pos)
 			spawnRing(ringCF, Color3.fromRGB(255, 105, 45), 6.2, 0.32, 0.34)
 			spawnBurst(pos + Vector3.new(0, 0.6, 0), Color3.fromRGB(255, 145, 55), 14, 18, 0.38)
+			AnimeVFX.Play("Pull", pos + Vector3.new(0, 0.6, 0), { Color = Color3.fromRGB(255, 125, 45), Scale = 0.7 })
 		elseif eventName == "SpringLaunch" then
 			play2D(SOUNDS.Spring, 0.74, 0.96 + math.random() * 0.08, busSFX)
 			spawnRing(CFrame.new(pos + Vector3.new(0, 0.8, 0)), Color3.fromRGB(255, 200, 55), 5.6, 0.30, 0.35)
 			spawnFootDust(pos, 8, 10, Color3.fromRGB(160, 165, 175))
+			AnimeVFX.Play("Shockwave", pos, { Color = Color3.fromRGB(255, 200, 55), Scale = 0.55 })
 		elseif eventName == "LoopEnter" then
 			play2D(SOUNDS.LoopRush, 0.72, 1.0, busSFX)
 			spawnRing(CFrame.new(pos + Vector3.new(0, 1.5, 0)), Color3.fromRGB(235, 50, 62), 6.5, 0.36, 0.34)

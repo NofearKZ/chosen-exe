@@ -62,7 +62,7 @@ local GUIDE_CARDS: { { Title: string, Accent: Color3, Body: string, TouchBody: s
 	{
 		Title = "03 RINGS, SKILLS & COCOONS",
 		Accent = Colors.Gold,
-		Body = "Use [Q]/[E]/[F] Hero Skills to escape or shield hits. 10+ Rings absorb 1 hit (dropping 10). Under 10 Rings: Injured -> Downed -> Void Cocoon. Hold [E] 3 s to rescue.",
+		Body = "Use [Q]/[E]/[F] Hero Skills to escape or shield hits. 10+ Rings absorb 1 hit (dropping 10). Under 10 Rings: Injured -> Downed -> Void Cocoon. Hold [T] 3 s to rescue.",
 		TouchBody = "Tap your skill icons to escape or shield hits. 10+ Rings absorb 1 hit (dropping 10). Under 10 Rings: Injured -> Downed -> Void Cocoon. Tap RESCUE next to a cocoon to free a teammate.",
 	},
 	{

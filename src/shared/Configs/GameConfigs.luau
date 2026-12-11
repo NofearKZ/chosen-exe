@@ -1955,7 +1955,21 @@ local Audio = {
 		ABL_PropellerLiftLoop = "rbxassetid://9113417759", -- Helicopter Rises For Takeoff 2 (loop)
 		ABL_HoverSkateLoop = "rbxassetid://9119412790", -- Spaceship Hover Air Rush Drone 1 (loop)
 		ABL_ComicHitConfirm = "rbxassetid://9117969687", -- Punch Kit Beefy Hit 2
+		-- Killer laughs after a landed hit (Pro Sound Effects library, pitched per Killer).
+		ABL_Laugh_OriginalX = "rbxassetid://9116239118", -- Laugh Evil Male Various Versions 1
+		ABL_Laugh_ClassicX = "rbxassetid://9116239313", -- Laugh Evil Male Various Versions 4
+		ABL_Laugh_AncientX = "rbxassetid://9116239130", -- Laugh Evil Male Various Versions 2
+		ABL_Laugh_CursedPlush = "rbxassetid://9114572131", -- Ghost Giggle Breathy Creepy 18
+		ABL_Laugh_Mimic = "rbxassetid://9116239157", -- Laugh Evil Male Various Versions 3
 	} :: { [string]: string },
+	-- Pitch of each Killer's laugh (ABL_Laugh_<KillerId>): one voice per Killer.
+	KillerLaughPitch = {
+		OriginalX = 0.9,
+		ClassicX = 1.12,
+		AncientX = 0.72,
+		CursedPlush = 1.06,
+		Mimic = 0.82,
+	} :: { [string]: number },
 	SfxVolumes = {
 		UI = 0.5,
 		Ambience = 0.35,
@@ -2161,6 +2175,11 @@ local World = {
 
 local Images = {
 	Static = "rbxassetid://113302880809674", -- 512 TV static noise (tile, offset randomly)
+	-- White paint splatters (Creator Store, free), tinted crimson for the Killer's hit splash.
+	Splatters = {
+		"rbxassetid://17364186013", -- White Paint Splatter (decal 17364186033)
+		"rbxassetid://4184745966", -- White Paint Splatter (decal 4184745980)
+	},
 	Scanlines = "rbxassetid://91340505687806", -- 8x8 alpha scanline tile
 	Vignette = "rbxassetid://83061436802730", -- soft dark edge
 	EclipseSun = "rbxassetid://83133286783708", -- black disk with red corona (lobby sky)

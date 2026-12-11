@@ -805,6 +805,17 @@ local function runMatch(info: MatchInfo)
 		local hitRoot = getRoot(victim)
 		if hitRoot ~= nil then
 			broadcastVFX(result, hitRoot.Position)
+			-- Hit feedback: the victim's camera kicks out, the Killer gets the crimson splash,
+			-- everyone near the Killer hears its laugh (HitFeedbackController). Cocooning is
+			-- not a new hit.
+			if result ~= "Cocoon" then
+				local byKiller = attacker ~= nil and attacker == killer
+				broadcastVFX("SurvivorHit", hitRoot.Position, {
+					VictimUserId = victim.UserId,
+					KillerUserId = if byKiller and attacker ~= nil then attacker.UserId else 0,
+					KillerId = if byKiller then killerId else "",
+				})
+			end
 		end
 		if attacker ~= nil and attacker == killer then
 			DailyQuestsManager.RecordMetric(attacker, "KillerHit", 1)
@@ -1151,6 +1162,7 @@ local function runMatch(info: MatchInfo)
 							lbl.Text = if hp > 0 then `DUMMY BOT  {math.ceil(hp)} / {math.ceil(dHum.MaxHealth)} HP` else "DUMMY DOWN! (Resetting...)"
 						end
 						broadcastVFX(if hp > 0 then "RingHit" else "Down", dRoot.Position)
+						broadcastVFX("SurvivorHit", dRoot.Position, { VictimUserId = 0, KillerUserId = player.UserId, KillerId = killerId })
 						if hp <= 0 then
 							task.delay(1.8, function()
 								if dHum.Parent ~= nil then

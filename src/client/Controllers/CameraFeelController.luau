@@ -9,6 +9,9 @@
 	    predatory Killer height offset (+0.6 Y), and subtle Injured breathing.
 	  - Client-only micro hit-punch FOV kick (0.06s) on heavy combat impacts (no input drop).
 	  - Soft radial crimson damage flash (WCAG-safe; honors ShakeStrength & ReduceGlitch).
+	  - Match camera distance is fixed (no scroll / pinch zoom): set by role, pulls back a
+	    little at speed and kicks out for a second when a Survivor takes a hit (KickZoomOut).
+	    Outside a match the player's own zoom range comes back.
 ]]
 
 local Players = game:GetService("Players")
@@ -45,6 +48,18 @@ local GRAIN_BOOST_DECAY = 3.2
 local GRAIN_FPS = 24 -- the noise jumps like film frames, not every render frame
 local GRAIN_TILE = 256
 
+-- Match camera distance (studs). Min = Max zoom, so the wheel and pinch do nothing.
+local MATCH_ZOOM_SURVIVOR = 12
+local MATCH_ZOOM_KILLER = 13
+local MATCH_ZOOM_SUPER = 15
+local MATCH_ZOOM_SIZE_FACTOR = 1.6 -- extra studs per stud of tall-killer camera lift
+local MATCH_ZOOM_SPEED_START = 24 -- horizontal speed where the pull-back begins
+local MATCH_ZOOM_SPEED_FACTOR = 0.07
+local MATCH_ZOOM_SPEED_MAX = 3
+local HIT_ZOOM_OUT = 7 -- studs added at the peak of a Survivor hit
+local HIT_ZOOM_SECONDS = 1
+local HIT_ZOOM_ATTACK = 0.12 -- seconds to reach the peak, the rest eases back
+
 local TRAUMA_DECAY = 1.35
 local MAX_SHAKE_OFFSET = 1.15 -- studs at trauma = 1
 local MAX_SHAKE_ROLL_DEG = 3.2 -- degrees at trauma = 1
@@ -68,6 +83,13 @@ local landingDipY = 0
 local landingDipVel = 0
 local roleOffsetY = 0
 local microPunchFOV = 0
+
+-- Match zoom lock
+local defaultMinZoom = 0.5
+local defaultMaxZoom = 128
+local zoomLocked = false
+local lockedZoom = MATCH_ZOOM_SURVIVOR
+local hitZoomStartedAt = -math.huge
 
 local function expAlpha(rate: number, dt: number): number
 	return 1 - math.exp(-rate * math.clamp(dt, 0, 0.1))
@@ -98,6 +120,62 @@ function CameraFeelController.TriggerMicroPunch(strength: number?)
 	end
 	local s = math.clamp(strength or 1, 0.2, 1.5)
 	microPunchFOV = math.max(microPunchFOV, 4.5 * s)
+end
+
+-- Survivor took a hit: the camera pulls out for HIT_ZOOM_SECONDS, then settles back.
+function CameraFeelController.KickZoomOut()
+	hitZoomStartedAt = os.clock()
+end
+
+local function setZoomRange(minZoom: number, maxZoom: number)
+	-- Order matters: Min may never pass Max.
+	if minZoom > player.CameraMaxZoomDistance then
+		player.CameraMaxZoomDistance = maxZoom
+		player.CameraMinZoomDistance = minZoom
+	else
+		player.CameraMinZoomDistance = minZoom
+		player.CameraMaxZoomDistance = maxZoom
+	end
+end
+
+local function hitZoomOffset(): number
+	local t = os.clock() - hitZoomStartedAt
+	if t < 0 or t >= HIT_ZOOM_SECONDS then
+		return 0
+	end
+	if t < HIT_ZOOM_ATTACK then
+		return HIT_ZOOM_OUT * (t / HIT_ZOOM_ATTACK)
+	end
+	local back = 1 - (t - HIT_ZOOM_ATTACK) / (HIT_ZOOM_SECONDS - HIT_ZOOM_ATTACK)
+	return HIT_ZOOM_OUT * back * back
+end
+
+-- In a match the distance is ours; anywhere else the player's own range is restored.
+local function updateMatchZoom(dt: number, active: boolean, isKiller: boolean, isSuper: boolean, sizeLift: number, hSpeed: number)
+	if not active then
+		if zoomLocked then
+			zoomLocked = false
+			setZoomRange(defaultMinZoom, defaultMaxZoom)
+		end
+		return
+	end
+	local base = if isKiller
+		then MATCH_ZOOM_KILLER + sizeLift * MATCH_ZOOM_SIZE_FACTOR
+		elseif isSuper then MATCH_ZOOM_SUPER
+		else MATCH_ZOOM_SURVIVOR
+	local speedPull = math.clamp((hSpeed - MATCH_ZOOM_SPEED_START) * MATCH_ZOOM_SPEED_FACTOR, 0, MATCH_ZOOM_SPEED_MAX)
+	local target = base + speedPull + hitZoomOffset()
+	if not zoomLocked then
+		zoomLocked = true
+		lockedZoom = target
+	else
+		-- Fast out, softer back in.
+		local rate = if target > lockedZoom then 14 else 5
+		lockedZoom += (target - lockedZoom) * expAlpha(rate, dt)
+	end
+	if math.abs(player.CameraMinZoomDistance - lockedZoom) > 0.03 or math.abs(player.CameraMaxZoomDistance - lockedZoom) > 0.03 then
+		setZoomRange(lockedZoom, lockedZoom)
+	end
 end
 
 function CameraFeelController.SetTerrorLevel(level: number)
@@ -184,6 +262,10 @@ function CameraFeelController.Start()
 		return
 	end
 	started = true
+
+	-- The place's own zoom range (StarterPlayer), restored outside a match.
+	defaultMinZoom = player.CameraMinZoomDistance
+	defaultMaxZoom = player.CameraMaxZoomDistance
 
 	player.CharacterAdded:Connect(function(character: Model)
 		landingDipY = 0
@@ -335,6 +417,7 @@ function CameraFeelController.Start()
 		end
 
 		if player:GetAttribute("InMainMenu") == true then
+			updateMatchZoom(safeDt, false, false, false, 0, 0)
 			return
 		end
 		local camera = workspace.CurrentCamera
@@ -425,6 +508,7 @@ function CameraFeelController.Start()
 			then (morphScale - 1) * GameConfigs.KillerSizing.SurvivorHeight * GameConfigs.KillerSizing.CameraLiftPerScale
 			else 0
 		local targetRoleY = if isLooping then 1.15 elseif isKiller then 0.60 + sizeLift else sizeLift
+		updateMatchZoom(safeDt, player:GetAttribute("InMatch") == true and canBindOwnCamera(), isKiller, isSuper, sizeLift, hSpeed)
 		roleOffsetY += (targetRoleY - roleOffsetY) * expAlpha(6, safeDt)
 
 		-- Subtle Injured breathing offset when alive & not boosting/looping
