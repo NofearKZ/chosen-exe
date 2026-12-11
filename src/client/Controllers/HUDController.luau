@@ -30,6 +30,7 @@ local Sfx = require(script.Parent.Parent.Util.Sfx)
 local MovementController = require(script.Parent.MovementController)
 local SettingsController = require(script.Parent.SettingsController)
 local CursorLock = require(script.Parent.Parent.Util.CursorLock)
+local TouchLayout = require(script.Parent.Parent.Util.TouchLayout)
 
 type PingType = GameConfigs.PingType
 
@@ -42,6 +43,8 @@ type MinimalAbilitySlot = {
 	KeyLabel: TextLabel,
 	Sweep: Frame,
 	TimerLabel: TextLabel,
+	TapButton: TextButton,
+	Key: string,
 	SetState: (remaining: number, duration: number, title: string, keyText: string, col: number, row: number, accent: Color3) -> (),
 }
 
@@ -457,7 +460,19 @@ local function createMinimalAbilitySlot(parent: Instance, order: number): Minima
 		Parent = root,
 	})
 
-	local slot: MinimalAbilitySlot = {
+	-- Phones tap the icon itself (HUDController wires it up; hidden on PC).
+	local tapButton = UI.apply(Instance.new("TextButton"), {
+		Name = "Tap",
+		Size = UDim2.fromScale(1, 1),
+		BackgroundTransparency = 1,
+		Text = "",
+		ZIndex = 6,
+		Visible = false,
+		Parent = box,
+	})
+
+	local slot: MinimalAbilitySlot
+	slot = {
 		Root = root,
 		TitleLabel = titleLabel,
 		Box = box,
@@ -466,10 +481,13 @@ local function createMinimalAbilitySlot(parent: Instance, order: number): Minima
 		KeyLabel = keyLabel,
 		Sweep = sweep,
 		TimerLabel = timerLabel,
+		TapButton = tapButton,
+		Key = "",
 		SetState = function(remaining: number, duration: number, title: string, keyText: string, col: number, row: number, accent: Color3)
 			root.Visible = true
 			titleLabel.Text = string.upper(title)
 			keyLabel.Text = keyText
+			slot.Key = keyText
 			icon.ImageRectOffset = Vector2.new(col * CELL_SIZE, row * CELL_SIZE)
 			if remaining > 0.05 then
 				local ratio = if duration > 0 then math.clamp(remaining / duration, 0, 1) else 1
@@ -491,6 +509,126 @@ local function createMinimalAbilitySlot(parent: Instance, order: number): Minima
 		end,
 	}
 	return slot
+end
+
+--------------------------------------------------------------------------------
+-- Touch (phones only): the ability icons are the skill buttons
+--------------------------------------------------------------------------------
+
+local touchAbilityLayer: Frame
+local touchSlotsApplied = false
+
+-- Phones have no ping wheel: a tap on PING marks the spot in the middle of the screen.
+local function quickPing()
+	local camera = workspace.CurrentCamera
+	local types = GameConfigs.Pings.Types
+	if camera == nil or #types == 0 then
+		return
+	end
+	local vp = camera.ViewportSize
+	local ray = camera:ViewportPointToRay(vp.X / 2, vp.Y / 2)
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = if player.Character then { player.Character } else {}
+	local result = workspace:Raycast(ray.Origin, ray.Direction * GameConfigs.Pings.MaxDistance, params)
+	local position = if result then result.Position else ray.Origin + ray.Direction * 60
+	Remotes.Events.PingRequest:FireServer(types[1], position)
+end
+
+-- What a tap on an ability icon does, by the key the PC HUD shows under it.
+local function onSlotTap(key: string)
+	if not inMatch() then
+		return
+	end
+	if isKiller() then
+		if key == "Q" then
+			MovementController.TriggerKillerAbility("Primary")
+		elseif key == "R" then
+			MovementController.TriggerKillerAbility("Secondary")
+		end
+	elseif player:GetAttribute("IsSuper") == true then
+		if key == "LMB" then
+			MovementController.TriggerSuperAbility("HomingStrike")
+		elseif key == "Q" then
+			MovementController.TriggerSuperAbility("ChaosBurst")
+		elseif key == "E" then
+			MovementController.TriggerSuperAbility("AuraDash")
+		elseif key == "C" then
+			MovementController.TriggerHeroAbility("C")
+		end
+	elseif key == "Q" or key == "E" or key == "F" or key == "C" then
+		MovementController.TriggerHeroAbility(key :: any)
+	elseif key == "G" then
+		quickPing()
+	end
+end
+
+-- Phones: move the visible icons onto the outer arc around the jump button (TouchLayout),
+-- round and bigger, without key letters. PC keeps the bottom-right row untouched.
+local function layoutAbilitySlots()
+	local slots = { abilitySlot1, abilitySlot2, abilitySlot3, abilitySlot4 }
+	if not TouchLayout.IsTouch() then
+		if touchSlotsApplied then
+			touchSlotsApplied = false
+			for _, slot in slots do
+				slot.Root.Parent = abilityRow
+				slot.Root.AnchorPoint = Vector2.zero
+				slot.Root.Position = UDim2.new()
+				slot.Root.Size = UDim2.fromOffset(66, 86)
+				slot.Box.Size = UDim2.fromOffset(50, 50)
+				slot.Icon.Size = UDim2.fromOffset(34, 34)
+				slot.TitleLabel.TextSize = 10
+				slot.KeyLabel.Visible = true
+				slot.TapButton.Visible = false
+				local corner = slot.Box:FindFirstChildOfClass("UICorner")
+				if corner ~= nil then
+					corner.CornerRadius = UDim.new(0, 4)
+				end
+			end
+			passiveStrip.AnchorPoint = Vector2.new(1, 1)
+			passiveStrip.Position = UDim2.new(1, -20, 1, -106)
+			stealthWhisper.AnchorPoint = Vector2.new(1, 1)
+			stealthWhisper.Position = UDim2.new(1, -22, 1, -134)
+			stealthWhisper.TextXAlignment = Enum.TextXAlignment.Right
+		end
+		return
+	end
+	touchSlotsApplied = true
+	-- The passive strip and stealth tag move to the bottom centre, away from the buttons.
+	passiveStrip.AnchorPoint = Vector2.new(0.5, 1)
+	passiveStrip.Position = UDim2.new(0.5, 0, 1, -14)
+	stealthWhisper.AnchorPoint = Vector2.new(0.5, 1)
+	stealthWhisper.Position = UDim2.new(0.5, 0, 1, -40)
+	stealthWhisper.TextXAlignment = Enum.TextXAlignment.Center
+	-- Super form: HOMING is the big STRIKE button (TouchControlsController).
+	local superNow = player:GetAttribute("IsSuper") == true and not isKiller()
+	local index = 0
+	for i, slot in slots do
+		if superNow and i == 1 then
+			slot.Root.Visible = false
+		end
+		if slot.Root.Parent ~= touchAbilityLayer then
+			slot.Root.Parent = touchAbilityLayer
+		end
+		slot.KeyLabel.Visible = false
+		slot.TapButton.Visible = slot.Root.Visible
+		if slot.Root.Visible then
+			index += 1
+			local centre, size = TouchLayout.Slot(("Ability" .. index) :: any)
+			local localPos = centre - touchAbilityLayer.AbsolutePosition
+			slot.Root.AnchorPoint = Vector2.new(0.5, 0)
+			slot.Root.Size = UDim2.fromOffset(size + 18, size + 17)
+			slot.Root.Position = UDim2.fromOffset(localPos.X, localPos.Y - 17 - size / 2)
+			slot.Box.Size = UDim2.fromOffset(size, size)
+			local iconSize = math.floor(size * 0.62)
+			slot.Icon.Size = UDim2.fromOffset(iconSize, iconSize)
+			slot.TitleLabel.TextSize = 11
+			local corner = slot.Box:FindFirstChildOfClass("UICorner")
+			if corner ~= nil then
+				corner.CornerRadius = UDim.new(0.5, 0)
+			end
+		end
+	end
 end
 
 --------------------------------------------------------------------------------
@@ -665,6 +803,17 @@ local function buildHUD()
 	abilitySlot2 = createMinimalAbilitySlot(abilityRow, 2)
 	abilitySlot3 = createMinimalAbilitySlot(abilityRow, 3)
 	abilitySlot4 = createMinimalAbilitySlot(abilityRow, 4)
+	touchAbilityLayer = UI.apply(Instance.new("Frame"), {
+		Name = "TouchAbilities",
+		Size = UDim2.fromScale(1, 1),
+		BackgroundTransparency = 1,
+		Parent = hudRoot,
+	})
+	for _, slot in { abilitySlot1, abilitySlot2, abilitySlot3, abilitySlot4 } do
+		slot.TapButton.MouseButton1Down:Connect(function()
+			onSlotTap(slot.Key)
+		end)
+	end
 
 	stealthWhisper = UI.label({
 		AnchorPoint = Vector2.new(1, 1),
@@ -1785,7 +1934,8 @@ local function updateFrame(dt: number)
 				passiveTrack.Visible = true
 				passiveFill.Size = UDim2.fromScale(math.clamp(bl / 100, 0, 1), 1)
 				passiveFill.BackgroundColor3 = if ready then Color3.fromRGB(255, 48, 68) else Color3.fromRGB(190, 26, 44)
-				passiveLabel.Text = if ready then "★ BLOODLUST 100% — [Q] PURSUIT!" else `BLOODLUST  {math.floor(bl)}%`
+				local readyText = if TouchLayout.IsTouch() then "★ BLOODLUST 100% — PURSUIT READY!" else "★ BLOODLUST 100% — [Q] PURSUIT!"
+				passiveLabel.Text = if ready then readyText else `BLOODLUST  {math.floor(bl)}%`
 				passiveLabel.TextColor3 = if ready then Color3.fromRGB(255, 82, 92) else CRIMSON_TEXT
 				if not ready then
 					primaryAccent = Color3.fromRGB(128, 48, 56)
@@ -1810,14 +1960,17 @@ local function updateFrame(dt: number)
 					secondaryTitle = "TRUE FORM"
 					passiveStrip.Visible = true
 					passiveTrack.Visible = false
-					passiveLabel.Text = "DISGUISE  [R] TRANSFORM"
+					passiveLabel.Text = if TouchLayout.IsTouch() then "DISGUISE  ·  TAP TRUE FORM" else "DISGUISE  [R] TRANSFORM"
 					passiveLabel.TextColor3 = Color3.fromRGB(98, 178, 255)
 				end
 			elseif killerId == "ClassicX" then
 				local sjCd = MovementController.GetAbilityCooldownRemaining("Passive_SpinJump")
 				passiveStrip.Visible = true
 				passiveTrack.Visible = false
-				passiveLabel.Text = if sjCd > 0.05 then string.format("SPIN JUMP  %.1fs", sjCd) else "[V / 2xSPACE] SPIN JUMP"
+				passiveLabel.Text = if sjCd > 0.05
+					then string.format("SPIN JUMP  %.1fs", sjCd)
+					elseif TouchLayout.IsTouch() then "SPIN JUMP READY"
+					else "[V / 2xSPACE] SPIN JUMP"
 				passiveLabel.TextColor3 = CRIMSON_TEXT
 			end
 
@@ -1892,7 +2045,10 @@ local function updateFrame(dt: number)
 			local sjCd = MovementController.GetAbilityCooldownRemaining("Passive_SpinJump")
 			passiveStrip.Visible = true
 			passiveTrack.Visible = false
-			passiveLabel.Text = if sjCd > 0.05 then string.format("SPIN JUMP  %.1fs", sjCd) else "[V / 2xSPACE] SPIN JUMP"
+			passiveLabel.Text = if sjCd > 0.05
+					then string.format("SPIN JUMP  %.1fs", sjCd)
+					elseif TouchLayout.IsTouch() then "SPIN JUMP READY"
+					else "[V / 2xSPACE] SPIN JUMP"
 			passiveLabel.TextColor3 = Color3.fromRGB(72, 198, 255)
 		end
 		local kit = GameConfigs.HeroAbilities[heroId] or GameConfigs.HeroAbilities.Speedster
@@ -1931,6 +2087,8 @@ local function updateFrame(dt: number)
 			abilitySlot4.SetState(0, 1, "PING", "G", ICON.Ping[1], ICON.Ping[2], CRIMSON)
 		end
 	end
+
+	layoutAbilitySlots()
 
 	-- 5. Minimalist Showdown Super HP Strip & 1v1 Duel Boss Bar
 	if showSuperStrip then
@@ -2199,7 +2357,8 @@ function HUDController.Start()
 
 	player:GetAttributeChangedSignal("AwakenReady"):Connect(function()
 		if player:GetAttribute("AwakenReady") == true then
-			UI.flash(gui, "★ PRESS [C] TO AWAKEN — UNLEASH CHAOS!", GOLD_SUPER, 4.5, 0.24)
+			local awakenText = if TouchLayout.IsTouch() then "★ TAP AWAKEN — UNLEASH CHAOS!" else "★ PRESS [C] TO AWAKEN — UNLEASH CHAOS!"
+			UI.flash(gui, awakenText, GOLD_SUPER, 4.5, 0.24)
 			Sfx.play("ABL_Awaken", 0.75)
 		end
 	end)

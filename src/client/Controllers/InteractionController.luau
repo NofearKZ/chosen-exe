@@ -18,6 +18,7 @@ local UserInputService = game:GetService("UserInputService")
 
 local GameConfigs = require(ReplicatedStorage.Shared.Configs.GameConfigs)
 local Remotes = require(ReplicatedStorage.Shared.Remotes)
+local TouchLayout = require(script.Parent.Parent.Util.TouchLayout)
 local UI = require(script.Parent.Parent.Util.UI)
 
 type TargetKind = "Altar" | "Cocoon" | "Kick"
@@ -169,12 +170,17 @@ local function releaseHold()
 end
 
 local function promptText(target: Target): string
+	-- Phones name the on-screen button instead of a keyboard key.
+	local touch = TouchLayout.IsTouch()
 	if target.Kind == "Kick" then
-		return `[{INTERACT_LABEL}] Kick altar`
+		return if touch then "Tap KICK to kick the altar" else `[{INTERACT_LABEL}] Kick altar`
 	elseif target.Kind == "Cocoon" then
 		local owner = Players:GetPlayerByUserId(tonumber(target.Id) or 0)
 		local name = if owner then owner.DisplayName else "teammate"
-		return if activeHold ~= nil then `Breaking {name}'s cocoon...` else `Hold [{INTERACT_LABEL}] to break {name}'s cocoon`
+		if activeHold ~= nil then
+			return `Breaking {name}'s cocoon...`
+		end
+		return if touch then `Tap RESCUE to break {name}'s cocoon` else `Hold [{INTERACT_LABEL}] to break {name}'s cocoon`
 	end
 	local progress = target.Instance:GetAttribute("Progress")
 	local percent = if type(progress) == "number" then math.floor(progress) else 0
@@ -182,7 +188,10 @@ local function promptText(target: Target): string
 	if type(blockedUntil) == "number" and blockedUntil > workspace:GetServerTimeNow() then
 		return `Altar blocked ({math.ceil(blockedUntil - workspace:GetServerTimeNow())}s) - {percent}%`
 	end
-	return if activeHold ~= nil then `Charging altar... {percent}%` else `Hold [{INTERACT_LABEL}] to charge altar - {percent}%`
+	if activeHold ~= nil then
+		return `Charging altar... {percent}%`
+	end
+	return if touch then `Tap CHARGE to charge the altar - {percent}%` else `Hold [{INTERACT_LABEL}] to charge altar - {percent}%`
 end
 
 local function triggerAttack(): boolean
@@ -206,6 +215,12 @@ local function triggerKickIfReady()
 	if target ~= nil and target.Kind == "Kick" then
 		Remotes.Events.AltarKick:FireServer(target.Id)
 	end
+end
+
+-- Phones: CHARGE / RESCUE is a toggle (tap to start, tap again to stop), so the thumb is
+-- free for skill checks. Stops by itself when the altar or cocoon is out of reach.
+function InteractionController.IsTouchInteracting(): boolean
+	return touchHoldingInteract
 end
 
 function InteractionController.SetTouchInteract(held: boolean)
@@ -317,6 +332,9 @@ function InteractionController.Start()
 	RunService.Heartbeat:Connect(function()
 		local target = findTarget()
 		lastTarget = target
+		if touchHoldingInteract and (target == nil or target.Kind == "Kick") then
+			touchHoldingInteract = false
+		end
 
 		-- Keep the server's view of our hold in sync with what we are looking at.
 		local wanted: Target? = if (holdingInteract or touchHoldingInteract) and target ~= nil and target.Kind ~= "Kick" then target else nil

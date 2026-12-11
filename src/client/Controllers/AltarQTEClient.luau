@@ -25,6 +25,7 @@ local RunService = game:GetService("RunService")
 local GameConfigs = require(ReplicatedStorage.Shared.Configs.GameConfigs)
 local Remotes = require(ReplicatedStorage.Shared.Remotes)
 local UI = require(script.Parent.Parent.Util.UI)
+local TouchLayout = require(script.Parent.Parent.Util.TouchLayout)
 
 type Prompt = {
 	Id: string,
@@ -99,6 +100,26 @@ local function readNumber(payload: { [string]: unknown }, key: string): number?
 	return if type(value) == "number" and value == value then value else nil
 end
 
+-- Phones: the bar sits higher (clear of the thumbs and the altar prompt) and narrower.
+local function applyLayout()
+	local frame = container
+	local track = trackFrame
+	if frame == nil or track == nil then
+		return
+	end
+	local width = BAR_WIDTH
+	if TouchLayout.IsTouch() then
+		local camera = workspace.CurrentCamera
+		local vpX = if camera then camera.ViewportSize.X else 844
+		width = math.min(BAR_WIDTH, math.floor(vpX * 0.42))
+		frame.Position = UDim2.fromScale(0.5, 0.3)
+	else
+		frame.Position = UDim2.fromScale(0.5, 0.69)
+	end
+	frame.Size = UDim2.fromOffset(width + 24, 68)
+	track.Size = UDim2.fromOffset(width, 24)
+end
+
 local function show(payload: { [string]: unknown })
 	local id = payload.Id
 	local warningSeconds = readNumber(payload, "WarningSeconds")
@@ -137,6 +158,7 @@ local function show(payload: { [string]: unknown })
 	zone.Size = UDim2.fromScale(math.min(zoneSize, 1 - zoneStart), 1)
 	great.Position = UDim2.fromScale(zoneStart, 0)
 	great.Size = UDim2.fromScale(math.min(greatSize, 1 - zoneStart), 1)
+	applyLayout()
 	frame.Visible = true
 
 	ContextActionService:BindActionAtPriority(QTE_ACTION, onAction, false, QTE_PRIORITY, Enum.KeyCode.Space, Enum.KeyCode.ButtonA)
@@ -164,6 +186,15 @@ function AltarQTEClient.IsActive(): boolean
 	return current ~= nil
 end
 
+-- Touch answer (the TAP! button, or tapping the bar). Same rule as Space: ignored during
+-- the warning, before the needle starts.
+function AltarQTEClient.AnswerTouch()
+	local prompt = current
+	if prompt ~= nil and needlePosition(prompt) >= 0 then
+		answer(prompt)
+	end
+end
+
 function AltarQTEClient.Start()
 	if started then
 		return
@@ -188,7 +219,7 @@ function AltarQTEClient.Start()
 	hintLabel = UI.label({
 		Position = UDim2.fromOffset(12, 6),
 		Size = UDim2.new(1, -24, 0, 20),
-		Text = "SKILL CHECK // [SPACE]",
+		Text = "SKILL CHECK",
 		TextSize = 14,
 		Font = UI.FontMono,
 		TextColor3 = UI.Colors.AccentCyan,
@@ -208,6 +239,21 @@ function AltarQTEClient.Start()
 	UI.corner(track, 4)
 	UI.stroke(track, UI.Colors.BorderDim, 1.2, 0.25)
 	trackFrame = track
+
+	-- Phones can also tap the bar itself.
+	local tapArea = UI.apply(Instance.new("TextButton"), {
+		Name = "TapArea",
+		Size = UDim2.fromScale(1, 1),
+		BackgroundTransparency = 1,
+		Text = "",
+		ZIndex = 8,
+		Parent = frame,
+	})
+	tapArea.MouseButton1Down:Connect(function()
+		if TouchLayout.IsTouch() then
+			AltarQTEClient.AnswerTouch()
+		end
+	end)
 
 	zoneFrame = UI.apply(Instance.new("Frame"), {
 		BackgroundColor3 = Color3.fromRGB(220, 238, 255),
@@ -263,7 +309,8 @@ function AltarQTEClient.Start()
 		local position = needlePosition(prompt)
 		local hint = hintLabel
 		if hint ~= nil then
-			hint.Text = if position < 0 then "[!]  SKILL CHECK INCOMING..." else "◈  HIT [SPACE] INSIDE THE ZONE"
+			local hitText = if TouchLayout.IsTouch() then "◈  TAP INSIDE THE ZONE" else "◈  HIT [SPACE] INSIDE THE ZONE"
+			hint.Text = if position < 0 then "[!]  SKILL CHECK INCOMING..." else hitText
 			hint.TextColor3 = if position < 0 then UI.Colors.Gold else UI.Colors.AccentCyan
 		end
 		local stroke = frameStroke

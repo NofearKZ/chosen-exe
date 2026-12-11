@@ -76,6 +76,7 @@ local AURA_DASH_SECONDS = 0.22
 local KNOCKBACK_SECONDS = 0.3
 local SPRING_COOLDOWN_SECONDS = 0.55
 local BOOST_COOLDOWN_SECONDS = 0.45
+local BOOST_PAD_STAND_SLACK = 1.5 -- studs above standing height that still count as on the pad
 local BOOST_TAPER_SECONDS = 0.3
 local LOOP_COOLDOWN_SECONDS = 0.55
 local LOOP_ENTER_MIN_SPEED = 28
@@ -933,11 +934,18 @@ local function updateBoostPads(humanoid: Humanoid, root: BasePart)
 	if folder == nil then
 		return
 	end
+	-- Height of the root's centre above the feet, plus a little slack for bumps and small hops.
+	local standHeight = humanoid.HipHeight + root.Size.Y / 2 + BOOST_PAD_STAND_SLACK
 	for _, pad in folder:GetChildren() do
 		if pad:IsA("BasePart") then
-			local point = closestPointOnPart(pad, root.Position)
-			local aboveCheck = (root.Position - pad.Position):Dot(pad.CFrame.UpVector)
-			if (point - root.Position).Magnitude <= 4.8 and aboveCheck >= -0.8 then
+			-- Only fires when the player stands on the pad: the root must be over the pad's
+			-- footprint and no higher than standing height above its top. Walking past or
+			-- jumping over it does nothing.
+			local localPos = pad.CFrame:PointToObjectSpace(root.Position)
+			local half = pad.Size / 2
+			local onFootprint = math.abs(localPos.X) <= half.X and math.abs(localPos.Z) <= half.Z
+			local heightAboveTop = localPos.Y - half.Y
+			if onFootprint and heightAboveTop >= -half.Y - 1 and heightAboveTop <= standHeight then
 				lastBoostAt = clock
 				jumpCutUntil = 0
 				local speed = numberAttribute(pad, "BoostSpeed", (MovementConfig :: any).BoostPadDefaultSpeed or 88)
@@ -1782,6 +1790,9 @@ end
 
 -- True on touch devices (PreferredInput), where the passives get on-screen buttons.
 function MovementController.UsesTouch(): boolean
+	if player:GetAttribute("ForceTouchUI") == true then
+		return true
+	end
 	local ok, preferred = pcall(function()
 		return (UserInputService :: any).PreferredInput
 	end)

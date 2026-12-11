@@ -28,6 +28,7 @@ local UI = require(script.Parent.Parent.Util.UI)
 local Sfx = require(script.Parent.Parent.Util.Sfx)
 local MenuRoom = require(script.Parent.Parent.Util.MenuRoom)
 local SettingsController = require(script.Parent.SettingsController)
+local TouchLayout = require(script.Parent.Parent.Util.TouchLayout)
 
 local IS_MATCH_PLACE = GameConfigs.MATCH_PLACE_ID ~= 0 and game.PlaceId == GameConfigs.MATCH_PLACE_ID
 
@@ -45,11 +46,13 @@ local PLAY_FOV = 70
 local DOLLY_SECONDS = 1.2
 local STATIC_SECONDS = 0.4
 
-local GUIDE_CARDS: { { Title: string, Accent: Color3, Body: string } } = {
+-- TouchBody: the same card for phones, naming the on-screen buttons instead of keys.
+local GUIDE_CARDS: { { Title: string, Accent: Color3, Body: string, TouchBody: string? } } = {
 	{
 		Title = "01 ALTARS & SKILL-CHECKS",
 		Accent = Colors.Emerald,
 		Body = "Hold [T] at 7 of the 10 Altars to power the Finale. Hit [Space] inside the zone on Skill-Checks: Great gives +4%, a Fail drops progress and makes a loud noise pulse.",
+		TouchBody = "Tap CHARGE at 7 of the 10 Altars to power the Finale. On Skill-Checks tap TAP! (or the bar) inside the zone: Great gives +4%, a Fail drops progress and makes a loud noise pulse.",
 	},
 	{
 		Title = "02 THE HIDDEN CHOSEN",
@@ -60,11 +63,13 @@ local GUIDE_CARDS: { { Title: string, Accent: Color3, Body: string } } = {
 		Title = "03 RINGS, SKILLS & COCOONS",
 		Accent = Colors.Gold,
 		Body = "Use [Q]/[E]/[F] Hero Skills to escape or shield hits. 10+ Rings absorb 1 hit (dropping 10). Under 10 Rings: Injured -> Downed -> Void Cocoon. Hold [E] 3 s to rescue.",
+		TouchBody = "Tap your skill icons to escape or shield hits. 10+ Rings absorb 1 hit (dropping 10). Under 10 Rings: Injured -> Downed -> Void Cocoon. Tap RESCUE next to a cocoon to free a teammate.",
 	},
 	{
 		Title = "04 SUPER AWAKEN SHOWDOWN",
 		Accent = Colors.Killer,
 		Body = "At 7 Altars the Chosen presses [C] to Awaken ([LMB] Homing, [Q] Burst, [E] Dash, [C] Overdrive, [Space] Hover). Team alive: hold Portals. Alone: 1v1 Duel vs EXE.",
+		TouchBody = "At 7 Altars the Chosen taps AWAKEN. Super form: STRIKE homes in, the icons are Burst, Dash and Overdrive, hold FLY to hover. Team alive: hold Portals. Alone: 1v1 Duel vs EXE.",
 	},
 }
 
@@ -482,7 +487,7 @@ local function showGuideCard()
 	local card = GUIDE_CARDS[guideIndex]
 	handle.GuideTitle.Text = card.Title
 	handle.GuideTitle.TextColor3 = card.Accent
-	handle.GuideBody.Text = card.Body
+	handle.GuideBody.Text = if TouchLayout.IsTouch() and card.TouchBody ~= nil then card.TouchBody else card.Body
 	handle.GuideCounter.Text = `{guideIndex}/{#GUIDE_CARDS}`
 end
 

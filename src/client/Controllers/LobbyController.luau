@@ -20,6 +20,7 @@ local Remotes = require(ReplicatedStorage.Shared.Remotes)
 local UI = require(script.Parent.Parent.Util.UI)
 local Sfx = require(script.Parent.Parent.Util.Sfx)
 local SettingsController = require(script.Parent.SettingsController)
+local TouchLayout = require(script.Parent.Parent.Util.TouchLayout)
 local UserInputService = game:GetService("UserInputService")
 local ProximityPromptService = game:GetService("ProximityPromptService")
 local TeleportService = game:GetService("TeleportService")
@@ -829,7 +830,9 @@ local function updateWardrobePreview(styleId: string)
 	local kit = GameConfigs.HeroAbilities[style.Hero]
 	local tierLine = PREVIEW_TIER_DESC[style.Rarity] or ""
 	if kit ~= nil then
-		previewDescLabel.Text = `{tierLine}\n[Q] {kit.Q.DisplayName} • [E] {kit.E.DisplayName} • [F] {kit.F.DisplayName}`
+		previewDescLabel.Text = if TouchLayout.IsTouch()
+			then `{tierLine}\n{kit.Q.DisplayName} • {kit.E.DisplayName} • {kit.F.DisplayName}`
+			else `{tierLine}\n[Q] {kit.Q.DisplayName} • [E] {kit.E.DisplayName} • [F] {kit.F.DisplayName}`
 	else
 		previewDescLabel.Text = tierLine
 	end
@@ -940,7 +943,9 @@ local function updateKillerPreview(killerId: string)
 		previewNameLabel.TextColor3 = rCol
 		previewMetaLabel.Text = `{string.upper(cfg.Rarity)} • {cfg.PrimaryClass} • {string.format("%.2g", cfg.HeightScale)}x size`
 		local kit = GameConfigs.KillerAbilities[killerId]
-		local kitLine = if kit then `[Q] {kit.Primary.DisplayName} • [R] {kit.Secondary.DisplayName}` else ""
+		local kitLine = if kit == nil then ""
+			elseif TouchLayout.IsTouch() then `{kit.Primary.DisplayName} • {kit.Secondary.DisplayName}`
+			else `[Q] {kit.Primary.DisplayName} • [R] {kit.Secondary.DisplayName}`
 		previewDescLabel.Text = `{cfg.Title}\n{kitLine}`
 	else
 		previewNameLabel.Text = "Random Killer"
@@ -1685,7 +1690,9 @@ local function refreshDossierDetail()
 		UI.label({
 			Position = UDim2.fromOffset(8, 4),
 			Size = UDim2.new(1, -16, 0, 18),
-			Text = `[{keyStr}] {string.upper(nameStr)}   ({cdSec}s CD)`,
+			Text = if TouchLayout.IsTouch()
+				then `{string.upper(nameStr)}   ({cdSec}s CD)`
+				else `[{keyStr}] {string.upper(nameStr)}   ({cdSec}s CD)`,
 			TextSize = 12,
 			Font = UI.FontMono,
 			TextColor3 = col,
@@ -2554,7 +2561,9 @@ function LobbyController.Start()
 	UI.label({
 		LayoutOrder = 6,
 		Size = UDim2.new(1, 0, 0, 52),
-		Text = "SURVIVOR: [Shift] Sprint • [Space] Vault/QTE • [T] Altar/Rescue • [Q]/[E]/[F] Skills • [G] Ping\nKILLER: [LMB] Attack • [Space] Heavy Vault • [T] Kick Altar • [Q] / [R] Archetype Abilities • [Alt] Free Cursor",
+		Text = if TouchLayout.IsTouch()
+			then "SURVIVOR: hold SPRINT to run • VAULT over walls • CHARGE at altars, RESCUE at cocoons • tap your skill icons • TAP! on skill checks\nKILLER: ATTACK • KICK charged altars • tap your skill icons"
+			else "SURVIVOR: [Shift] Sprint • [Space] Vault/QTE • [T] Altar/Rescue • [Q]/[E]/[F] Skills • [G] Ping\nKILLER: [LMB] Attack • [Space] Heavy Vault • [T] Kick Altar • [Q] / [R] Archetype Abilities • [Alt] Free Cursor",
 		TextSize = 12,
 		TextWrapped = true,
 		TextColor3 = Colors.TextDim,
