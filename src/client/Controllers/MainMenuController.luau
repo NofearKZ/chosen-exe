@@ -389,7 +389,7 @@ local function buildTvGui(screen: BasePart): TvGui
 		Size = UDim2.fromScale(1, 1),
 		BackgroundTransparency = 1,
 		Image = Images.Scanlines,
-		ImageTransparency = 0.45,
+		ImageTransparency = 0.72,
 		ScaleType = Enum.ScaleType.Tile,
 		TileSize = UDim2.fromOffset(8, 6),
 		ZIndex = 6,

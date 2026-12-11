@@ -50,11 +50,15 @@ UI.RarityColors = {
 	Hyper = Color3.fromRGB(80, 255, 236),
 }
 
-UI.Font = Enum.Font.GothamBold
-UI.FontBlack = Enum.Font.GothamBlack
-UI.FontRegular = Enum.Font.Gotham
-UI.FontMono = Enum.Font.Code
-UI.FontArcade = Enum.Font.Arcade -- pixel OSD font (menu TV, lobby OSD)
+-- One readable family for all body text (Roboto Mono), the pixel font only for big titles.
+UI.Font = Enum.Font.RobotoMono
+UI.FontBlack = Enum.Font.RobotoMono
+UI.FontRegular = Enum.Font.RobotoMono
+UI.FontMono = Enum.Font.RobotoMono
+UI.FontArcade = Enum.Font.Arcade -- pixel OSD font: titles and big numbers only
+UI.FaceRegular = Font.new("rbxasset://fonts/families/RobotoMono.json", Enum.FontWeight.Regular)
+UI.FaceBold = Font.new("rbxasset://fonts/families/RobotoMono.json", Enum.FontWeight.Bold)
+UI.ArcadeMinSize = 22 -- smaller text stays in Roboto Mono, the pixel font is unreadable below this
 
 -- Sets properties (Parent last) and returns the same instance, keeping its type.
 function UI.apply<T>(instance: T, props: Props): T
@@ -196,7 +200,7 @@ function UI.label(props: Props): TextLabel
 	local label = UI.apply(Instance.new("TextLabel"), {
 		BackgroundTransparency = 1,
 		BorderSizePixel = 0,
-		Font = UI.Font,
+		FontFace = UI.FaceBold,
 		TextColor3 = UI.Colors.Text,
 		TextSize = 18,
 		TextStrokeColor3 = Color3.fromRGB(4, 5, 10),
@@ -212,7 +216,7 @@ function UI.button(props: Props): TextButton
 		BackgroundColor3 = UI.Colors.PanelLight,
 		BorderSizePixel = 0,
 		AutoButtonColor = true,
-		Font = UI.Font,
+		FontFace = UI.FaceBold,
 		TextColor3 = UI.Colors.Text,
 		TextSize = 15,
 		TextStrokeColor3 = Color3.fromRGB(4, 5, 10),
@@ -493,7 +497,7 @@ function UI.flash(gui: ScreenGui, text: string, color: Color3, seconds: number, 
 		Text = text,
 		TextColor3 = color,
 		TextSize = 26,
-		Font = UI.FontBlack,
+		FontFace = UI.FaceBold,
 		TextStrokeColor3 = Color3.fromRGB(4, 5, 10),
 		TextStrokeTransparency = 0.15,
 		ZIndex = 22,
@@ -571,9 +575,14 @@ end
 
 local function osdifyOne(d: Instance)
 	if d:IsA("TextLabel") or d:IsA("TextButton") then
-		d.Font = Enum.Font.Arcade
-		if d.TextSize < 13 then
-			d.TextSize = 13
+		-- Pixel font for headlines only; everything smaller stays readable.
+		if d.TextSize >= UI.ArcadeMinSize and not d.TextScaled then
+			d.Font = Enum.Font.Arcade
+		elseif d.Font ~= Enum.Font.Arcade then
+			d.FontFace = UI.FaceBold
+			if d.TextSize < 14 then
+				d.TextSize = 14
+			end
 		end
 	end
 	if d:IsA("TextButton") then

@@ -22,6 +22,7 @@ local Sfx = {}
 
 local ids = GameConfigs.Audio.Sfx :: { [string]: string }
 local volumes = GameConfigs.Audio.SfxVolumes :: { [string]: number }
+local gains = GameConfigs.Audio.SfxGain :: { [string]: number }
 
 local function ensureGroup(name: string, parent: Instance): SoundGroup
 	local existing = parent:FindFirstChild(name)
@@ -55,7 +56,7 @@ local function make(name: string, parent: Instance, volume: number?, pitch: numb
 	local sound = Instance.new("Sound")
 	sound.Name = name
 	sound.SoundId = id
-	sound.Volume = base * (volume or 1)
+	sound.Volume = base * (volume or 1) * (gains[id] or 1)
 	sound.PlaybackSpeed = pitch or 1
 	sound.SoundGroup = group
 	sound.Parent = parent

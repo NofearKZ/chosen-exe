@@ -1526,7 +1526,7 @@ local function showResults(results: { [string]: unknown })
 			Size = UDim2.new(1, 0, 0, line.Size + 8),
 			Text = line.Text,
 			TextSize = line.Size,
-			Font = if index <= 2 then UI.Font else UI.FontMono,
+			FontFace = if index <= 2 then UI.FaceBold else UI.FaceRegular,
 			TextColor3 = line.Color,
 			TextWrapped = true,
 			ZIndex = 41,

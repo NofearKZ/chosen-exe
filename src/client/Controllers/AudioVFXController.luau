@@ -52,32 +52,31 @@ local SPEED_LINES_IMAGE = "rbxassetid://135368271958656"
 
 -- Custom CHOSEN.EXE SFX pack (HD Xbox 360 ear-verified + Genesis iconic chimes + synthesized storm/shrine)
 local SOUNDS = {
-	-- Ear-verified HD traversal, footsteps & dark combat SFX
-	BoostPad = "rbxassetid://119289045933673", -- CHOSEN_SFX_HD_Boost
-	HomingDash = "rbxassetid://106610825965662", -- CHOSEN_SFX_HD_HomingDash
-	Jump = "rbxassetid://124501484681581", -- CHOSEN_SFX_HD_Jump
-	Vault = "rbxassetid://119878441979835", -- CHOSEN_SFX_HD_Vault
-	LoopRush = "rbxassetid://98733426931725", -- CHOSEN_SFX_HD_LoopWind
-	HardLand = "rbxassetid://79892526761013", -- CHOSEN_SFX_HD_HardLand
-	FootstepStone = "rbxassetid://126520204177143", -- CHOSEN_SFX_HD_StepStone
-	FootstepWood = "rbxassetid://79954465794907", -- CHOSEN_SFX_HD_StepWood
-	FootstepGrass = "rbxassetid://80658801510723", -- CHOSEN_SFX_HD_StepGrass
-	KillerSwing = "rbxassetid://119768859185645", -- CHOSEN_SFX_HD_KillerSwing
-	KillerSmash = "rbxassetid://72538241977831", -- CHOSEN_SFX_HD_KillerSmash
-	Shockwave = "rbxassetid://125220192356643", -- CHOSEN_SFX_HD_Shockwave
-	KillerSurge = "rbxassetid://114015681882670", -- CHOSEN_SFX_HD_KillerSurge
-	KillerStepStone = "rbxassetid://88800559268175", -- CHOSEN_SFX_HD_KillerStepStone
-	KillerStepWood = "rbxassetid://113583145312650", -- CHOSEN_SFX_HD_KillerStepWood
-	-- Iconic Genesis chimes, spring & Super transformation + storm synthesis
-	Spring = "rbxassetid://137444066561013",
-	RingPickup = "rbxassetid://71438089326884",
-	RingScatter = "rbxassetid://85140085310070",
-	SuperTransform = "rbxassetid://135900887102076",
-	SuperRise = "rbxassetid://132733289343115", -- ABL_Levitate
-	SuperAwaken = "rbxassetid://84404912621698", -- ABL_Awaken
-	AltarComplete = "rbxassetid://117614987860006",
-	StormWind = "rbxassetid://90036473827436",
-	DistantThunder = "rbxassetid://97697617259404",
+	-- Public Creator Store SFX (ProSoundEffects library unless noted); loudness evened by Audio.SfxGain
+	BoostPad = "rbxassetid://9126228625", -- Whoosh Back Zoom Swoosh
+	HomingDash = "rbxassetid://9126229280", -- Whoosh By Fast Airy Swooshing
+	Jump = "rbxassetid://9126283592", -- Wood Swish Ruler Whoosh
+	Vault = "rbxassetid://9113534108", -- Body Pats Cloth Hits 24
+	LoopRush = "rbxassetid://9120697823", -- Whoosh By Howling Wind 1
+	HardLand = "rbxassetid://9113480915", -- Body Fall Thud 2
+	FootstepStone = "rbxassetid://133325104274958", -- Stone Footstep 1 (Creator Store)
+	FootstepWood = "rbxassetid://116028889166618", -- footstep wood 1 (Creator Store)
+	FootstepGrass = "rbxassetid://129956418693357", -- footstep grass 1 (Creator Store)
+	KillerSwing = "rbxassetid://9120728815", -- Whoosh Heavy Punches 1
+	KillerSmash = "rbxassetid://9117969717", -- Punch Kit Beefy Hit 3
+	Shockwave = "rbxassetid://9125577419", -- Giant Air Blast Low Bursts
+	KillerSurge = "rbxassetid://9113077334", -- Air Whoosh Heavy Bys And Impacts 1
+	KillerStepStone = "rbxassetid://9116477297", -- Massive Footstep Impact 10
+	KillerStepWood = "rbxassetid://9116479357", -- Massive Footstep Impact 8
+	Spring = "rbxassetid://12222124", -- Short spring sound (Roblox)
+	RingPickup = "rbxassetid://9126076030", -- Synth Sparkle Tone Burst Pin
+	RingScatter = "rbxassetid://9113849583", -- Coin Throws 2
+	SuperTransform = "rbxassetid://9120057087", -- Time Warp Build Up Boomy Explosion 5
+	SuperRise = "rbxassetid://9125805094", -- ABL_Levitate
+	SuperAwaken = "rbxassetid://9126102254", -- ABL_Awaken
+	AltarComplete = "rbxassetid://9116385087", -- Magic Burst 5
+	StormWind = "rbxassetid://687874741", -- Wind Loop (Creator Store)
+	DistantThunder = "rbxassetid://9120016738", -- Thunder Distant Boom 2
 	-- Verified existing Roblox sounds
 	Heartbeat = "rbxassetid://9043365842", -- APMOfficial HEARTBEAT 02 96BPM
 	GlitchStatic = "rbxassetid://6896112317", -- static and glitching
@@ -85,6 +84,12 @@ local SOUNDS = {
 	Ping = "rbxasset://sounds/electronicpingshort.wav",
 	Click = "rbxasset://sounds/switch.wav",
 }
+
+-- Per-sound loudness match for the public SFX (GameConfigs.Audio.SfxGain).
+local SFX_GAIN = GameConfigs.Audio.SfxGain :: { [string]: number }
+local function gainOf(soundId: string): number
+	return SFX_GAIN[soundId] or 1
+end
 
 local AudioVFXController = {}
 
@@ -313,7 +318,7 @@ local function play2D(soundId: string, volume: number, speed: number?, bus: Soun
 	end
 	local sound = Instance.new("Sound")
 	sound.SoundId = soundId
-	sound.Volume = volume
+	sound.Volume = volume * gainOf(soundId)
 	sound.PlaybackSpeed = speed or 1
 	sound.SoundGroup = targetBus
 	sound.Parent = SoundService
@@ -339,7 +344,7 @@ local function play3D(soundId: string, position: Vector3, volume: number, speed:
 
 	local sound = Instance.new("Sound")
 	sound.SoundId = soundId
-	sound.Volume = volume
+	sound.Volume = volume * gainOf(soundId)
 	sound.PlaybackSpeed = speed or 1
 	sound.RollOffMode = Enum.RollOffMode.InverseTapered
 	sound.RollOffMinDistance = 8
@@ -391,6 +396,7 @@ local function makeLoopSound(name: string, configKey: string, fallbackId: string
 	s.SoundId = if type(customId) == "string" and customId ~= "" then customId else fallbackId
 	s.Looped = true
 	s.Volume = 0
+	s:SetAttribute("Gain", gainOf(s.SoundId))
 	s.SoundGroup = bus
 	s.Parent = SoundService
 	return s
@@ -399,6 +405,10 @@ end
 local function updateLoopSound(sound: Sound?, targetVol: number, targetPitch: number, dt: number)
 	if sound == nil then
 		return
+	end
+	local gain = sound:GetAttribute("Gain")
+	if type(gain) == "number" then
+		targetVol *= gain
 	end
 	if targetVol > 0.01 and not sound.IsPlaying then
 		sound:Play()
@@ -1321,6 +1331,7 @@ local function updateStormAtmosphere(dt: number)
 				targetPitch = 0.92 + altNorm * 0.16 + speedNorm * 0.26
 			end
 		end
+		targetVol *= gainOf(wind.SoundId)
 		wind.Volume += (targetVol - wind.Volume) * expAlpha(3.5, dt)
 		wind.PlaybackSpeed += (targetPitch - wind.PlaybackSpeed) * expAlpha(4.0, dt)
 	end
@@ -2667,7 +2678,7 @@ local function handleVFX(effectType: string, position: Vector3, extra: any)
 				-- Attach 3D sound directly to moving caster RootPart so it travels with them!
 				local s = Instance.new("Sound")
 				s.SoundId = soundId
-				s.Volume = vol * 0.9
+				s.Volume = vol * 0.9 * gainOf(soundId)
 				s.PlaybackSpeed = pitch
 				s.RollOffMode = Enum.RollOffMode.InverseTapered
 				s.RollOffMinDistance = 10

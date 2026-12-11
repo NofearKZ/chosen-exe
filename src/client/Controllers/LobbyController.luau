@@ -2303,10 +2303,10 @@ function LobbyController.Start()
 		Size = UDim2.fromScale(1, 1),
 		BackgroundTransparency = 1,
 		Image = GameConfigs.Images.Scanlines,
-		ImageTransparency = 0.88,
+		ImageTransparency = 0.93,
 		ScaleType = Enum.ScaleType.Tile,
 		TileSize = UDim2.fromOffset(8, 6),
-		ZIndex = 50,
+		ZIndex = 0, -- under the buttons and panels, not over them
 		Parent = topStrip,
 	})
 	trackingBar = UI.apply(Instance.new("Frame"), {
@@ -2393,7 +2393,7 @@ function LobbyController.Start()
 		Size = UDim2.new(1, -44, 1, 0),
 		Text = "CHOSEN.EXE  //  PLAY",
 		TextSize = 21,
-		Font = UI.FontBlack,
+		FontFace = UI.FaceBold,
 		TextXAlignment = Enum.TextXAlignment.Left,
 		TextColor3 = Colors.Text,
 		Parent = header,

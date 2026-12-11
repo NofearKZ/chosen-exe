@@ -19,7 +19,8 @@ local GameConfigs = require(ReplicatedStorage.Shared.Configs.GameConfigs)
 local UI = require(script.Parent.Parent.Util.UI)
 local SettingsController = require(script.Parent.SettingsController)
 
-local ALTAR_HUM_SOUND_ID = "rbxassetid://84275134698349" -- CHOSEN_SFX_AltarHum_Loop
+local ALTAR_HUM_SOUND_ID = "rbxassetid://9113731775" -- Cave Presence Eerie Musical Hum 1
+local ALTAR_HUM_GAIN = (GameConfigs.Audio.SfxGain :: { [string]: number })[ALTAR_HUM_SOUND_ID] or 1
 -- Altar lights stay local so the night ground is not flooded red (the place ships range 64, brightness 4.5).
 local ALTAR_CORE_LIGHT_RANGE = 26
 local ALTAR_RING_LIGHT_RANGE = 16
@@ -225,7 +226,7 @@ local function registerAltar(child: Instance, idx: number)
 	hum.Name = "AltarAmbientHum"
 	hum.SoundId = ALTAR_HUM_SOUND_ID
 	hum.Looped = true
-	hum.Volume = 0.18
+	hum.Volume = 0.18 * ALTAR_HUM_GAIN
 	hum.PlaybackSpeed = 0.94 + (idx % 4) * 0.03
 	hum.RollOffMode = Enum.RollOffMode.InverseTapered
 	hum.RollOffMinDistance = 6
@@ -485,7 +486,7 @@ function WorldAnimator.Start()
 				if ambBus ~= nil and a.Hum.SoundGroup ~= ambBus then
 					a.Hum.SoundGroup = ambBus
 				end
-				a.Hum.Volume = if completed then 0.28 else (0.16 + frac * 0.24)
+				a.Hum.Volume = (if completed then 0.28 else (0.16 + frac * 0.24)) * ALTAR_HUM_GAIN
 				a.Hum.PlaybackSpeed = if completed then 1.15 else (0.94 + frac * 0.22)
 
 				-- Restored / not restored marker for everyone in the match.

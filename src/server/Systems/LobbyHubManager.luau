@@ -269,8 +269,8 @@ local function updateLeaderboard()
 			row.BackgroundColor3 = if index == 1 then Color3.fromRGB(55, 45, 22) else Color3.fromRGB(24, 24, 36)
 			row.BackgroundTransparency = 0.2
 			row.BorderSizePixel = 0
-			row.Font = Enum.Font.Code
-			row.TextSize = 22
+			row.FontFace = Font.new("rbxasset://fonts/families/RobotoMono.json", Enum.FontWeight.Bold)
+			row.TextSize = 24
 			row.TextColor3 = if index == 1 then Color3.fromRGB(255, 215, 75) else Color3.fromRGB(235, 240, 250)
 			row.TextXAlignment = Enum.TextXAlignment.Left
 			row.Text = `  #{index}  {lineText}`
@@ -290,8 +290,8 @@ local function updateLeaderboard()
 		row.BackgroundColor3 = if index == 1 then Color3.fromRGB(55, 45, 22) else Color3.fromRGB(24, 24, 36)
 		row.BackgroundTransparency = 0.2
 		row.BorderSizePixel = 0
-		row.Font = Enum.Font.Code
-		row.TextSize = 22
+		row.FontFace = Font.new("rbxasset://fonts/families/RobotoMono.json", Enum.FontWeight.Bold)
+		row.TextSize = 24
 		row.TextColor3 = if index == 1 then Color3.fromRGB(255, 215, 75) else Color3.fromRGB(235, 240, 250)
 		row.TextXAlignment = Enum.TextXAlignment.Left
 		row.Text = `  #{index}  {entry.Line}`

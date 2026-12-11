@@ -40,11 +40,12 @@ local TRACK_SEGMENTS = 72
 local VOID_Y = -45
 
 local COLORS = {
+	-- Neutral dark stone: the eclipse light and the cracks carry the red, not the ground.
 	Ground = {
-		Color3.fromRGB(96, 80, 88),
-		Color3.fromRGB(106, 88, 96),
-		Color3.fromRGB(88, 74, 82),
-		Color3.fromRGB(114, 92, 100),
+		Color3.fromRGB(78, 76, 82),
+		Color3.fromRGB(86, 84, 90),
+		Color3.fromRGB(70, 68, 74),
+		Color3.fromRGB(92, 90, 96),
 	},
 	Rock = Color3.fromRGB(44, 36, 42),
 	Edge = Color3.fromRGB(36, 30, 36),
@@ -74,6 +75,15 @@ type PartOptions = {
 	Shadow: boolean?,
 }
 
+local MaterialService = game:GetService("MaterialService")
+local MATERIAL_VARIANTS = GameConfigs.World.MaterialVariants
+
+-- No more bare plastic: dark untextured parts become dark metal.
+local function defaultMaterial(color: Color3): Enum.Material
+	local luminance = 0.2126 * color.R + 0.7152 * color.G + 0.0722 * color.B
+	return if luminance < 0.3 then Enum.Material.Metal else Enum.Material.SmoothPlastic
+end
+
 local function part(parent: Instance, size: Vector3, cf: CFrame, color: Color3, options: PartOptions?): Part
 	local o: PartOptions = options or {}
 	local p = Instance.new("Part")
@@ -82,7 +92,11 @@ local function part(parent: Instance, size: Vector3, cf: CFrame, color: Color3, 
 	p.Size = size
 	p.CFrame = cf
 	p.Color = color
-	p.Material = o.Material or Enum.Material.SmoothPlastic
+	p.Material = o.Material or defaultMaterial(color)
+	local variant = MATERIAL_VARIANTS[p.Material.Name]
+	if variant ~= nil and MaterialService:FindFirstChild(variant) ~= nil then
+		p.MaterialVariant = variant
+	end
 	if o.Shape ~= nil then
 		p.Shape = o.Shape
 	end
@@ -274,18 +288,19 @@ local function buildGround(hub: Folder)
 
 	-- Glitch voxels drifting off the rim (the client bobs and jitters them).
 	local voxels = folder(edge, "GlitchVoxels")
+	-- Fewer, darker pieces: rock breaking off the rim, with only a rare red glint.
 	local palette = {
 		{ Color3.fromRGB(12, 10, 14), Enum.Material.Slate },
-		{ Color3.fromRGB(210, 24, 44), Enum.Material.Neon },
 		{ Color3.fromRGB(40, 34, 44), Enum.Material.Metal },
-		{ Color3.fromRGB(230, 230, 236), Enum.Material.SmoothPlastic },
 		{ Color3.fromRGB(20, 16, 22), Enum.Material.Basalt },
+		{ Color3.fromRGB(210, 24, 44), Enum.Material.Neon },
 	}
-	for _ = 1, 110 do
+	for _ = 1, 46 do
 		local theta = rng:NextNumber(0, math.pi * 2)
 		local r = rng:NextNumber(1.0, 1.32)
 		local size = rng:NextNumber(1.5, 6.5)
-		local pick = palette[if rng:NextNumber() < 0.55 then 1 else rng:NextInteger(2, #palette)]
+		local roll = rng:NextNumber()
+		local pick = palette[if roll < 0.08 then 4 elseif roll < 0.55 then 1 else rng:NextInteger(2, 3)]
 		local voxel = part(
 			voxels,
 			Vector3.new(size, size, size),
@@ -316,7 +331,8 @@ end
 
 local function lampPost(parent: Instance, cf: CFrame, color: Color3, height: number?)
 	local h = height or 11
-	part(parent, Vector3.new(1, h, 1), cf * CFrame.new(0, h / 2, 0), COLORS.Metal, { Material = Enum.Material.Metal, Name = "LampPost" })
+	part(parent, Vector3.new(2.6, 1, 2.6), cf * CFrame.new(0, 0.5, 0), COLORS.Metal, { Material = Enum.Material.Metal, Name = "LampBase" })
+	part(parent, Vector3.new(1.4, h, 1.4), cf * CFrame.new(0, h / 2, 0), COLORS.Metal, { Material = Enum.Material.Metal, Name = "LampPost" })
 	part(parent, Vector3.new(2.4, 0.6, 2.4), cf * CFrame.new(0, h + 0.3, 0), COLORS.Metal, { Material = Enum.Material.Metal, Name = "LampHead", Collide = false })
 	local bulb = neon(parent, Vector3.new(1.6, 0.8, 1.6), cf * CFrame.new(0, h - 0.4, 0), color, "LampBulb")
 	light(bulb, "PointLight", color, 1.6, 24, { Shadows = false })
@@ -456,9 +472,9 @@ local function buildGacha(hub: Folder)
 	local red = Color3.fromRGB(200, 30, 44)
 
 	part(gacha, Vector3.new(18, 2, 18), cf * CFrame.new(0, 1, 0), COLORS.Metal, { Material = Enum.Material.DiamondPlate, Name = "Pedestal" })
-	part(gacha, Vector3.new(12, 10, 12), cf * CFrame.new(0, 7, 0), red, { Name = "Cabinet" })
+	part(gacha, Vector3.new(12, 10, 12), cf * CFrame.new(0, 7, 0), COLORS.Metal, { Material = Enum.Material.Metal, Name = "Cabinet" })
 	for _, y in { 2.6, 11.6 } do
-		part(gacha, Vector3.new(12.3, 0.6, 12.3), cf * CFrame.new(0, y, 0), COLORS.White, { Name = "Trim", Collide = false })
+		part(gacha, Vector3.new(12.3, 0.6, 12.3), cf * CFrame.new(0, y, 0), red, { Material = Enum.Material.Metal, Name = "Trim", Collide = false })
 	end
 	local front = part(gacha, Vector3.new(8, 6, 0.4), cf * CFrame.new(0, 7.4, -6.1), Color3.fromRGB(20, 20, 26), { Name = "FrontPanel" })
 	part(gacha, Vector3.new(1.6, 0.3, 0.3), cf * CFrame.new(2.2, 9.2, -6.4), COLORS.Gold, { Material = Enum.Material.Metal, Name = "CoinSlot", Collide = false })
@@ -489,7 +505,7 @@ local function buildGacha(hub: Folder)
 		local capsule = part(capsules, Vector3.new(size, size, size), cf * CFrame.new(r * math.cos(a), 18.5 + y, r * math.sin(a)), color, { Shape = Enum.PartType.Ball, Name = "Capsule", Collide = false })
 		capsule:SetAttribute("Capsule", i)
 	end
-	part(gacha, Vector3.new(6, 1.5, 6), cf * CFrame.new(0, 25.2, 0), red, { Name = "Cap" })
+	part(gacha, Vector3.new(6, 1.5, 6), cf * CFrame.new(0, 25.2, 0), red, { Material = Enum.Material.Metal, Name = "Cap" })
 	neon(gacha, Vector3.new(2.6, 2.6, 2.6), cf * CFrame.new(0, 28.2, 0), Color3.fromRGB(255, 60, 150), "MythicCore").Shape = Enum.PartType.Ball
 	local board = part(gacha, Vector3.new(12, 3.2, 0.5), cf * CFrame.new(0, 32.5, 0), Color3.fromRGB(16, 14, 20), { Name = "Sign", Collide = false })
 	sign(board, Enum.NormalId.Front, "GACHA", COLORS.Gold, 30)

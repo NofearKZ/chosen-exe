@@ -1254,7 +1254,7 @@ local function runMatch(info: MatchInfo)
 			lbl.Size = UDim2.fromScale(1, 1)
 			lbl.BackgroundColor3 = Color3.fromRGB(16, 18, 28)
 			lbl.BackgroundTransparency = 0.25
-			lbl.Font = Enum.Font.Code
+			lbl.Font = Enum.Font.RobotoMono
 			lbl.TextSize = 14
 			lbl.TextColor3 = Color3.fromRGB(255, 224, 92)
 			lbl.Text = "DUMMY BOT  150 / 150 HP"
