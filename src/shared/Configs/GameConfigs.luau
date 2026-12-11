@@ -1081,6 +1081,7 @@ local Movement = {
 	StaminaRegenDelaySeconds = 0.8,
 	ExhaustionSeconds = 2, -- no sprint after stamina hits 0
 	SpeedBoostMultiplier = 1.35, -- after a hit while Healthy
+	UnderwaterSpeedMultiplier = 0.55, -- head half under water (client WaterController sets the local "Underwater" flag)
 	DownedWalkSpeed = 6,
 	VaultRange = 4.5,
 	VaultSeconds = 0.45,

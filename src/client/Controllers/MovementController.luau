@@ -609,6 +609,9 @@ local function updateSpeed(character: Model, humanoid: Humanoid, root: BasePart,
 	if numberAttribute(player, "SlowedUntil", 0) > now then
 		targetSpeed *= math.clamp(numberAttribute(player, "SlowMultiplier", 1), 0.25, 1)
 	end
+	if player:GetAttribute("Underwater") == true then
+		targetSpeed *= MovementConfig.UnderwaterSpeedMultiplier
+	end
 
 	-- Momentum: each run starts at a share of the target speed and builds up to it
 	-- (FPS-independent exponential easing). Standing still drops back to that share.

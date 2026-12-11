@@ -8,14 +8,21 @@
 	  * Ponds tagged "ArenaPond" (attributes Level, Radius): when your character wades through
 	    one, rings spread from your feet and you hear the splash of each step. Others see their
 	    own splashes only (no network traffic).
+	  * Deep terrain water (the flooded hollows): once the lower half of your head is under the
+	    surface, every sound is muffled (low-pass EQ on the Master bus + underwater reverb), the
+	    screen turns murky, and the local "Underwater" flag makes MovementController slow you
+	    down (GameConfigs.Movement.UnderwaterSpeedMultiplier). Everyone gets this on their own
+	    client; nothing is sent to the server.
 
-	Pure decoration: ponds have no collision and change no movement.
+	Pond parts have no collision; only deep water changes movement.
 ]]
 
 local CollectionService = game:GetService("CollectionService")
 local Players = game:GetService("Players")
+local Lighting = game:GetService("Lighting")
 local RunService = game:GetService("RunService")
 local SoundService = game:GetService("SoundService")
+local TweenService = game:GetService("TweenService")
 
 local player = Players.LocalPlayer
 
@@ -28,6 +35,16 @@ local SPLASH_SOUNDS = {
 	"rbxassetid://9125703168", -- ... Hits 18
 }
 local RING_TEXTURE = "rbxassetid://97289311756847"
+-- The head counts as submerged once its middle is below the surface; it has to rise a bit
+-- above it again to count as out, so waves don't flicker the effect.
+local SUBMERGE_MARGIN = 0
+local SURFACE_MARGIN = 0.35
+local UNDERWATER_FADE = 0.35
+
+local terrainRayParams = RaycastParams.new()
+terrainRayParams.FilterType = Enum.RaycastFilterType.Include
+terrainRayParams.FilterDescendantsInstances = { workspace.Terrain }
+terrainRayParams.IgnoreWater = false
 
 local WaterController = {}
 local started = false
@@ -38,6 +55,11 @@ local lastTick = 0
 local nextStepAt = 0
 local splashEmitter: ParticleEmitter? = nil
 local splashAnchor: Attachment? = nil
+local underwater = false
+local savedReverb: Enum.ReverbType? = nil
+local underwaterEQ: EqualizerSoundEffect? = nil
+local underwaterTint: ColorCorrectionEffect? = nil
+local underwaterBlur: BlurEffect? = nil
 
 local function track(list: { any }, tag: string)
 	for _, inst in CollectionService:GetTagged(tag) do
@@ -85,6 +107,11 @@ local function playSplash(position: Vector3, loud: boolean)
 	sound.SoundId = SPLASH_SOUNDS[math.random(1, #SPLASH_SOUNDS)]
 	sound.Volume = if loud then 0.55 else 0.32
 	sound.PlaybackSpeed = 0.9 + math.random() * 0.25
+	local master = SoundService:FindFirstChild("Master")
+	local sfx = if master then master:FindFirstChild("SFX") else nil
+	if sfx and sfx:IsA("SoundGroup") then
+		sound.SoundGroup = sfx
+	end
 	sound.Parent = SoundService
 	sound:Play()
 	sound.Ended:Once(function()
@@ -111,6 +138,122 @@ local function pondAt(position: Vector3): Model?
 	return nil
 end
 
+-- Height of the water surface over this point (terrain water or an ArenaPond), if any.
+local function waterSurfaceAbove(point: Vector3): number?
+	local hit = workspace:Raycast(point + Vector3.new(0, 40, 0), Vector3.new(0, -80, 0), terrainRayParams)
+	if hit ~= nil and hit.Material == Enum.Material.Water and hit.Position.Y > point.Y - 6 then
+		return hit.Position.Y
+	end
+	local pond = pondAt(point)
+	if pond ~= nil then
+		return pond:GetAttribute("Level") :: number
+	end
+	return nil
+end
+
+local function ensureUnderwaterEffects(): (EqualizerSoundEffect?, ColorCorrectionEffect, BlurEffect)
+	if underwaterEQ == nil or underwaterEQ.Parent == nil then
+		-- Everything the game plays goes through the Master bus (AudioVFXController).
+		local master = SoundService:FindFirstChild("Master")
+		if master and master:IsA("SoundGroup") then
+			local eq = Instance.new("EqualizerSoundEffect")
+			eq.Name = "UnderwaterEQ"
+			eq.HighGain = 0
+			eq.MidGain = 0
+			eq.LowGain = 0
+			eq.Priority = 10
+			eq.Enabled = false
+			eq.Parent = master
+			underwaterEQ = eq
+		end
+	end
+	if underwaterTint == nil or underwaterTint.Parent == nil then
+		local tint = Instance.new("ColorCorrectionEffect")
+		tint.Name = "UnderwaterTint"
+		tint.Enabled = false
+		tint.Parent = Lighting
+		underwaterTint = tint
+	end
+	if underwaterBlur == nil or underwaterBlur.Parent == nil then
+		local blur = Instance.new("BlurEffect")
+		blur.Name = "UnderwaterBlur"
+		blur.Size = 0
+		blur.Enabled = false
+		blur.Parent = Lighting
+		underwaterBlur = blur
+	end
+	return underwaterEQ, underwaterTint :: ColorCorrectionEffect, underwaterBlur :: BlurEffect
+end
+
+local function fadeOut(effect: any, tween: Tween)
+	tween.Completed:Once(function()
+		if not underwater then
+			effect.Enabled = false
+		end
+	end)
+	tween:Play()
+end
+
+local function setUnderwater(on: boolean)
+	if on == underwater then
+		return
+	end
+	underwater = on
+	player:SetAttribute("Underwater", if on then true else nil)
+	local eq, tint, blur = ensureUnderwaterEffects()
+	local fade = TweenInfo.new(UNDERWATER_FADE, Enum.EasingStyle.Sine, Enum.EasingDirection.Out)
+	if on then
+		savedReverb = SoundService.AmbientReverb
+		SoundService.AmbientReverb = Enum.ReverbType.UnderWater
+		if eq then
+			eq.Enabled = true
+			TweenService:Create(eq, fade, { HighGain = -34, MidGain = -16, LowGain = 3 }):Play()
+		end
+		tint.Enabled = true
+		TweenService:Create(tint, fade, {
+			TintColor = Color3.fromRGB(150, 205, 215),
+			Saturation = -0.25,
+			Contrast = -0.1,
+			Brightness = -0.04,
+		}):Play()
+		blur.Enabled = true
+		TweenService:Create(blur, fade, { Size = 4 }):Play()
+	else
+		SoundService.AmbientReverb = savedReverb or Enum.ReverbType.NoReverb
+		savedReverb = nil
+		if eq then
+			fadeOut(eq, TweenService:Create(eq, fade, { HighGain = 0, MidGain = 0, LowGain = 0 }))
+		end
+		fadeOut(
+			tint,
+			TweenService:Create(tint, fade, {
+				TintColor = Color3.new(1, 1, 1),
+				Saturation = 0,
+				Contrast = 0,
+				Brightness = 0,
+			})
+		)
+		fadeOut(blur, TweenService:Create(blur, fade, { Size = 0 }))
+	end
+end
+
+-- Underwater once the middle of the head (its lower half) is below the surface.
+local function updateUnderwater(character: Model?, humanoid: Humanoid?)
+	local head = if character then character:FindFirstChild("Head") else nil
+	if head == nil or not head:IsA("BasePart") or humanoid == nil or humanoid.Health <= 0 then
+		setUnderwater(false)
+		return
+	end
+	local surface = waterSurfaceAbove(head.Position)
+	if surface == nil then
+		setUnderwater(false)
+	elseif underwater then
+		setUnderwater(head.Position.Y < surface + SURFACE_MARGIN)
+	else
+		setUnderwater(head.Position.Y < surface - SUBMERGE_MARGIN)
+	end
+end
+
 local function update(now: number)
 	local camera = workspace.CurrentCamera
 	local camPos = if camera then camera.CFrame.Position else Vector3.zero
@@ -132,6 +275,7 @@ local function update(now: number)
 	local character = player.Character
 	local root = if character then character:FindFirstChild("HumanoidRootPart") else nil
 	local humanoid = if character then character:FindFirstChildOfClass("Humanoid") else nil
+	updateUnderwater(character, humanoid)
 	if root == nil or not root:IsA("BasePart") or humanoid == nil then
 		return
 	end
@@ -161,9 +305,6 @@ function WaterController.Start()
 	track(surfaces, "AnimatedWater")
 	track(ponds, "ArenaPond")
 	RunService.Heartbeat:Connect(function()
-		if #surfaces == 0 and #ponds == 0 then
-			return
-		end
 		local now = os.clock()
 		if now - lastTick < TICK then
 			return
