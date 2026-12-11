@@ -300,14 +300,10 @@
 - Все сгенерированные SFX заменены публичными звуками Creator Store (большая часть — лицензированная Roblox библиотека ProSoundEffects, плюс Roblox, AmbientSorcery и несколько бесплатных загрузок сообщества). Список с названиями — комментарии в `GameConfigs.Audio.Sfx` и `SOUNDS` в AudioVFXController.
   - Громкость выровнена таблицей `GameConfigs.Audio.SfxGain` (множитель по SoundId, замер пиковой и средней громкости в Studio). Её читают Sfx.luau, AudioVFXController (play2D/play3D, петли через атрибут Gain, ветер) и WorldAnimator (гул алтарей).
   - Музыка (темы, терор-слои) не менялась.
-- Материалы: сгенерированы 6 своих MaterialVariant, но текстуры застряли у Roblox в обработке ("Asset content representation is being generated"), а карты металличности отклонены модерацией. С ними детали рисовались чёрными, поэтому в арене назначения сняты и варианты удалены. Код готов: `GameConfigs.World.MaterialVariants` + LobbyIsland ставит вариант, только если он есть в MaterialService. Тёмные детали лобби без материала теперь металл, а не пластик.
-  - Когда текстуры начнут грузиться, создать в MaterialService обоих мест (StudsPerTile 10, без MetalnessMap):
-    - ChosenRuinStone — Rock, Organic, color 101972405778290, normal 139273250180584, rough 88723207272119
-    - ChosenSlateCliff — Slate, Organic, color 75710242532866, normal 140545173232087, rough 139178017619054
-    - ChosenCobble — Cobblestone, Regular, color 124452160539900, normal 110058095878229, rough 114063007127168
-    - ChosenPlanks — WoodPlanks, Regular, color 117699634555776, normal 112176138479175, rough 86443192941923
-    - ChosenBasalt — Basalt, Organic, color 75191298633525, normal 98971447492932, rough 100326959617642
-    - ChosenDarkMetal — Metal, Regular, color 127993706061857, normal 109272465067414, rough 86136769628547
-    - Проверка: кубик с вариантом не чёрный и в логе нет "being generated". Затем в арене назначить вариант деталям папок карты по материалу (Rock, Slate, Cobblestone, WoodPlanks, Basalt, Metal; кроме MeshPart).
+- Материалы: 6 своих MaterialVariant в MaterialService обоих мест (ChosenRuinStone, ChosenSlateCliff, ChosenCobble, ChosenPlanks, ChosenBasalt, ChosenDarkMetal; StudsPerTile 10, без MetalnessMap — её отклонила модерация). Карта имён — `GameConfigs.World.MaterialVariants`.
+  - Арена: назначены 1066 деталям карты (Rock, Slate, Cobblestone, WoodPlanks, Basalt, Metal; кроме MeshPart), версия 139.
+  - Лобби: LobbyIsland ставит вариант при сборке (808 деталей), тёмные детали без материала теперь металл, а не пластик.
+  - Текстуры сначала несколько часов висели в обработке Roblox ("being generated") и детали были чёрными; к вечеру 2026-12-11 загрузились.
+  - id текстур (color / normal / rough): RuinStone 101972405778290 / 139273250180584 / 88723207272119; SlateCliff 75710242532866 / 140545173232087 / 139178017619054; Cobble 124452160539900 / 110058095878229 / 114063007127168; Planks 117699634555776 / 112176138479175 / 86443192941923; Basalt 75191298633525 / 98971447492932 / 100326959617642; DarkMetal 127993706061857 / 109272465067414 / 86136769628547.
 - Шрифты: весь обычный текст — Roboto Mono (UI.FaceBold/FaceRegular), пиксельный Arcade только для крупных заголовков (>= 22 px) и 3D-табличек. Скан-линии в лобби под кнопками и прозрачнее, в меню слабее.
 - Лобби: земля нейтрально-тёмная, парящих кубиков 46 вместо 110 (без белых), автомат гачи — тёмный металл с красной отделкой, фонари толще и с основанием, строки лидерборда крупнее.

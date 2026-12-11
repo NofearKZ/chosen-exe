@@ -2125,9 +2125,9 @@ local DailyQuests = {
 
 -- Instance names the server and client look for.
 local World = {
-	-- Custom MaterialVariant name per base material. The lobby builder sets it on the parts it
-	-- makes, but only when MaterialService holds a variant of that name, so this is a no-op until
-	-- the variants are added to the place (see docs/TASKS_NEXT.md, "Материалы").
+	-- Custom MaterialVariant name per base material (MaterialService in both places).
+	-- Arena map parts carry them already; the lobby builder sets them on the parts it makes,
+	-- skipping any variant the place does not have.
 	MaterialVariants = {
 		Rock = "ChosenRuinStone",
 		Slate = "ChosenSlateCliff",
