@@ -191,28 +191,6 @@ local function corona(root: BasePart, primary: Color3, secondary: Color3, lowVFX
 	}
 end
 
--- Modern Speedster: three tilted speed rings spinning at different heights.
-local function slipstream(root: BasePart, primary: Color3, secondary: Color3, lowVFX: boolean, parent: Instance): Motif
-	local parts: { BasePart } = {}
-	local count = if lowVFX then 2 else 3
-	for i = 1, count do
-		local d = 3.4 - i * 0.5
-		table.insert(parts, makePart(`Slipstream_{i}`, Vector3.new(0.1, d * 2, d * 2), if i == 2 then secondary else primary, Enum.Material.Neon, 0.6, parent, Enum.PartType.Cylinder))
-	end
-	local cfs: { CFrame } = table.create(count)
-	return {
-		Instances = parts,
-		Update = function(t: number)
-			local base = root.Position
-			for i = 1, count do
-				local y = -1.8 + i * 1.1 + math.sin(t * 3 + i) * 0.2
-				cfs[i] = CFrame.new(base + Vector3.new(0, y, 0)) * CFrame.Angles(0.35 * (if i % 2 == 0 then -1 else 1), t * (4 + i), math.rad(90))
-			end
-			move(parts, cfs)
-		end,
-	}
-end
-
 -- Psychic: stone chunks float in a slow orbit, bobbing like they are held by the mind.
 local function telekinesis(root: BasePart, primary: Color3, secondary: Color3, lowVFX: boolean, parent: Instance): Motif
 	local parts: { BasePart } = {}
@@ -461,7 +439,7 @@ local BUILDERS: { [string]: Builder } = {
 	Crocodile = jaws,
 	Overdrive = glitch,
 	Sol = corona,
-	ModernSpeedster = slipstream,
+	-- ModernSpeedster: no motif (the owner removed its spinning discs, 2026-12-11).
 	Psychic = telekinesis,
 	Speedster = staticBolts,
 	Project50 = crown,

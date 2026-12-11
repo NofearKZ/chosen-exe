@@ -69,7 +69,7 @@ local SOUNDS = {
 	KillerSurge = "rbxassetid://9113077334", -- Air Whoosh Heavy Bys And Impacts 1
 	KillerStepStone = "rbxassetid://9116477297", -- Massive Footstep Impact 10
 	KillerStepWood = "rbxassetid://9116479357", -- Massive Footstep Impact 8
-	Spring = "rbxassetid://12222124", -- Short spring sound (Roblox)
+	Spring = "rbxassetid://9120371232", -- Vehicle Door Bump Slamming Metal Door 10: heavy mechanical clunk
 	RingPickup = "rbxassetid://9126076030", -- Synth Sparkle Tone Burst Pin
 	RingScatter = "rbxassetid://9113849583", -- Coin Throws 2
 	SuperTransform = "rbxassetid://9120057087", -- Time Warp Build Up Boomy Explosion 5
@@ -2173,7 +2173,7 @@ end
 -- Anime particle layer (ReplicatedStorage.AnimeVFX) on top of the simple shapes below
 --------------------------------------------------------------------------------
 
-type AnimeLayer = { Name: string, Color: Color3?, Scale: number?, Amount: number? }
+type AnimeLayer = { Name: string, Color: Color3?, Scale: number?, Amount: number?, Skip: { string }? }
 
 local ANIME_CRIMSON = Color3.fromRGB(235, 30, 50)
 local ANIME_GOLD = Color3.fromRGB(255, 205, 60)
@@ -2204,12 +2204,13 @@ local ANIME_LAYERS: { [string]: { AnimeLayer } } = {
 	CrimsonPursuitImpact = { { Name = "HeavyImpact", Scale = 1.5 }, { Name = "Pull", Color = ANIME_CRIMSON } },
 	BlackSunSlam = { { Name = "Crush", Color = ANIME_VIOLET, Scale = 1.3 } },
 	MimicTransform = { { Name = "Pull", Color = ANIME_CRIMSON } },
-	AwakenReady = { { Name = "Charge", Scale = 1.5, Amount = 3 } },
+	-- No "Flare" (a huge glowing ball) or "Wind1" (stacked discs): the owner removed those, 2026-12-11.
+	AwakenReady = { { Name = "Charge", Scale = 1.5, Amount = 3, Skip = { "Flare", "Wind1" } } },
 }
 
 local function playAnimeLayers(layers: { AnimeLayer }, position: Vector3)
 	for _, layer in layers do
-		AnimeVFX.Play(layer.Name, position, { Color = layer.Color, Scale = layer.Scale, Amount = layer.Amount })
+		AnimeVFX.Play(layer.Name, position, { Color = layer.Color, Scale = layer.Scale, Amount = layer.Amount, Skip = layer.Skip })
 	end
 end
 
@@ -3108,7 +3109,10 @@ function AudioVFXController.Start()
 			spawnBurst(pos + Vector3.new(0, 0.6, 0), Color3.fromRGB(255, 145, 55), 14, 18, 0.38)
 			AnimeVFX.Play("Pull", pos + Vector3.new(0, 0.6, 0), { Color = Color3.fromRGB(255, 125, 45), Scale = 0.7 })
 		elseif eventName == "SpringLaunch" then
-			play2D(SOUNDS.Spring, 0.74, 0.96 + math.random() * 0.08, busSFX)
+			-- Launcher, not a toy: metal clunk + low air blast + a rush of wind.
+			play2D(SOUNDS.Spring, 0.78, 0.82 + math.random() * 0.06, busSFX)
+			play2D(SOUNDS.Shockwave, 0.42, 1.45 + math.random() * 0.08, busSFX)
+			play2D(SOUNDS.HomingDash, 0.4, 0.78, busSFX)
 			spawnRing(CFrame.new(pos + Vector3.new(0, 0.8, 0)), Color3.fromRGB(255, 200, 55), 5.6, 0.30, 0.35)
 			spawnFootDust(pos, 8, 10, Color3.fromRGB(160, 165, 175))
 			AnimeVFX.Play("Shockwave", pos, { Color = Color3.fromRGB(255, 200, 55), Scale = 0.55 })

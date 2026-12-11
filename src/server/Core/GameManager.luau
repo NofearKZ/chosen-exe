@@ -1345,9 +1345,34 @@ local function runMatch(info: MatchInfo)
 	-- Intro -> InProgress
 	----------------------------------------------------------------------------
 
+	-- Nobody moves during the countdown: the server anchors every participant's root (and
+	-- re-anchors a character that is swapped or respawned meanwhile), then lets go at the start.
+	local function setFrozen(frozen: boolean)
+		for _, player in participants do
+			if player.Parent == nil then
+				continue
+			end
+			player:SetAttribute("MatchFrozen", if frozen then true else nil)
+			local character = player.Character
+			local root = if character then character:FindFirstChild("HumanoidRootPart") else nil
+			if root ~= nil and root:IsA("BasePart") and root.Anchored ~= frozen then
+				root.Anchored = frozen
+				if frozen then
+					root.AssemblyLinearVelocity = Vector3.zero
+				end
+			end
+		end
+	end
+
 	state = "Waiting"
-	broadcastState({ StartsAt = serverNow() + MatchFlow.IntroSeconds, KillerId = killerId })
-	task.wait(MatchFlow.IntroSeconds)
+	local introEndsAt = serverNow() + MatchFlow.IntroSeconds
+	broadcastState({ StartsAt = introEndsAt, KillerId = killerId })
+	local introDeadline = os.clock() + MatchFlow.IntroSeconds
+	while os.clock() < introDeadline and not ended do
+		setFrozen(true)
+		task.wait(0.1)
+	end
+	setFrozen(false)
 	if ended then
 		return
 	end

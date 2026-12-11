@@ -224,7 +224,21 @@ local duelLabel: TextLabel
 local duelFill: Frame
 
 -- Contextual overlays
-local introLabel: TextLabel
+-- Match intro countdown (big glitch number, one pip per second, role line, then GO)
+local introRoot: Frame
+local introScale: UIScale
+local introScrim: Frame
+local introCaption: TextLabel
+local introNumber: TextLabel
+local introGhostRed: TextLabel
+local introGhostCyan: TextLabel
+local introNumberScale: UIScale
+local introRole: TextLabel
+local introPips: { Frame } = {}
+local introLastSec = -1
+local introGoUntil = 0
+local INTRO_NUMBER_SCALE = 2.1 -- TextSize stops at 100, so the number box is scaled up
+local updateIntroCountdown: (introLeft: number, clock: number) -> ()
 local toastList: Frame
 local noiseOverlay: Frame
 local pingWheel: Frame
@@ -958,16 +972,107 @@ local function buildHUD()
 	})
 	UI.corner(duelFill, 2)
 
-	-- Center intro countdown (only during 5s start)
-	introLabel = UI.label({
-		AnchorPoint = Vector2.new(0.5, 0.5),
-		Position = UDim2.fromScale(0.5, 0.38),
-		Size = UDim2.fromOffset(500, 64),
-		TextSize = 44,
-		Font = UI.FontMono,
-		TextColor3 = CRIMSON_TEXT,
+	-- Center intro countdown (only during the start; players are frozen by the server meanwhile)
+	introScrim = UI.apply(Instance.new("Frame"), {
+		Name = "IntroScrim",
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor3 = Color3.new(0, 0, 0),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		Active = false,
 		Visible = false,
 		Parent = hudRoot,
+	})
+	UI.apply(Instance.new("UIGradient"), {
+		Rotation = 90,
+		Transparency = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 0),
+			NumberSequenceKeypoint.new(0.3, 0.45),
+			NumberSequenceKeypoint.new(0.7, 0.45),
+			NumberSequenceKeypoint.new(1, 0),
+		}),
+		Parent = introScrim,
+	})
+	introRoot = UI.apply(Instance.new("Frame"), {
+		Name = "IntroCountdown",
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.42),
+		Size = UDim2.fromOffset(560, 360),
+		BackgroundTransparency = 1,
+		Visible = false,
+		Parent = hudRoot,
+	})
+	introScale = UI.apply(Instance.new("UIScale"), { Parent = introRoot })
+	introCaption = UI.label({
+		AnchorPoint = Vector2.new(0.5, 0),
+		Position = UDim2.fromScale(0.5, 0),
+		Size = UDim2.new(1, 0, 0, 24),
+		Font = UI.FontMono,
+		TextSize = 18,
+		TextColor3 = CRIMSON_TEXT,
+		Text = "SIGNAL LOCKED // MATCH STARTS IN",
+		Parent = introRoot,
+	})
+	local numberBox = UI.apply(Instance.new("Frame"), {
+		AnchorPoint = Vector2.new(0.5, 0),
+		Position = UDim2.new(0.5, 0, 0, 34),
+		Size = UDim2.fromOffset(260, 100),
+		BackgroundTransparency = 1,
+		Parent = introRoot,
+	})
+	introNumberScale = UI.apply(Instance.new("UIScale"), { Scale = INTRO_NUMBER_SCALE, Parent = numberBox })
+	local function bigNumber(name: string, color: Color3, offset: number, z: number): TextLabel
+		return UI.label({
+			Name = name,
+			Position = UDim2.fromOffset(offset, 0),
+			Size = UDim2.fromScale(1, 1),
+			Font = UI.FontArcade,
+			TextSize = 100, -- the engine's ceiling; INTRO_NUMBER_SCALE makes it bigger
+			TextColor3 = color,
+			TextStrokeTransparency = 1,
+			ZIndex = z,
+			Parent = numberBox,
+		})
+	end
+	introGhostRed = bigNumber("GhostRed", Color3.fromRGB(255, 30, 60), -5, 1)
+	introGhostCyan = bigNumber("GhostCyan", Color3.fromRGB(40, 230, 255), 5, 1)
+	introGhostRed.TextTransparency = 0.35
+	introGhostCyan.TextTransparency = 0.45
+	introNumber = bigNumber("Number", Color3.fromRGB(255, 244, 240), 0, 2)
+	UI.apply(Instance.new("UIStroke"), {
+		Color = Color3.fromRGB(10, 4, 8),
+		Thickness = 3,
+		ApplyStrokeMode = Enum.ApplyStrokeMode.Contextual,
+		Parent = introNumber,
+	})
+	local pipRow = UI.apply(Instance.new("Frame"), {
+		AnchorPoint = Vector2.new(0.5, 0),
+		Position = UDim2.new(0.5, 0, 0, 270),
+		Size = UDim2.fromOffset(260, 8),
+		BackgroundTransparency = 1,
+		Parent = introRoot,
+	})
+	local pipLayout = UI.list(pipRow, 8, Enum.FillDirection.Horizontal)
+	pipLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+	for i = 1, math.max(1, GameConfigs.MatchFlow.IntroSeconds) do
+		local pip = UI.apply(Instance.new("Frame"), {
+			Name = `Pip{i}`,
+			LayoutOrder = i,
+			Size = UDim2.fromOffset(40, 6),
+			BackgroundColor3 = CRIMSON,
+			BorderSizePixel = 0,
+			Parent = pipRow,
+		})
+		table.insert(introPips, pip)
+	end
+	introRole = UI.label({
+		AnchorPoint = Vector2.new(0.5, 0),
+		Position = UDim2.new(0.5, 0, 0, 292),
+		Size = UDim2.new(1, 0, 0, 30),
+		Font = UI.FontMono,
+		TextSize = 22,
+		TextColor3 = Color3.fromRGB(235, 235, 240),
+		Parent = introRoot,
 	})
 
 	-- Toasts (top-left below TopBar, so they never overlap the top-right team icons)
@@ -1578,6 +1683,20 @@ local function updateClassAuras()
 	end
 end
 
+local RESULT_REASONS: { [string]: string } = {
+	AllResolved = "EVERY SURVIVOR IS ACCOUNTED FOR",
+	Duel = "THE FINAL DUEL IS OVER",
+	Timeout = "THE SIGNAL RAN OUT OF TIME",
+	KillerLeft = "THE KILLER LEFT THE BROADCAST",
+}
+local RESULT_VERDICTS: { [string]: string } = {
+	Survivors = "SURVIVORS PREVAIL",
+	Killer = "THE KILLER PREVAILS",
+	Draw = "NO ONE PREVAILS",
+}
+
+-- Full-screen results: glitch title slams in, the reason and verdict underneath, your character,
+-- then the rewards as chips one after another, and a bar that drains until the return to the hub.
 local function showResults(results: { [string]: unknown })
 	local existing = resultsPanel
 	if existing ~= nil then
@@ -1585,7 +1704,7 @@ local function showResults(results: { [string]: unknown })
 	end
 	local outcome = results.Outcome
 	local title = if outcome == "Win" then "VICTORY" elseif outcome == "Loss" then "DEFEAT" else "DRAW"
-	local accent = if outcome == "Win" then Colors.Good elseif outcome == "Loss" then Colors.Bad else Colors.Gold
+	local accent = if outcome == "Win" then Colors.Gold elseif outcome == "Loss" then Colors.Bad else Colors.TextDim
 	if outcome == "Win" then
 		Sfx.play("UI_QuestComplete")
 	elseif outcome == "Loss" then
@@ -1593,100 +1712,306 @@ local function showResults(results: { [string]: unknown })
 	else
 		Sfx.play("UI_OpenChannel")
 	end
+	local returnIn = tonumber(results.ReturnInSeconds) or 10
 
-	local panel = UI.glitchPanel({
-		AnchorPoint = Vector2.new(0.5, 0.5),
-		Position = UDim2.fromScale(0.5, 0.54),
-		Size = UDim2.fromOffset(490, 390),
-		BackgroundTransparency = 0.04,
+	local overlay = UI.apply(Instance.new("Frame"), {
+		Name = "ResultsScreen",
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor3 = Color3.fromRGB(4, 3, 8),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
 		ZIndex = 40,
 		Parent = gui,
-	}, accent)
-	UI.tween(panel, 0.22, { Position = UDim2.fromScale(0.5, 0.5) })
-	resultsPanel = panel
-	CursorLock.Watch(panel)
-	UI.padding(panel, 18)
-	UI.list(panel, 8)
+	})
+	UI.tween(overlay, 0.5, { BackgroundTransparency = 0.22 })
+	resultsPanel = overlay
+	CursorLock.Watch(overlay)
+	-- Accent haze rising from the bottom edge.
+	local haze = UI.apply(Instance.new("Frame"), {
+		AnchorPoint = Vector2.new(0, 1),
+		Position = UDim2.fromScale(0, 1),
+		Size = UDim2.fromScale(1, 0.55),
+		BackgroundColor3 = accent,
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		ZIndex = 40,
+		Parent = overlay,
+	})
+	UI.apply(Instance.new("UIGradient"), {
+		Rotation = -90,
+		Transparency = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 0.55),
+			NumberSequenceKeypoint.new(1, 1),
+		}),
+		Parent = haze,
+	})
+	UI.tween(haze, 0.8, { BackgroundTransparency = 0.35 })
 
-	-- Show local player's Hero or Killer Emblem on the Results screen!
-	local charKey = if isKiller()
-		then tostring(player:GetAttribute("KillerId") or "")
+	local content = UI.apply(Instance.new("Frame"), {
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromOffset(640, 470),
+		BackgroundTransparency = 1,
+		ZIndex = 41,
+		Parent = overlay,
+	})
+	local camera = workspace.CurrentCamera
+	local shortSide = if camera then math.min(camera.ViewportSize.X, camera.ViewportSize.Y) else 720
+	UI.apply(Instance.new("UIScale"), { Scale = math.clamp(shortSide / 560, 0.5, 1.3), Parent = content })
+
+	-- Title with red / cyan ghosts.
+	local titleBox = UI.apply(Instance.new("Frame"), {
+		AnchorPoint = Vector2.new(0.5, 0),
+		Position = UDim2.fromScale(0.5, 0),
+		Size = UDim2.fromOffset(400, 100),
+		BackgroundTransparency = 1,
+		ZIndex = 41,
+		Parent = content,
+	})
+	local titleScale = UI.apply(Instance.new("UIScale"), { Scale = 2.6, Parent = titleBox })
+	UI.tween(titleScale, 0.35, { Scale = 1.15 }, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
+	local function titleLayer(color: Color3, dx: number, transparency: number, z: number): TextLabel
+		return UI.label({
+			Position = UDim2.fromOffset(dx, 0),
+			Size = UDim2.fromScale(1, 1),
+			Text = title,
+			Font = UI.FontArcade,
+			TextSize = 100,
+			TextColor3 = color,
+			TextTransparency = transparency,
+			TextStrokeTransparency = 1,
+			ZIndex = z,
+			Parent = titleBox,
+		})
+	end
+	local ghostRed = titleLayer(Color3.fromRGB(255, 30, 60), -4, 0.4, 41)
+	local ghostCyan = titleLayer(Color3.fromRGB(40, 230, 255), 4, 0.5, 41)
+	local main = titleLayer(accent, 0, 0, 42)
+	UI.apply(Instance.new("UIStroke"), {
+		Color = Color3.fromRGB(8, 4, 8),
+		Thickness = 3,
+		ApplyStrokeMode = Enum.ApplyStrokeMode.Contextual,
+		Parent = main,
+	})
+	task.spawn(function()
+		-- A few glitch jolts on the title while the screen is up.
+		local rng = Random.new()
+		while overlay.Parent ~= nil do
+			local jolt = rng:NextNumber(2, 9)
+			ghostRed.Position = UDim2.fromOffset(-jolt, rng:NextNumber(-2, 2))
+			ghostCyan.Position = UDim2.fromOffset(jolt, rng:NextNumber(-2, 2))
+			task.wait(0.06)
+			ghostRed.Position = UDim2.fromOffset(-3, 0)
+			ghostCyan.Position = UDim2.fromOffset(3, 0)
+			task.wait(rng:NextNumber(0.6, 1.6))
+		end
+	end)
+
+	local reason = RESULT_REASONS[tostring(results.Reason or "")] or string.upper(tostring(results.Reason or ""))
+	local verdict = RESULT_VERDICTS[tostring(results.Verdict or "")] or ""
+	UI.label({
+		AnchorPoint = Vector2.new(0.5, 0),
+		Position = UDim2.new(0.5, 0, 0, 128),
+		Size = UDim2.new(1, 0, 0, 22),
+		Text = `{verdict}  //  {reason}`,
+		Font = UI.FontMono,
+		TextSize = 17,
+		TextColor3 = Colors.TextDim,
+		ZIndex = 42,
+		Parent = content,
+	})
+
+	-- Who you were this match.
+	local role = tostring(results.Role or (if isKiller() then "Killer" else "Survivor"))
+	local charKey = if role == "Killer"
+		then tostring(player:GetAttribute("KillerId") or results.KillerId or "")
 		else tostring(player:GetAttribute("HeroId") or "")
+	local charCfg = if role == "Killer" then GameConfigs.Killers[charKey] else GameConfigs.SurvivorHeroes[charKey]
+	local charName = if charCfg then string.upper(charCfg.DisplayName) else string.upper(charKey)
+	local idRow = UI.apply(Instance.new("Frame"), {
+		AnchorPoint = Vector2.new(0.5, 0),
+		Position = UDim2.new(0.5, 0, 0, 166),
+		Size = UDim2.fromOffset(420, 64),
+		BackgroundColor3 = Colors.Panel,
+		BackgroundTransparency = 0.25,
+		BorderSizePixel = 0,
+		ZIndex = 41,
+		Parent = content,
+	})
+	UI.corner(idRow, 6)
+	UI.stroke(idRow, accent, 1.5, 0.35)
 	local resEmblem = GameConfigs.Emblems[charKey]
 	if type(resEmblem) == "string" and resEmblem ~= "" then
-		local badgeRow = UI.apply(Instance.new("Frame"), {
-			LayoutOrder = 0,
-			Size = UDim2.new(1, 0, 0, 56),
-			BackgroundTransparency = 1,
-			ZIndex = 41,
-			Parent = panel,
-		})
 		UI.apply(Instance.new("ImageLabel"), {
-			AnchorPoint = Vector2.new(0.5, 0.5),
-			Position = UDim2.fromScale(0.5, 0.5),
-			Size = UDim2.fromOffset(54, 54),
+			AnchorPoint = Vector2.new(0, 0.5),
+			Position = UDim2.new(0, 10, 0.5, 0),
+			Size = UDim2.fromOffset(50, 50),
 			BackgroundTransparency = 1,
 			Image = resEmblem,
 			ScaleType = Enum.ScaleType.Fit,
 			ZIndex = 42,
-			Parent = badgeRow,
+			Parent = idRow,
 		})
 	end
+	UI.label({
+		Position = UDim2.fromOffset(72, 8),
+		Size = UDim2.new(1, -82, 0, 26),
+		Text = charName,
+		TextSize = 22,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextColor3 = Colors.Text,
+		ZIndex = 42,
+		Parent = idRow,
+	})
+	UI.label({
+		Position = UDim2.fromOffset(72, 34),
+		Size = UDim2.new(1, -82, 0, 20),
+		Text = if role == "Killer" then "KILLER" else "SURVIVOR",
+		Font = UI.FontMono,
+		TextSize = 14,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextColor3 = if role == "Killer" then Colors.Killer else Colors.Survivor,
+		ZIndex = 42,
+		Parent = idRow,
+	})
 
-	local lines: { { Text: string, Size: number, Color: Color3 } } = {
-		{ Text = title, Size = 38, Color = accent },
-		{ Text = `{tostring(results.Reason or "")}  •  VERDICT: {tostring(results.Verdict or "?")}`, Size = 14, Color = Colors.TextDim },
-	}
+	-- Reward chips, appearing one by one.
+	local chips: { { Text: string, Color: Color3 } } = {}
 	local rankChange = results.RankChange
 	if type(rankChange) == "table" then
 		local change = rankChange :: { [string]: any }
 		local delta = (tonumber(change.NewMMR) or 0) - (tonumber(change.OldMMR) or 0)
-		table.insert(lines, {
-			Text = `RANK {tostring(change.OldRank)} → {tostring(change.NewRank)}  ({if delta >= 0 then "+" else ""}{delta} MMR)`,
-			Size = 19,
-			Color = Colors.Text,
+		table.insert(chips, {
+			Text = `RANK {tostring(change.OldRank)} > {tostring(change.NewRank)}  {if delta >= 0 then "+" else ""}{delta} MMR`,
+			Color = if delta >= 0 then Colors.Good else Colors.Bad,
 		})
+	end
+	local coinsEarned = tonumber(results.CoinsEarned) or 0
+	if coinsEarned > 0 then
+		table.insert(chips, { Text = `+{coinsEarned} COINS`, Color = Colors.Gold })
+	end
+	local spinsEarned = tonumber(results.SpinsEarned) or 0
+	if spinsEarned > 0 then
+		table.insert(chips, { Text = `+{spinsEarned} SPIN`, Color = Colors.Gold })
+	end
+	local masteryLucky = tonumber(results.MasteryLuckySpins) or 0
+	if masteryLucky > 0 then
+		table.insert(chips, { Text = `+{masteryLucky} LUCKY SPIN`, Color = Colors.Chosen })
 	end
 	local mastery = tonumber(results.MasteryPoints) or 0
 	if mastery > 0 then
-		table.insert(lines, { Text = `+{mastery} Class Mastery`, Size = 16, Color = Colors.AccentCyan })
-	end
-	local coinsEarned = tonumber(results.CoinsEarned) or 0
-	local spinsEarned = tonumber(results.SpinsEarned) or 0
-	local masteryLucky = tonumber(results.MasteryLuckySpins) or 0
-	if coinsEarned > 0 or spinsEarned > 0 or masteryLucky > 0 then
-		local parts: { string } = {}
-		if coinsEarned > 0 then table.insert(parts, `+{coinsEarned} Coins`) end
-		if spinsEarned > 0 then table.insert(parts, `+{spinsEarned} Spin`) end
-		if masteryLucky > 0 then table.insert(parts, `+{masteryLucky} Lucky Spin!`) end
-		table.insert(lines, { Text = table.concat(parts, "  •  "), Size = 17, Color = Colors.Gold })
+		table.insert(chips, { Text = `+{mastery} MASTERY`, Color = Colors.AccentCyan })
 	end
 	local medals = results.Medals
 	if type(medals) == "table" then
 		local mine = (medals :: { [string]: any })[tostring(player.UserId)]
-		if type(mine) == "table" and #mine > 0 then
-			table.insert(lines, { Text = `MEDALS: {table.concat(mine :: { string }, ", ")}`, Size = 16, Color = Colors.Chosen })
+		if type(mine) == "table" then
+			for _, medal in mine :: { any } do
+				table.insert(chips, { Text = `MEDAL: {string.upper(tostring(medal))}`, Color = Colors.Chosen })
+			end
 		end
 	end
-	local returnIn = tonumber(results.ReturnInSeconds) or 10
-	table.insert(lines, { Text = `Returning to Hub in {returnIn}s...`, Size = 13, Color = Colors.TextDim })
-
-	for index, line in lines do
-		UI.label({
-			LayoutOrder = index,
-			Size = UDim2.new(1, 0, 0, line.Size + 8),
-			Text = line.Text,
-			TextSize = line.Size,
-			FontFace = if index <= 2 then UI.FaceBold else UI.FaceRegular,
-			TextColor3 = line.Color,
-			TextWrapped = true,
-			ZIndex = 41,
-			Parent = panel,
-		})
+	local chipArea = UI.apply(Instance.new("Frame"), {
+		AnchorPoint = Vector2.new(0.5, 0),
+		Position = UDim2.new(0.5, 0, 0, 248),
+		Size = UDim2.fromOffset(600, 130),
+		BackgroundTransparency = 1,
+		ZIndex = 41,
+		Parent = content,
+	})
+	local grid = UI.apply(Instance.new("UIGridLayout"), {
+		CellSize = UDim2.fromOffset(190, 38),
+		CellPadding = UDim2.fromOffset(10, 8),
+		HorizontalAlignment = Enum.HorizontalAlignment.Center,
+		SortOrder = Enum.SortOrder.LayoutOrder,
+		Parent = chipArea,
+	})
+	if #chips > 9 then
+		grid.CellSize = UDim2.fromOffset(190, 30)
 	end
+	for index, chip in chips do
+		local cell = UI.apply(Instance.new("Frame"), {
+			LayoutOrder = index,
+			BackgroundColor3 = Colors.Panel,
+			BackgroundTransparency = 1,
+			BorderSizePixel = 0,
+			ZIndex = 42,
+			Parent = chipArea,
+		})
+		UI.corner(cell, 4)
+		local edge = UI.stroke(cell, chip.Color, 1.5, 1)
+		local label = UI.label({
+			Size = UDim2.fromScale(1, 1),
+			Text = chip.Text,
+			Font = UI.FontMono,
+			TextSize = 15,
+			TextColor3 = chip.Color,
+			TextTransparency = 1,
+			TextStrokeTransparency = 1,
+			TextScaled = true,
+			ZIndex = 43,
+			Parent = cell,
+		})
+		UI.apply(Instance.new("UITextSizeConstraint"), { MaxTextSize = 15, MinTextSize = 8, Parent = label })
+		UI.apply(Instance.new("UIPadding"), {
+			PaddingLeft = UDim.new(0, 6),
+			PaddingRight = UDim.new(0, 6),
+			Parent = label,
+		})
+		task.delay(0.45 + index * 0.14, function()
+			if cell.Parent == nil then
+				return
+			end
+			Sfx.play("UI_ChannelClick", 0.45, 1.1 + index * 0.04)
+			UI.tween(cell, 0.2, { BackgroundTransparency = 0.2 })
+			UI.tween(edge, 0.2, { Transparency = 0.2 })
+			UI.tween(label, 0.2, { TextTransparency = 0 })
+		end)
+	end
+
+	-- Return bar.
+	local barBack = UI.apply(Instance.new("Frame"), {
+		AnchorPoint = Vector2.new(0.5, 1),
+		Position = UDim2.new(0.5, 0, 1, -12),
+		Size = UDim2.fromOffset(420, 4),
+		BackgroundColor3 = Colors.BorderDim,
+		BackgroundTransparency = 0.4,
+		BorderSizePixel = 0,
+		ZIndex = 41,
+		Parent = content,
+	})
+	local barFill = UI.apply(Instance.new("Frame"), {
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor3 = accent,
+		BorderSizePixel = 0,
+		ZIndex = 42,
+		Parent = barBack,
+	})
+	UI.tween(barFill, returnIn, { Size = UDim2.fromScale(0, 1) }, Enum.EasingStyle.Linear)
+	local returnLabel = UI.label({
+		AnchorPoint = Vector2.new(0.5, 1),
+		Position = UDim2.new(0.5, 0, 1, -22),
+		Size = UDim2.fromOffset(420, 20),
+		Font = UI.FontMono,
+		TextSize = 14,
+		TextColor3 = Colors.TextDim,
+		Text = `RETURNING TO HUB  {returnIn}`,
+		ZIndex = 42,
+		Parent = content,
+	})
+	task.spawn(function()
+		for left = returnIn, 0, -1 do
+			if overlay.Parent == nil then
+				return
+			end
+			returnLabel.Text = `RETURNING TO HUB  {left}`
+			task.wait(1)
+		end
+	end)
+
 	task.delay(returnIn + 2, function()
-		if resultsPanel == panel then
-			panel:Destroy()
+		if resultsPanel == overlay then
+			overlay:Destroy()
 			resultsPanel = nil
 		end
 	end)
@@ -1813,21 +2138,97 @@ local function onMatchState(payload: { [string]: any })
 	end
 end
 
+local function setIntroNumber(text: string, color: Color3)
+	introNumber.Text = text
+	introGhostRed.Text = text
+	introGhostCyan.Text = text
+	introNumber.TextColor3 = color
+end
+
+-- Big glitch number that punches in every second, pips draining left to right, the role's goal
+-- underneath, then GO / RUN / HUNT for a moment when the match starts.
+updateIntroCountdown = function(introLeft: number, clock: number)
+	local camera = workspace.CurrentCamera
+	local shortSide = if camera then math.min(camera.ViewportSize.X, camera.ViewportSize.Y) else 720
+	introScale.Scale = math.clamp(shortSide / 620, 0.55, 1.3)
+	local killerRole = isKiller()
+	if introLeft > 0 then
+		local sec = math.ceil(introLeft)
+		local frac = sec - introLeft -- 0 right after the tick, 1 just before the next
+		introRoot.Visible = true
+		introScrim.Visible = true
+		introScrim.BackgroundTransparency = 0.2
+		if sec ~= introLastSec then
+			introLastSec = sec
+			setIntroNumber(tostring(sec), if sec <= 3 then Color3.fromRGB(255, 70, 82) else Color3.fromRGB(255, 244, 240))
+			introNumberScale.Scale = INTRO_NUMBER_SCALE * 1.6
+			UI.tween(introNumberScale, 0.32, { Scale = INTRO_NUMBER_SCALE }, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
+			Sfx.play("UI_ChannelClick", if sec <= 3 then 1 else 0.7, if sec <= 3 then 0.9 else 1.05)
+			for i, pip in introPips do
+				pip.BackgroundColor3 = if i <= sec then CRIMSON else CRIMSON_DIM
+				pip.BackgroundTransparency = if i <= sec then 0 else 0.55
+			end
+		end
+		-- The last lit pip drains with the second.
+		local pip = introPips[sec]
+		if pip ~= nil then
+			pip.BackgroundTransparency = frac * 0.7
+		end
+		-- RGB split jitters, strongest just after each tick.
+		local jitter = (1 - frac) * 6 + math.sin(clock * 37) * 1.5
+		introGhostRed.Position = UDim2.fromOffset(-jitter, math.sin(clock * 23) * 1.5)
+		introGhostCyan.Position = UDim2.fromOffset(jitter, -math.sin(clock * 29) * 1.5)
+		introCaption.Text = "SIGNAL LOCKED // MATCH STARTS IN"
+		introCaption.TextTransparency = 0.15 + (math.sin(clock * 6) + 1) * 0.15
+		introRole.Text = if killerRole then "YOU ARE THE KILLER  -  HUNT THEM DOWN" else "AWAKEN THE ALTARS  -  SURVIVE"
+		introRole.TextColor3 = if killerRole then CRIMSON_TEXT else Color3.fromRGB(235, 235, 240)
+		return
+	end
+	if introLastSec ~= -1 then
+		-- Countdown just ended: GO moment.
+		introLastSec = -1
+		introGoUntil = clock + 0.9
+		setIntroNumber(if killerRole then "HUNT!" else "RUN!", if killerRole then Color3.fromRGB(255, 60, 72) else Color3.fromRGB(255, 230, 90))
+		introNumberScale.Scale = INTRO_NUMBER_SCALE * 0.6
+		UI.tween(introNumberScale, 0.25, { Scale = INTRO_NUMBER_SCALE * 1.1 }, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
+		UI.tween(introScrim, 0.6, { BackgroundTransparency = 1 })
+		Sfx.play("UI_OpenChannel", 0.9, 1)
+		introCaption.Text = ""
+		introRole.Text = ""
+		for _, pip in introPips do
+			pip.BackgroundTransparency = 1
+		end
+	end
+	if clock < introGoUntil then
+		local fade = math.clamp((introGoUntil - clock) / 0.35, 0, 1)
+		introNumber.TextTransparency = 1 - fade
+		introGhostRed.TextTransparency = 1 - fade * 0.65
+		introGhostCyan.TextTransparency = 1 - fade * 0.55
+		introRoot.Visible = true
+		return
+	end
+	if introRoot.Visible then
+		introRoot.Visible = false
+		introScrim.Visible = false
+		introNumber.TextTransparency = 0
+		introGhostRed.TextTransparency = 0.35
+		introGhostCyan.TextTransparency = 0.45
+	end
+end
+
 local function updateFrame(dt: number)
 	local visible = inMatch()
 	hudRoot.Visible = visible
 	if not visible then
 		noiseOverlay.BackgroundTransparency = 1
 		hudRoot.Position = UDim2.fromScale(0, 0)
+		introLastSec = -1
+		introGoUntil = 0
 		return
 	end
 
 	local clock = os.clock()
-	local introLeft = introEndsAt - serverNow()
-	introLabel.Visible = introLeft > 0
-	if introLeft > 0 then
-		introLabel.Text = `{math.ceil(introLeft)}`
-	end
+	updateIntroCountdown(introEndsAt - serverNow(), clock)
 
 	local killerRole = isKiller()
 	local isSuper = player:GetAttribute("IsSuper") == true
