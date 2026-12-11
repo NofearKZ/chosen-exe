@@ -312,7 +312,7 @@ local SurvivorClassInfo: { [SurvivorClass]: SurvivorClassInfo } = {
 	},
 	Scanner = {
 		DisplayName = "Scanner",
-		Description = "Altar aura detection and faster solo charging.",
+		Description = "Emerald Link reveals altar auras; faster solo charging.",
 	},
 	Controller = {
 		DisplayName = "Controller",
@@ -1150,6 +1150,7 @@ local ClassAbilities = {
 		DisplayName = "Emerald Link",
 		CooldownSeconds = 18,
 		AltarAuraRange = 420,
+		AltarRevealSeconds = 6, -- altar auras stay visible this long after Emerald Link
 		RevealRange = 135,
 		RevealSeconds = 4.2,
 		DurationSeconds = 2.0,
@@ -1202,7 +1203,7 @@ local SCANNER_F_SPEC: HeroAbilitySpec = {
 	Id = "EmeraldLink",
 	DisplayName = "Emerald Link",
 	ShortLabel = "LINK",
-	Description = "Pulse altar resonance: reveals nearby Killer aura to your team and grants brief haste.",
+	Description = "Pulse altar resonance: shows you every altar's aura, reveals the nearby Killer to your team and grants brief haste.",
 	Sfx = "ABL_TimeDistortion",
 	CooldownSeconds = 18,
 	DurationSeconds = 2.0,
@@ -1612,6 +1613,24 @@ local HeroAbilities: { [string]: HeroAbilityKit } = {
 	},
 }
 
+-- Anime flame aura of the Chosen in Super form, by hero. Each layer is one AnimeVFX "AuraBurst"
+-- tinted Color; Dark = flat colour without glow (so black reads as black). Heroes not listed
+-- use their style's primary colour.
+export type SuperAuraLayer = { Color: Color3, Dark: boolean?, Amount: number? }
+local SuperAnimeAuras: { [string]: { SuperAuraLayer } } = {
+	Speedster = { { Color = Color3.fromRGB(110, 205, 255) } }, -- light blue
+	ModernSpeedster = { { Color = Color3.fromRGB(25, 70, 230) } }, -- deep blue
+	Project50 = { -- black with red
+		{ Color = Color3.fromRGB(12, 8, 12), Dark = true, Amount = 0.8 },
+		{ Color = Color3.fromRGB(235, 25, 40), Amount = 0.55 },
+	},
+	Psychic = { { Color = Color3.fromRGB(40, 225, 200) } }, -- turquoise
+	Overdrive = { -- red with blue
+		{ Color = Color3.fromRGB(240, 30, 45), Amount = 0.6 },
+		{ Color = Color3.fromRGB(35, 110, 255), Amount = 0.6 },
+	},
+}
+
 -- Hero-tied & Killer-tied personal visual Auras (rendered on characters in-match; hidden during KillerStealth).
 local CharacterAuras: { [string]: AuraConfig } = {
 	-- Survivors
@@ -1959,7 +1978,7 @@ local Audio = {
 		ABL_Laugh_OriginalX = "rbxassetid://9116239118", -- Laugh Evil Male Various Versions 1
 		ABL_Laugh_ClassicX = "rbxassetid://9116239313", -- Laugh Evil Male Various Versions 4
 		ABL_Laugh_AncientX = "rbxassetid://9116239130", -- Laugh Evil Male Various Versions 2
-		ABL_Laugh_CursedPlush = "rbxassetid://9114572131", -- Ghost Giggle Breathy Creepy 18
+		ABL_Laugh_CursedPlush = "rbxassetid://9113784466", -- Child Giggle 1 (ProSoundEffects), first 2.6 s only
 		ABL_Laugh_Mimic = "rbxassetid://9116239157", -- Laugh Evil Male Various Versions 3
 	} :: { [string]: string },
 	-- Pitch of each Killer's laugh (ABL_Laugh_<KillerId>): one voice per Killer.
@@ -1967,8 +1986,17 @@ local Audio = {
 		OriginalX = 0.9,
 		ClassicX = 1.12,
 		AncientX = 0.72,
-		CursedPlush = 1.06,
+		CursedPlush = 1.04,
 		Mimic = 0.82,
+	} :: { [string]: number },
+	-- How the laugh is processed: "Devil" = reverb, light grit, echo and a second voice an octave
+	-- down; "ChildEcho" = a short giggle with a long echo. Unlisted Killers use "Devil".
+	KillerLaughStyle = {
+		CursedPlush = "ChildEcho",
+	} :: { [string]: string },
+	-- Seconds of the laugh file to play (from the start); unlisted = the whole file.
+	KillerLaughSeconds = {
+		CursedPlush = 2.6,
 	} :: { [string]: number },
 	SfxVolumes = {
 		UI = 0.5,
@@ -2308,6 +2336,7 @@ local GameConfigs = {
 	Passives = Passives,
 	HeroAbilities = HeroAbilities,
 	CharacterAuras = CharacterAuras,
+	SuperAnimeAuras = SuperAnimeAuras,
 	TimeTrial = TimeTrial,
 	KillerAbilities = KillerAbilities,
 	Economy = Economy,

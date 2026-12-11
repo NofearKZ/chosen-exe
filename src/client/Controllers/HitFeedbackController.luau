@@ -6,7 +6,9 @@
 
 	  Victim  the camera kicks out for a second (CameraFeelController.KickZoomOut).
 	  Killer  crimson paint splashes on the screen edges, gone in a second.
-	  Everyone near the Killer hears that Killer's own laugh (ABL_Laugh_<KillerId>, 3D).
+	  Everyone near the Killer hears that Killer's own laugh (ABL_Laugh_<KillerId>, 3D),
+	  processed as a demonic double voice, or for Cursed Doll a child's giggle with an echo
+	  (GameConfigs.Audio.KillerLaughStyle).
 
 	The splash is stylised paint (GameConfigs.Images.Splatters), not gore. Reduce Glitch
 	Flashes makes it smaller and fainter.
@@ -108,6 +110,37 @@ local function killerRoot(userId: number): BasePart?
 	return if root ~= nil and root:IsA("BasePart") then root else nil
 end
 
+local function addEffect(sound: Sound, className: string, props: { [string]: any })
+	local effect = Instance.new(className)
+	for key, value in props do
+		(effect :: any)[key] = value
+	end
+	effect.Parent = sound
+end
+
+-- Plays only the first `seconds` of the file, with a short fade at the end.
+local function clip(sound: Sound, seconds: number)
+	sound.PlaybackRegionsEnabled = true
+	sound.PlaybackRegion = NumberRange.new(0, seconds)
+	local full = sound.Volume
+	task.delay(math.max(0, seconds / math.max(sound.PlaybackSpeed, 0.1) - 0.35), function()
+		if sound.Parent ~= nil then
+			TweenService:Create(sound, TweenInfo.new(0.35), { Volume = full * 0.15 }):Play()
+		end
+	end)
+end
+
+local function styleLaugh(sound: Sound, style: string)
+	if style == "ChildEcho" then
+		addEffect(sound, "EchoSoundEffect", { Delay = 0.24, Feedback = 0.55, WetLevel = -2, DryLevel = 0 })
+		addEffect(sound, "ReverbSoundEffect", { DecayTime = 2.4, Density = 0.8, Diffusion = 1, WetLevel = -8, DryLevel = 0 })
+	else
+		addEffect(sound, "DistortionSoundEffect", { Level = 0.18 })
+		addEffect(sound, "ReverbSoundEffect", { DecayTime = 3.2, Density = 1, Diffusion = 1, WetLevel = -4, DryLevel = 0 })
+		addEffect(sound, "EchoSoundEffect", { Delay = 0.16, Feedback = 0.3, WetLevel = -10, DryLevel = 0 })
+	end
+end
+
 local function playLaugh(killerUserId: number, killerId: string)
 	local now = os.clock()
 	if now - (lastLaughAt[killerUserId] or -math.huge) < LAUGH_COOLDOWN then
@@ -118,12 +151,32 @@ local function playLaugh(killerUserId: number, killerId: string)
 	if not Sfx.has(name) then
 		return
 	end
-	local pitches = (GameConfigs.Audio :: any).KillerLaughPitch :: { [string]: number }?
-	local pitch = if pitches then pitches[killerId] else nil
+	local audio = GameConfigs.Audio :: any
+	local pitch = (audio.KillerLaughPitch :: { [string]: number })[killerId] or 1
+	local style = (audio.KillerLaughStyle :: { [string]: string })[killerId] or "Devil"
+	local seconds = (audio.KillerLaughSeconds :: { [string]: number })[killerId]
 	task.delay(LAUGH_DELAY, function()
 		local root = killerRoot(killerUserId)
-		if root ~= nil then
-			Sfx.playAt(name, root, 1.1, pitch, LAUGH_RANGE)
+		if root == nil then
+			return
+		end
+		local main = Sfx.playAt(name, root, 1.1, pitch, LAUGH_RANGE)
+		if main ~= nil then
+			styleLaugh(main, style)
+			if seconds ~= nil then
+				clip(main, seconds)
+			end
+		end
+		if style == "Devil" then
+			-- The same laugh an octave down, under the first: a second, inhuman voice.
+			local low = Sfx.playAt(name, root, 0.75, pitch, LAUGH_RANGE)
+			if low ~= nil then
+				addEffect(low, "PitchShiftSoundEffect", { Octave = 0.5 })
+				addEffect(low, "ReverbSoundEffect", { DecayTime = 3.6, Density = 1, Diffusion = 1, WetLevel = -3, DryLevel = -2 })
+				if seconds ~= nil then
+					clip(low, seconds)
+				end
+			end
 		end
 	end)
 end

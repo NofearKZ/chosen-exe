@@ -2235,14 +2235,17 @@ local function playAnimeFor(effectType: string, position: Vector3, data: { [stri
 	end
 end
 
--- Chosen in Super form wears an anime flame aura in their style's colour.
-local superAnimeAuras: { [Player]: () -> () } = {}
+-- Chosen in Super form wears an anime flame aura: per-hero colours (GameConfigs.SuperAnimeAuras),
+-- otherwise the style's primary colour.
+local superAnimeAuras: { [Player]: { () -> () } } = {}
 
 local function syncSuperAnimeAura(target: Player)
-	local stop = superAnimeAuras[target]
-	if stop ~= nil then
+	local stops = superAnimeAuras[target]
+	if stops ~= nil then
 		superAnimeAuras[target] = nil
-		stop()
+		for _, stop in stops do
+			stop()
+		end
 	end
 	if target.Parent == nil or target:GetAttribute("InMatch") ~= true or target:GetAttribute("IsSuper") ~= true then
 		return
@@ -2252,8 +2255,18 @@ local function syncSuperAnimeAura(target: Player)
 	if root == nil or not root:IsA("BasePart") then
 		return
 	end
-	local primary = resolveStyleVisuals(target, true)
-	superAnimeAuras[target] = AnimeVFX.Attach("AuraBurst", root, { Color = primary, Scale = 1.5 })
+	local heroId = target:GetAttribute("HeroId")
+	local layers = if type(heroId) == "string" then GameConfigs.SuperAnimeAuras[heroId] else nil
+	local started = {}
+	if layers ~= nil then
+		for _, layer in layers do
+			table.insert(started, AnimeVFX.Attach("AuraBurst", root, { Color = layer.Color, Dark = layer.Dark, Amount = layer.Amount, Scale = 1.5 }))
+		end
+	else
+		local primary = resolveStyleVisuals(target, true)
+		table.insert(started, AnimeVFX.Attach("AuraBurst", root, { Color = primary, Scale = 1.5 }))
+	end
+	superAnimeAuras[target] = started
 end
 
 local function watchPlayerForTrails(target: Player)

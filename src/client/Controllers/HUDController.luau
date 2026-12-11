@@ -235,6 +235,8 @@ local resultsPanel: Frame? = nil
 local chosenBillboard: BillboardGui? = nil
 local chosenCharacterConnection: RBXScriptConnection? = nil
 local scannerHighlights: { [Instance]: Highlight } = {}
+-- Survivors only see altar auras for a while after their own Emerald Link (Scanner F).
+local altarRevealUntil = 0
 local controllerLinkHighlight: Highlight? = nil
 local cocoonAuras: { [Instance]: { Highlight: Highlight, Billboard: BillboardGui, Label: TextLabel } } = {}
 
@@ -1505,7 +1507,7 @@ local function updateClassAuras()
 
 	local survivorClass = player:GetAttribute("SurvivorClass")
 
-	if survivorClass == "Scanner" and matchState == "InProgress" then
+	if os.clock() < altarRevealUntil and matchState == "InProgress" then
 		local myChar = player.Character
 		local myRoot = if myChar then myChar:FindFirstChild("HumanoidRootPart") else nil
 		local folder = workspace:FindFirstChild(GameConfigs.World.Altars)
@@ -2271,6 +2273,15 @@ function HUDController.Start()
 	events.PingBroadcast.OnClientEvent:Connect(function(fromUserId: unknown, pingType: unknown, position: unknown)
 		if type(fromUserId) == "number" and type(pingType) == "string" and typeof(position) == "Vector3" then
 			showPingMarker(fromUserId, pingType, position)
+		end
+	end)
+
+	events.GameVFX.OnClientEvent:Connect(function(effectType: unknown, _position: unknown, extra: unknown)
+		if effectType == "HeroAbility" and type(extra) == "table" then
+			local data = extra :: { [string]: unknown }
+			if data.AbilityId == "EmeraldLink" and data.UserId == player.UserId then
+				altarRevealUntil = os.clock() + GameConfigs.ClassAbilities.Scanner.AltarRevealSeconds
+			end
 		end
 	end)
 

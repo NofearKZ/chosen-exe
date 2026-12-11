@@ -14,6 +14,7 @@ local RunService = game:GetService("RunService")
 local TweenService = game:GetService("TweenService")
 
 local SettingsController = require(script.Parent.SettingsController)
+local AnimeVFX = require(script.Parent.Parent.Util.AnimeVFX)
 
 local AbilityVFX = {}
 
@@ -238,7 +239,8 @@ local function vfxSpinBallAura(data: { [string]: any }?, defaultColor: Color3, d
 	end)
 end
 
--- 5. ModernSpeedster: Active Ring Boost blue supersonic Mach cone + shock rings!
+-- 5. ModernSpeedster: Ring Boost. A blue anime energy aura while it lasts, a speed-line burst on
+-- ignition and every half second, plus thin shock rings behind.
 local function vfxRingBoostAura(data: { [string]: any }?)
 	local uid = if data and type(data.UserId) == "number" then data.UserId else 0
 	local plr, root = getPlayerRoot(uid)
@@ -248,27 +250,31 @@ local function vfxRingBoostAura(data: { [string]: any }?)
 	local boostBlue = Color3.fromRGB(28, 178, 255)
 	local gold = Color3.fromRGB(255, 218, 56)
 	spawnRing(root.CFrame * CFrame.Angles(math.rad(90), 0, 0), boostBlue, 1.5, 9.0, 0.3, 0.32)
-	if isLowVFX() then
-		return
-	end
+	AnimeVFX.Play("Pull", root.Position, { Color = boostBlue, Scale = 0.8 })
+	AnimeVFX.Play("Shockwave", root.Position - Vector3.new(0, 2, 0), { Color = boostBlue, Scale = 0.5 })
+	local stopAura = AnimeVFX.Attach("Charge", root, { Color = boostBlue, Scale = 0.9, Amount = 0.7, Skip = { "Flare", "Wind1" } })
+	local low = isLowVFX()
 
-	-- Supersonic Mach Aura shell wrapping ModernSpeedster while RingBoostActive == true!
-	local cone = makePart("RingBoostCone", Enum.PartType.Ball, Vector3.new(3.8, 3.8, 6.2), root.CFrame, boostBlue, 0.62)
-	local lastRing = 0
+	local lastRing = os.clock()
+	local lastLines = os.clock()
 	local conn: RBXScriptConnection? = nil
 	conn = RunService.RenderStepped:Connect(function()
 		local now = os.clock()
 		local active = plr.Parent ~= nil and plr:GetAttribute("RingBoostActive") == true
-		if not active or root.Parent == nil or cone.Parent == nil then
-			if conn ~= nil then conn:Disconnect() end
-			cone:Destroy()
+		if not active or root.Parent == nil then
+			if conn ~= nil then
+				conn:Disconnect()
+			end
+			stopAura()
 			return
 		end
-		cone.CFrame = root.CFrame * CFrame.new(0, 0, -0.4)
-		cone.Transparency = 0.58 + math.sin(now * 28) * 0.08
-		if (now - lastRing) >= 0.18 then
+		if not low and (now - lastRing) >= 0.3 then
 			lastRing = now
 			spawnRing(root.CFrame * CFrame.Angles(math.rad(90), 0, 0), if math.random() < 0.35 then gold else boostBlue, 1.4, 5.2, 0.18, 0.24)
+		end
+		if (now - lastLines) >= 0.5 then
+			lastLines = now
+			AnimeVFX.Play("Pull", root.Position, { Color = boostBlue, Scale = 0.55, Amount = 0.5 })
 		end
 	end)
 end

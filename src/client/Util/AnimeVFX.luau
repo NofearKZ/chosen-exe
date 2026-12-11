@@ -13,7 +13,8 @@
 	  AnimeVFX.Attach(name, part, opts?) a looping aura welded to a part; returns a stop function
 
 	opts: Color (re-tints every emitter, keeping white cores), Scale (uniform size),
-	      Amount (particle count multiplier). Low VFX halves the count, and if an effect
+	      Amount (particle count multiplier), Dark (flat colour, no glow: black reads as
+	      black). Low VFX halves the count, and if an effect
 	      is missing nothing happens, so callers keep their own simple fallback.
 ]]
 
@@ -24,12 +25,15 @@ export type Options = {
 	Color: Color3?,
 	Scale: number?,
 	Amount: number?,
+	Dark: boolean?, -- solid, non-glowing colour (for black smoke-like layers)
+	Skip: { string }?, -- emitter names to leave out (e.g. a big glow ball)
 }
 
 local AnimeVFX = {}
 
 local MAX_LIVE = 28 -- bursts alive at once; older ones are not cut, new ones are skipped
 local WHITE = Color3.new(1, 1, 1)
+local DARK_TEXTURE = "rbxasset://textures/particles/smoke_main.dds"
 
 local player = Players.LocalPlayer
 local liveCount = 0
@@ -87,10 +91,28 @@ local function prepare(name: string, at: CFrame, opts: Options?): (Model?, { Par
 	end
 	clone:PivotTo(at)
 	local emitters = {}
+	local skip: { [string]: boolean } = {}
+	if opts and opts.Skip then
+		for _, n in opts.Skip do
+			skip[n] = true
+		end
+	end
 	for _, d in clone:GetDescendants() do
-		if d:IsA("ParticleEmitter") then
+		if d:IsA("ParticleEmitter") and skip[d.Name] then
+			d:Destroy()
+		elseif d:IsA("ParticleEmitter") then
 			if opts and opts.Color then
-				d.Color = tint(d.Color, opts.Color)
+				if opts.Dark then
+					-- The pack's textures are drawn on black for additive glow, so a dark layer
+					-- swaps to the engine's soft smoke texture, which has real transparency.
+					d.Texture = DARK_TEXTURE
+					d.Color = ColorSequence.new(opts.Color)
+					d.LightEmission = 0
+					d.LightInfluence = 0
+					d.Brightness = 1
+				else
+					d.Color = tint(d.Color, opts.Color)
+				end
 			end
 			table.insert(emitters, d)
 		end
