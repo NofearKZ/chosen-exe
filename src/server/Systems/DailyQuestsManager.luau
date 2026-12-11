@@ -14,6 +14,7 @@ local GameConfigs = require(ReplicatedStorage.Shared.Configs.GameConfigs)
 local Remotes = require(ReplicatedStorage.Shared.Remotes)
 
 local PlayerDataManager = require(script.Parent.Parent.Core.PlayerDataManager)
+local Analytics = require(script.Parent.Analytics)
 
 type DailyQuestDef = GameConfigs.DailyQuestDef
 
@@ -140,6 +141,11 @@ function DailyQuestsManager.Claim(player: Player, questId: string): (boolean, { 
 		data.Gacha.NormalSpins += def.RewardNormalSpins
 		data.Gacha.LuckySpins += def.RewardLuckySpins
 	end)
+	Analytics.Wallet(player, {
+		Coins = def.RewardCoins,
+		NormalSpins = def.RewardNormalSpins,
+		LuckySpins = def.RewardLuckySpins,
+	}, "Gameplay", questId)
 
 	pushToClient(player)
 	return true,

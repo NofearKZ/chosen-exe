@@ -49,7 +49,7 @@ local GUIDE_CARDS: { { Title: string, Accent: Color3, Body: string } } = {
 	{
 		Title = "01 ALTARS & SKILL-CHECKS",
 		Accent = Colors.Emerald,
-		Body = "Hold [E] at 7 of the 10 Altars to power the Finale. Hit [Space] inside the zone on Skill-Checks: Great gives +4%, a Fail drops progress and makes a loud noise pulse.",
+		Body = "Hold [T] at 7 of the 10 Altars to power the Finale. Hit [Space] inside the zone on Skill-Checks: Great gives +4%, a Fail drops progress and makes a loud noise pulse.",
 	},
 	{
 		Title = "02 THE HIDDEN CHOSEN",

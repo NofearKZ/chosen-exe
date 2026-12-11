@@ -35,6 +35,7 @@ local Remotes = require(ReplicatedStorage.Shared.Remotes)
 local UI = require(script.Parent.Parent.Util.UI)
 local Sfx = require(script.Parent.Parent.Util.Sfx)
 local SettingsController = require(script.Parent.SettingsController)
+local StyleAuraMotifs = require(script.Parent.StyleAuraMotifs)
 local MovementController = require(script.Parent.MovementController)
 local CameraFeelController = require(script.Parent.CameraFeelController)
 local WorldMoodController = require(script.Parent.WorldMoodController)
@@ -166,6 +167,7 @@ type LobbyAuraRig = {
 	Instances: { Instance },
 	Rings: { { Part: BasePart, Speed: number, YOffset: number } },
 	Shards: { { Part: BasePart, Radius: number, Height: number, Speed: number, Phase: number, Tilt: number } },
+	Motif: StyleAuraMotifs.Motif?, -- the style's signature layer (nil for Common styles)
 }
 type MatchTrailRig = {
 	Key: string,
@@ -177,6 +179,7 @@ type MatchTrailRig = {
 	HelixAtts: { { Top: Attachment, Bot: Attachment, Phase: number, Radius: number } },
 	WakeEmitter: ParticleEmitter?,
 	GlowLight: PointLight?,
+	Motif: StyleAuraMotifs.Motif?, -- Killer and Super signature layer in the match
 }
 local lobbyAuras: { [Player]: LobbyAuraRig } = {}
 local matchTrails: { [Player]: MatchTrailRig } = {}
@@ -195,6 +198,10 @@ local currentBaseVolume = 0.55
 local matchMusicPhase = "None"
 local matchMusicScenario = ""
 local matchSuperActive = false
+-- A hero transformation cutscene starts the hero's Super track early, so the cutscene
+-- and the track line up; the Super state that follows asks for the same track.
+local cutsceneMusicId = ""
+local cutsceneMusicUntil = 0
 local matchSuperStyleId = ""
 local matchSuperHeroId = ""
 local matchSuperRarity = ""
@@ -493,7 +500,7 @@ end
 
 local function resolveSuperMusic(): (string, number)
 	local musicTable = AudioConfig.Music :: { [string]: string }
-	local mythicThemes = AudioConfig.MythicSuperThemes :: { [string]: string }
+	local heroThemes = AudioConfig.SuperThemes :: { [string]: string }
 	local volumes = AudioConfig.MusicVolumes :: { [string]: number }
 
 	local style = if matchSuperStyleId ~= "" then GameConfigs.Styles[matchSuperStyleId] else nil
@@ -507,23 +514,24 @@ local function resolveSuperMusic(): (string, number)
 		else ""
 
 	if style ~= nil and type(style.SuperTheme) == "string" and style.SuperTheme ~= "" then
-		return style.SuperTheme, volumes.MythicSuper or 0.55
+		return style.SuperTheme, volumes.HeroSuper or 0.55
 	end
 
-	if rarity == "Mythic" then
-		local byStyle = if matchSuperStyleId ~= "" then mythicThemes[matchSuperStyleId] else nil
-		if type(byStyle) == "string" and byStyle ~= "" then
-			return byStyle, volumes.MythicSuper or 0.55
-		end
-		local byHero = if heroId ~= "" then mythicThemes[heroId] else nil
-		if type(byHero) == "string" and byHero ~= "" then
-			return byHero, volumes.MythicSuper or 0.55
-		end
+	-- A hero's own Super theme (any rarity) plays in the evacuation and in the duel.
+	local byStyle = if matchSuperStyleId ~= "" then heroThemes[matchSuperStyleId] else nil
+	if type(byStyle) == "string" and byStyle ~= "" then
+		return byStyle, volumes.HeroSuper or 0.55
+	end
+	local byHero = if heroId ~= "" then heroThemes[heroId] else nil
+	if type(byHero) == "string" and byHero ~= "" then
+		return byHero, volumes.HeroSuper or 0.55
+	end
+	if rarity == "Mythic" or rarity == "Hyper" then
 		local warnKey = if matchSuperStyleId ~= "" then matchSuperStyleId else heroId
 		if warnKey ~= "" and not warnedMissingMythicTheme[warnKey] then
 			warnedMissingMythicTheme[warnKey] = true
 			warn(
-				`[AudioVFXController] Mythic Super theme not set for "{warnKey}" in GameConfigs.Audio.MythicSuperThemes; falling back to SuperDefault`
+				`[AudioVFXController] Super theme not set for Mythic "{warnKey}" in GameConfigs.Audio.SuperThemes; falling back to SuperDefault`
 			)
 		end
 	end
@@ -557,6 +565,9 @@ local function resolveDesiredMusic(): (string, boolean, number)
 	if player:GetAttribute("InMatch") ~= true then
 		local id = if (musicTable.Lobby or "") ~= "" then musicTable.Lobby else (musicTable.Menu or "")
 		return id, true, volumes.Lobby or 0.55
+	end
+	if cutsceneMusicId ~= "" and not matchSuperActive and os.clock() < cutsceneMusicUntil then
+		return cutsceneMusicId, true, volumes.HeroSuper or 0.55
 	end
 	if matchMusicPhase == "Showdown" and matchSuperActive then
 		local superId, superVol = resolveSuperMusic()
@@ -1524,20 +1535,15 @@ local function resolveStyleVisuals(target: Player, inMatch: boolean): (Color3, C
 	local primary = if auraCfg then auraCfg.Primary else Color3.fromRGB(72, 224, 255)
 	local secondary = if auraCfg then auraCfg.Secondary else Color3.fromRGB(190, 245, 255)
 
-	-- Bespoke signature Mythic & GamePass palettes!
-	if styleId == "Speedster_Dark" then
-		primary = Color3.fromRGB(36, 14, 58)
-		secondary = Color3.fromRGB(178, 48, 255)
-	elseif styleId == "Project50_Default" then
+	-- Bespoke signature Mythic / Hyper palettes
+	if styleId == "Project50_Default" then
 		primary = Color3.fromRGB(255, 198, 52)
 		secondary = Color3.fromRGB(232, 34, 62)
 	end
 
 	if isSuper then
-		if styleId == "Speedster_Hyper" or (styleDef ~= nil and styleDef.AuraOverride == "Hyper") then
-			return Color3.fromRGB(255, 255, 255), Color3.fromRGB(142, 248, 255), "Mythic", styleId, "Super"
-		elseif styleId == "Speedster_Dark" or (styleDef ~= nil and styleDef.AuraOverride == "Dark") then
-			return Color3.fromRGB(24, 10, 38), Color3.fromRGB(178, 48, 255), "Mythic", styleId, "Super"
+		if styleId == "Overdrive_Default" then
+			return Color3.fromRGB(80, 255, 236), Color3.fromRGB(255, 70, 200), "Hyper", styleId, "Super"
 		elseif styleId == "Project50_Default" then
 			return Color3.fromRGB(255, 218, 72), Color3.fromRGB(255, 58, 72), "Mythic", styleId, "Super"
 		end
@@ -1577,7 +1583,8 @@ local function buildLobbyAura(target: Player, root: BasePart, primary: Color3, s
 	att.Parent = root
 	table.insert(instances, att)
 
-	local rank = if rarity == "Mythic" then 5
+	local rank = if rarity == "Hyper" then 6
+		elseif rarity == "Mythic" then 5
 		elseif rarity == "Legendary" then 4
 		elseif rarity == "Epic" then 3
 		elseif rarity == "Rare" then 2
@@ -1588,7 +1595,7 @@ local function buildLobbyAura(target: Player, root: BasePart, primary: Color3, s
 	baseEmitter.Name = "LobbyAuraCore"
 	baseEmitter.Color = if rank == 1
 		then ColorSequence.new(primary)
-		elseif rank == 5 then ColorSequence.new({
+		elseif rank >= 5 then ColorSequence.new({
 			ColorSequenceKeypoint.new(0, Color3.fromRGB(16, 6, 20)),
 			ColorSequenceKeypoint.new(0.35, primary),
 			ColorSequenceKeypoint.new(0.8, secondary),
@@ -1660,8 +1667,8 @@ local function buildLobbyAura(target: Player, root: BasePart, primary: Color3, s
 		local r2 = makeHaloRing(
 			"AuraHalo2",
 			3.8 + (rank - 4) * 0.5,
-			if rank == 5 then Color3.fromRGB(14, 6, 22) else secondary,
-			if rank == 5 then 0.42 else 0.68,
+			if rank >= 5 then Color3.fromRGB(14, 6, 22) else secondary,
+			if rank >= 5 then 0.42 else 0.68,
 			vfxFolder
 		)
 		table.insert(instances, r2)
@@ -1669,8 +1676,8 @@ local function buildLobbyAura(target: Player, root: BasePart, primary: Color3, s
 	end
 
 	-- Tier 5 (MYTHIC EXCLUSIVE!): 4 orbiting 3D Chaos/Glitch Rift Shards + Singularity vortex!
-	if rank == 5 and not lowVFX then
-		local isFatal = styleId == "Speedster_Dark"
+	if rank >= 5 and not lowVFX then
+		local isFatal = false
 		for i = 1, 4 do
 			local shard = Instance.new("Part")
 			shard.Name = `MythicShard_{i}`
@@ -1696,6 +1703,14 @@ local function buildLobbyAura(target: Player, root: BasePart, primary: Color3, s
 		end
 	end
 
+	-- Signature layer: every non-Common style has one of its own.
+	local motif = StyleAuraMotifs.Build(styleId, nil, root, primary, secondary, lowVFX, vfxFolder)
+	if motif ~= nil then
+		for _, inst in motif.Instances do
+			table.insert(instances, inst)
+		end
+	end
+
 	lobbyAuras[target] = {
 		Key = key,
 		Root = root,
@@ -1703,19 +1718,21 @@ local function buildLobbyAura(target: Player, root: BasePart, primary: Color3, s
 		Instances = instances,
 		Rings = rings,
 		Shards = shards,
+		Motif = motif,
 	}
 end
 
 local function buildMatchTrail(target: Player, root: BasePart, primary: Color3, secondary: Color3, rarity: string, styleId: string, lowVFX: boolean)
 	clearMatchTrail(target)
-	local key = `M:{styleId}:{rarity}:{lowVFX}`
+	local key = `M:{styleId}:{rarity}:{lowVFX}:{target:GetAttribute("IsSuper") == true}`
 	local instances: { Instance } = {}
 	local trails: { Trail } = {}
 	local helixAtts: { { Top: Attachment, Bot: Attachment, Phase: number, Radius: number } } = {}
 	local wakeEmitter: ParticleEmitter? = nil
 	local glowLight: PointLight? = nil
 
-	local rank = if rarity == "Mythic" then 5
+	local rank = if rarity == "Hyper" then 6
+		elseif rarity == "Mythic" then 5
 		elseif rarity == "Legendary" then 4
 		elseif rarity == "Epic" then 3
 		elseif rarity == "Rare" then 2
@@ -1761,7 +1778,7 @@ local function buildMatchTrail(target: Player, root: BasePart, primary: Color3, 
 	-- Tier 1..5 Main Light Ribbon
 	local outerColor = if rank == 1
 		then ColorSequence.new(primary)
-		elseif rank == 5 then ColorSequence.new({
+		elseif rank >= 5 then ColorSequence.new({
 			ColorSequenceKeypoint.new(0, Color3.fromRGB(16, 6, 20)),
 			ColorSequenceKeypoint.new(0.28, primary),
 			ColorSequenceKeypoint.new(0.75, secondary),
@@ -1791,7 +1808,7 @@ local function buildMatchTrail(target: Player, root: BasePart, primary: Color3, 
 	end
 
 	-- Tier 5 (MYTHIC EXCLUSIVE!): Live 3D Double-Helix weaving ribbons!
-	if rank == 5 and not lowVFX then
+	if rank >= 5 and not lowVFX then
 		for hIdx = 1, 2 do
 			local phase = (hIdx - 1) * math.pi
 			local topA = Instance.new("Attachment")
@@ -1854,7 +1871,7 @@ local function buildMatchTrail(target: Player, root: BasePart, primary: Color3, 
 		em.Lifetime = NumberRange.new(0.28, 0.45 + (rank - 2) * 0.1)
 		em.Speed = NumberRange.new(1.5, 4.5)
 		em.SpreadAngle = Vector2.new(65, 65)
-		em.Rate = if rank == 5 then 32 elseif rank == 4 then 20 else 10
+		em.Rate = if rank >= 5 then 32 elseif rank == 4 then 20 else 10
 		em.Enabled = false
 		em.Parent = wakeAtt
 		table.insert(instances, wakeAtt)
@@ -1874,10 +1891,22 @@ local function buildMatchTrail(target: Player, root: BasePart, primary: Color3, 
 		glowLight = gl
 	end
 
+	-- In the match only the Super shows its signature (survivors stay low-key, killers run clean).
+	local motif: StyleAuraMotifs.Motif? = nil
+	if target:GetAttribute("IsSuper") == true then
+		motif = StyleAuraMotifs.Build(styleId, nil, root, primary, secondary, lowVFX, getClientVFXFolder())
+		if motif ~= nil then
+			for _, inst in motif.Instances do
+				table.insert(instances, inst)
+			end
+		end
+	end
+
 	matchTrails[target] = {
 		Key = key,
 		Root = root,
 		Rarity = rarity,
+		Motif = motif,
 		IsMythicOrSuper = rank >= 5,
 		Instances = instances,
 		Trails = trails,
@@ -1919,10 +1948,11 @@ local function syncCharacterAura(target: Player)
 	else
 		-- MATCH MODE: Static Lobby Aura OFF -> 5-tier Rarity Movement Light Trail!
 		clearLobbyAura(target)
-		if stealthed or not alive then
+		-- Killers run clean: no aura and no movement trail at all.
+		if stealthed or not alive or target:GetAttribute("MatchRole") == "Killer" then
 			clearMatchTrail(target)
 		else
-			local wantKey = `M:{styleId}:{rarity}:{lowVFX}`
+			local wantKey = `M:{styleId}:{rarity}:{lowVFX}:{target:GetAttribute("IsSuper") == true}`
 			local cur = matchTrails[target]
 			if cur == nil or cur.Root ~= root or cur.Key ~= wantKey then
 				buildMatchTrail(target, root, primary, secondary, rarity, styleId, lowVFX)
@@ -1965,6 +1995,102 @@ local function syncCharacterAura(target: Player)
 end
 
 -- Per-frame update for Lobby 3D Aura rings/Mythic orbiting shards & Match movement-driven Light Trails + 3D Helix!
+-- Overdrive is a robot: its Super form flies on two thrusters in its upper back. Jets of
+-- flame that grow with speed and flare in the air, drawn for every Overdrive on screen.
+type ThrusterRig = { Root: BasePart, Emitters: { ParticleEmitter }, Attachments: { Attachment }, Light: PointLight }
+local thrusterRigs: { [Model]: ThrusterRig } = {}
+local THRUSTER_CORE = Color3.fromRGB(80, 255, 236)
+local THRUSTER_EDGE = Color3.fromRGB(255, 70, 200)
+
+local function buildThrusterRig(root: BasePart): ThrusterRig
+	local rig: ThrusterRig = { Root = root, Emitters = {}, Attachments = {}, Light = Instance.new("PointLight") }
+	for _, side in { -1, 1 } do
+		-- Behind the shoulder blades (characters face -Z), nozzles tilted back and down.
+		local nozzle = Instance.new("Attachment")
+		nozzle.Name = "OverdriveThruster"
+		nozzle.CFrame = CFrame.new(side * 0.42, 0.95, 0.7) * CFrame.Angles(math.rad(37), 0, 0)
+		nozzle.Parent = root
+		local flame = Instance.new("ParticleEmitter")
+		flame.Name = "ThrusterFlame"
+		flame.Texture = "rbxasset://textures/particles/fire_main.dds"
+		flame.EmissionDirection = Enum.NormalId.Back
+		flame.Color = ColorSequence.new({
+			ColorSequenceKeypoint.new(0, Color3.new(1, 1, 1)),
+			ColorSequenceKeypoint.new(0.3, THRUSTER_CORE),
+			ColorSequenceKeypoint.new(1, THRUSTER_EDGE),
+		})
+		flame.LightEmission = 1
+		flame.Lifetime = NumberRange.new(0.12, 0.2)
+		flame.SpreadAngle = Vector2.new(5, 5)
+		flame.Transparency = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 0.05),
+			NumberSequenceKeypoint.new(0.6, 0.4),
+			NumberSequenceKeypoint.new(1, 1),
+		})
+		flame.Rate = 0
+		flame.Parent = nozzle
+		table.insert(rig.Attachments, nozzle)
+		table.insert(rig.Emitters, flame)
+	end
+	rig.Light.Color = THRUSTER_CORE
+	rig.Light.Range = 9
+	rig.Light.Shadows = false
+	rig.Light.Parent = rig.Attachments[1]
+	return rig
+end
+
+local function destroyThrusterRig(rig: ThrusterRig)
+	for _, nozzle in rig.Attachments do
+		nozzle:Destroy()
+	end
+end
+
+local function updateOverdriveThrusters()
+	local seen: { [Model]: boolean } = {}
+	local lowVfx = SettingsController.GetBool("LowVFX", false)
+	for _, other in Players:GetPlayers() do
+		local char = other.Character
+		if char == nil or char:GetAttribute("MorphArchetype") ~= "Overdrive" then
+			continue
+		end
+		local root = char:FindFirstChild("HumanoidRootPart")
+		local hum = char:FindFirstChildOfClass("Humanoid")
+		if root == nil or not root:IsA("BasePart") or hum == nil or hum.Health <= 0 then
+			continue
+		end
+		seen[char] = true
+		local rig = thrusterRigs[char]
+		if rig ~= nil and rig.Root ~= root then
+			destroyThrusterRig(rig)
+			rig = nil
+		end
+		if rig == nil then
+			rig = buildThrusterRig(root)
+			thrusterRigs[char] = rig
+		end
+		local vel = root.AssemblyLinearVelocity
+		local hSpeed = Vector3.new(vel.X, 0, vel.Z).Magnitude
+		local airborne = hum.FloorMaterial == Enum.Material.Air
+		local power = math.clamp(0.3 + hSpeed / 55 + (if airborne then 0.35 + math.max(vel.Y, 0) / 60 else 0), 0.3, 1.5)
+		local flicker = 0.9 + math.random() * 0.2
+		for _, flame in rig.Emitters do
+			flame.Rate = (40 + power * 110) * (if lowVfx then 0.4 else 1)
+			flame.Speed = NumberRange.new(7 + power * 9, 10 + power * 14)
+			flame.Size = NumberSequence.new({
+				NumberSequenceKeypoint.new(0, (0.32 + power * 0.28) * flicker),
+				NumberSequenceKeypoint.new(1, 0.04),
+			})
+		end
+		rig.Light.Brightness = (0.6 + power * 1.1) * flicker
+	end
+	for char, rig in thrusterRigs do
+		if not seen[char] then
+			destroyThrusterRig(rig)
+			thrusterRigs[char] = nil
+		end
+	end
+end
+
 local function updateAurasAndTrails()
 	local t = os.clock()
 
@@ -1989,6 +2115,9 @@ local function updateAurasAndTrails()
 					shard.Part.CFrame = CFrame.new(basePos + tilted) * CFrame.Angles(t * 2.2, -a, t * 1.6)
 				end
 			end
+			if rig.Motif ~= nil then
+				rig.Motif.Update(t)
+			end
 		end
 	end
 
@@ -1996,6 +2125,9 @@ local function updateAurasAndTrails()
 		if plr.Parent == nil or rig.Root.Parent == nil then
 			clearMatchTrail(plr)
 		else
+			if rig.Motif ~= nil then
+				rig.Motif.Update(t)
+			end
 			local vel = rig.Root.AssemblyLinearVelocity
 			local speed = Vector3.new(vel.X, 0, vel.Z).Magnitude
 			local moving = speed > 4.5 or math.abs(vel.Y) > 10
@@ -2407,6 +2539,14 @@ local function handleVFX(effectType: string, position: Vector3, extra: any)
 		triggerMusicDuck(0.42, 0.75)
 	elseif effectType == "SuperTransformStart" then
 		playSuperEmeraldOrbitVFX(position, data)
+		if data ~= nil and data.Cutscene == true and type(data.HeroId) == "string" then
+			local theme = (AudioConfig.SuperThemes :: { [string]: string })[data.HeroId]
+			if type(theme) == "string" and theme ~= "" then
+				cutsceneMusicId = theme
+				cutsceneMusicUntil = os.clock() + (tonumber(data.Duration) or 2) + 6
+				updateAdaptiveMusic()
+			end
+		end
 	elseif effectType == "SuperTransform" then
 		play2D(SOUNDS.SuperTransform, 0.86, 1.0, busSFX)
 		play2D(SOUNDS.SuperAwaken, 0.72, 1.0, busSFX)
@@ -2859,8 +2999,13 @@ function AudioVFXController.Start()
 			spawnShockwave(pos + Vector3.new(0, 1.0, 0), Color3.fromRGB(255, 130, 55), 8.5, 0.32)
 			spawnBurst(pos + Vector3.new(0, 1.0, 0), Color3.fromRGB(255, 185, 80), 18, 22, 0.45)
 		elseif eventName == "Vault" then
-			play2D(SOUNDS.Vault, 0.56, 0.96 + math.random() * 0.08, busSFX)
-			spawnFootDust(pos - Vector3.new(0, 2.0, 0), 5, 7, nil)
+			if data and data.Heavy == true then
+				play2D(SOUNDS.Vault, 0.8, 0.68 + math.random() * 0.05, busSFX)
+				spawnFootDust(pos - Vector3.new(0, 2.0, 0), 9, 10, nil)
+			else
+				play2D(SOUNDS.Vault, 0.56, 0.96 + math.random() * 0.08, busSFX)
+				spawnFootDust(pos - Vector3.new(0, 2.0, 0), 5, 7, nil)
+			end
 		elseif eventName == "Jump" then
 			play2D(SOUNDS.Jump, 0.36, 0.96 + math.random() * 0.10, busSFX)
 		elseif eventName == "HardLand" then
@@ -2962,6 +3107,7 @@ function AudioVFXController.Start()
 		updateSpeedVisuals(safeDt)
 		updateStormAtmosphere(safeDt)
 		updateAurasAndTrails()
+		updateOverdriveThrusters()
 	end)
 end
 

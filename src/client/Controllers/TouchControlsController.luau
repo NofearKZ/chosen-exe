@@ -11,12 +11,14 @@
 ]]
 
 local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 
 local UI = require(script.Parent.Parent.Util.UI)
 local MovementController = require(script.Parent.MovementController)
 local InteractionController = require(script.Parent.InteractionController)
+local SuperMoves = require(ReplicatedStorage.Shared.Util.SuperMoves)
 
 local player = Players.LocalPlayer
 local Colors = UI.Colors
@@ -40,8 +42,11 @@ local skillEBtn: TextButton
 local classSkillBtn: TextButton
 local awakenBtn: TextButton
 local superCBtn: TextButton
+local superQBtn: TextButton
 local attackBtn: TextButton
 local kickBtn: TextButton
+local survivorPassiveBtn: TextButton
+local killerSpinBtn: TextButton
 
 local function makeTouchButton(parent: Instance, text: string, pos: UDim2, size: UDim2, accent: Color3): TextButton
 	local btn = UI.apply(Instance.new("TextButton"), {
@@ -191,6 +196,23 @@ function TouchControlsController.Start()
 		MovementController.TriggerHeroAbility("E")
 	end)
 
+	-- Hero passive [V]: Ring Boost (hold, Modern Speedster) or Spin Jump (Classic Speedster).
+	survivorPassiveBtn = makeTouchButton(
+		survivorGroup,
+		"BOOST",
+		UDim2.new(1, -248, 1, -118),
+		UDim2.fromOffset(64, 54),
+		Colors.Gold
+	)
+	survivorPassiveBtn.Visible = false
+	bindHold(survivorPassiveBtn, function(held: boolean)
+		if player:GetAttribute("HeroId") == "ModernSpeedster" then
+			MovementController.SetTouchRingBoost(held)
+		elseif held then
+			MovementController.TriggerPassiveSpinJump()
+		end
+	end, Colors.Gold)
+
 	awakenBtn = makeTouchButton(
 		survivorGroup,
 		"★ AWAKEN",
@@ -230,8 +252,9 @@ function TouchControlsController.Start()
 		Colors.Gold
 	)
 	burstBtn.MouseButton1Down:Connect(function()
-		MovementController.TriggerSuperAbility("ChaosBurst")
+		MovementController.TriggerSuperAbility("ChaosBurst") -- the form's [Q] move
 	end)
+	superQBtn = burstBtn
 
 	local dashBtn = makeTouchButton(
 		superGroup,
@@ -314,6 +337,19 @@ function TouchControlsController.Start()
 		MovementController.TriggerKillerAbility("Secondary")
 	end)
 
+	-- Classic X passive [V]: Spin Jump (stomp a survivor from above).
+	killerSpinBtn = makeTouchButton(
+		killerGroup,
+		"SPIN\nJUMP",
+		UDim2.new(1, -186, 1, -118),
+		UDim2.fromOffset(64, 58),
+		Colors.Killer
+	)
+	killerSpinBtn.Visible = false
+	killerSpinBtn.MouseButton1Down:Connect(function()
+		MovementController.TriggerPassiveSpinJump()
+	end)
+
 	kickBtn = makeTouchButton(
 		killerGroup,
 		"KICK",
@@ -339,6 +375,12 @@ function TouchControlsController.Start()
 		local isSuper = player:GetAttribute("IsSuper") == true
 		killerGroup.Visible = isKiller
 		superGroup.Visible = not isKiller and isSuper
+		if superGroup.Visible then
+			local moveQ = SuperMoves.ForPlayer(player, "Q")
+			local moveC = SuperMoves.ForPlayer(player, "C")
+			superQBtn.Text = if moveQ ~= nil then moveQ.ShortLabel else "BURST"
+			superCBtn.Text = if moveC ~= nil then `{moveC.ShortLabel} C` else "AWAKEN C"
+		end
 		survivorGroup.Visible = not isKiller and not isSuper
 
 		if survivorGroup.Visible then
@@ -350,8 +392,15 @@ function TouchControlsController.Start()
 			skillEBtn.Visible = true
 			classSkillBtn.Visible = true
 			awakenBtn.Visible = player:GetAttribute("AwakenReady") == true
+			local heroId = player:GetAttribute("HeroId")
+			survivorPassiveBtn.Visible = heroId == "ModernSpeedster" or heroId == "Speedster"
+			survivorPassiveBtn.Text = if heroId == "ModernSpeedster" then "BOOST" else "SPIN\nJUMP"
+			if heroId ~= "ModernSpeedster" then
+				MovementController.SetTouchRingBoost(false)
+			end
 		elseif killerGroup.Visible then
 			kickBtn.Visible = InteractionController.GetTargetKind() == "Kick"
+			killerSpinBtn.Visible = player:GetAttribute("KillerId") == "ClassicX"
 			local cd = InteractionController.GetAttackCooldownRemaining()
 			if cd > 0.05 then
 				attackBtn.Text = string.format("ATTACK\n%.1fs", cd)

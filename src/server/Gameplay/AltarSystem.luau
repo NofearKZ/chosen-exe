@@ -126,6 +126,10 @@ local function discoverAltars(): ({ [string]: Altar }, { string })
 			visual = child
 		end
 		if position ~= nil then
+			local radius = Vector2.new(position.X, position.Z).Magnitude
+			if radius > GameConfigs.Match.ArenaPlayableRadius then
+				warn(`[AltarSystem] {child.Name} is at r={math.floor(radius)}, outside the playable radius {GameConfigs.Match.ArenaPlayableRadius}`)
+			end
 			local id = child.Name
 			if altars[id] ~= nil then
 				id = `{child.Name}_{#order + 1}`
@@ -408,7 +412,7 @@ function AltarSystem.Start(self: AltarSystem)
 	table.insert(
 		self._connections,
 		Remotes.Events.AltarInteract.OnServerEvent:Connect(function(player: Player, altarId: unknown, holding: unknown)
-			if not self:_isSurvivor(player) or type(altarId) ~= "string" or type(holding) ~= "boolean" then
+			if not self:_isSurvivor(player) or type(altarId) ~= "string" or #altarId > 64 or type(holding) ~= "boolean" then
 				return
 			end
 			if holding and self._altars[altarId] ~= nil then
@@ -433,7 +437,7 @@ function AltarSystem.Start(self: AltarSystem)
 	table.insert(
 		self._connections,
 		Remotes.Events.AltarKick.OnServerEvent:Connect(function(player: Player, altarId: unknown)
-			if type(altarId) == "string" then
+			if type(altarId) == "string" and #altarId <= 64 then
 				self:Kick(player, altarId)
 			end
 		end)

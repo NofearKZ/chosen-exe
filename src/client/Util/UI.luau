@@ -47,6 +47,7 @@ UI.RarityColors = {
 	Epic = Color3.fromRGB(186, 78, 255),
 	Legendary = Color3.fromRGB(255, 202, 52),
 	Mythic = Color3.fromRGB(255, 52, 118),
+	Hyper = Color3.fromRGB(80, 255, 236),
 }
 
 UI.Font = Enum.Font.GothamBold

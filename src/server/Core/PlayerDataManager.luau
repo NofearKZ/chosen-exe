@@ -84,6 +84,26 @@ export type TimeTrialLapReward = {
 	NewMedals: { string },
 }
 
+export type LoginData = {
+	LastDayKey: string, -- UTC "YYYY-MM-DD" of the last daily login reward, "" = never
+	Streak: number, -- consecutive days with a login reward
+	BestStreak: number,
+}
+
+export type OnboardingData = {
+	TutorialDone: boolean,
+	TutorialStep: number, -- last tutorial step the player reached
+}
+
+-- Saved client settings (keys and kinds in GameConfigs.ClientSettings).
+export type SettingsData = { [string]: number | boolean }
+
+export type PurchasesData = {
+	-- PurchaseIds of granted developer-product receipts (newest last, bounded), so a
+	-- receipt that Roblox re-delivers is never granted twice.
+	Receipts: { string },
+}
+
 export type PlayerData = {
 	SchemaVersion: number,
 	Coins: number,
@@ -91,6 +111,7 @@ export type PlayerData = {
 	OwnedStyles: { [string]: boolean },
 	StyleSlots: { string }, -- style id per slot, "" = empty
 	ActiveStyleSlot: number,
+	EquippedKiller: string, -- killer id played in Casual matches, or "Random"
 	Ranked: {
 		Survivor: RoleStats,
 		Killer: RoleStats,
@@ -102,9 +123,14 @@ export type PlayerData = {
 	},
 	DailyQuests: DailyQuestsData,
 	TimeTrial: TimeTrialData,
+	Login: LoginData,
+	Onboarding: OnboardingData,
+	Settings: SettingsData,
+	Purchases: PurchasesData,
 	Stats: {
 		FirstJoin: number,
 		LastJoin: number,
+		MatchesPlayed: number,
 	},
 }
 
@@ -134,6 +160,10 @@ type Session = {
 	Data: PlayerData,
 	Saving: boolean,
 	Releasing: boolean,
+	-- Saved and unlocked for a teleport (ReleaseForTeleport): read-only until the player
+	-- leaves, or until ReclaimAfterTeleport takes the lock back after a failed teleport.
+	HandedOff: boolean,
+	Lost: boolean, -- another server took the lock: never write this copy again
 }
 
 type Backend = {
@@ -159,13 +189,17 @@ local sessions: { [Player]: Session } = {}
 local loadingPlayers: { [Player]: boolean } = {}
 local activeReleases = 0
 local lastRemoteCall: { [Player]: number } = {}
+local profileFetchBuckets: { [Player]: { Tokens: number, At: number } } = {}
 
 local profileLoadedEvent = Instance.new("BindableEvent")
+local styleEquippedEvent = Instance.new("BindableEvent")
 
 local PlayerDataManager = {}
 
 -- Fires (player) once the profile is loaded and attributes are set.
 PlayerDataManager.ProfileLoaded = profileLoadedEvent.Event
+-- Fires (player, slot, styleId) after a style is equipped into a slot.
+PlayerDataManager.StyleEquipped = styleEquippedEvent.Event
 
 --------------------------------------------------------------------------------
 -- Pure helpers
@@ -241,6 +275,7 @@ local function createTemplate(): PlayerData
 		OwnedStyles = ownedStyles,
 		StyleSlots = styleSlots,
 		ActiveStyleSlot = 1,
+		EquippedKiller = "Random",
 		Ranked = {
 			Survivor = newRoleStats(),
 			Killer = newRoleStats(),
@@ -258,9 +293,23 @@ local function createTemplate(): PlayerData
 			LapsCompleted = 0,
 			ClaimedMedals = {},
 		},
+		Login = {
+			LastDayKey = "",
+			Streak = 0,
+			BestStreak = 0,
+		},
+		Onboarding = {
+			TutorialDone = false,
+			TutorialStep = 0,
+		},
+		Settings = {},
+		Purchases = {
+			Receipts = {},
+		},
 		Stats = {
 			FirstJoin = 0,
 			LastJoin = 0,
+			MatchesPlayed = 0,
 		},
 	}
 end
@@ -281,6 +330,9 @@ local LEGACY_STYLE_MIGRATION: { [string]: string } = {
 	Rabbit_Hollow = "Rabbit_Default",
 	Overdrive_Vaporwave = "Overdrive_Default",
 	Psychic_NullSignal = "Psychic_Default",
+	-- Removed 2026-12-10: the Hyper / Dark Classic Speedster Super skins.
+	Speedster_Hyper = "Speedster_Default",
+	Speedster_Dark = "Speedster_Default",
 }
 
 -- Repairs values that reconcileData cannot (ranges, references to removed styles).
@@ -329,6 +381,9 @@ local function sanitizeData(data: PlayerData)
 		data.ActiveStyleSlot = 1
 	end
 	data.ActiveStyleSlot = math.clamp(math.floor(data.ActiveStyleSlot), 1, DataConfig.StyleSlotCount)
+	if data.EquippedKiller ~= "Random" and GameConfigs.Killers[data.EquippedKiller] == nil then
+		data.EquippedKiller = "Random" -- a killer that was removed from the game
+	end
 
 	for _, stats in { data.Ranked.Survivor, data.Ranked.Killer } do
 		if not isValidNumber(stats.MMR) then
@@ -353,6 +408,33 @@ local function sanitizeData(data: PlayerData)
 	end
 	if type(tt.ClaimedMedals) ~= "table" then
 		tt.ClaimedMedals = {}
+	end
+
+	local login = data.Login
+	if not isValidNumber(login.Streak) or login.Streak < 0 then
+		login.Streak = 0
+	end
+	if not isValidNumber(login.BestStreak) or login.BestStreak < login.Streak then
+		login.BestStreak = login.Streak
+	end
+
+	-- Profiles that already played before the tutorial existed skip it.
+	local onboarding = data.Onboarding
+	if not onboarding.TutorialDone and onboarding.TutorialStep == 0 then
+		local veteran = data.Gacha.TotalSpins > 0 or tt.LapsCompleted > 0
+		for _, stats in { data.Ranked.Survivor, data.Ranked.Killer } do
+			if stats.Wins + stats.Losses + stats.Draws > 0 then
+				veteran = true
+			end
+		end
+		if veteran then
+			onboarding.TutorialDone = true
+		end
+	end
+
+	local receipts = data.Purchases.Receipts
+	while #receipts > DataConfig.MaxStoredReceipts do
+		table.remove(receipts, 1)
 	end
 end
 
@@ -422,6 +504,7 @@ local function syncAttributes(player: Player, data: PlayerData)
 		player:SetAttribute(`StyleSlot{index}`, data.StyleSlots[index] or "")
 	end
 	player:SetAttribute("ActiveStyleSlot", data.ActiveStyleSlot)
+	player:SetAttribute("EquippedKiller", data.EquippedKiller)
 	local eqStyle = getEquippedStyleId(data) or GameConfigs.Data.StarterStyles[1] or "Speedster_Default"
 	local eqDef = GameConfigs.Styles[eqStyle]
 	player:SetAttribute("EquippedStyle", eqStyle)
@@ -539,13 +622,16 @@ end
 -- Load / save / release
 --------------------------------------------------------------------------------
 
-local function loadData(player: Player, key: string): (PlayerData?, string?)
+-- allowTakeover = false never steals a lock another server still refreshes (used when
+-- reclaiming after a failed teleport: the player may already be on the other server).
+local function loadData(player: Player, key: string, allowTakeover: boolean?): (PlayerData?, string?)
 	local store = getBackend()
 	-- In Studio there is no other server to wait for; take the lock immediately.
 	local attempts = if RunService:IsStudio() then 1 else DataConfig.SessionLockRetryAttempts
+	local takeoverAllowed = allowTakeover ~= false
 
 	for attempt = 1, attempts do
-		local forceTakeover = attempt == attempts
+		local forceTakeover = takeoverAllowed and attempt == attempts
 		local loaded: PlayerData? = nil
 		local lockedElsewhere = false
 		local corrupted = false
@@ -619,6 +705,7 @@ end
 local function onSessionLost(session: Session)
 	warn(`[PlayerDataManager] {session.Key}: session lock lost to another server; this server stops saving it`)
 	session.Releasing = true
+	session.Lost = true
 	if sessions[session.Player] == session then
 		sessions[session.Player] = nil
 	end
@@ -677,7 +764,10 @@ local function releaseSession(session: Session)
 	while session.Saving do
 		task.wait()
 	end
-	saveSession(session, true)
+	-- A teleport hand-off already saved and unlocked it (and nothing could change since).
+	if not session.HandedOff and not session.Lost then
+		saveSession(session, true)
+	end
 
 	activeReleases -= 1
 end
@@ -706,6 +796,8 @@ local function onPlayerAdded(player: Player)
 		Data = data,
 		Saving = false,
 		Releasing = false,
+		HandedOff = false,
+		Lost = false,
 	}
 
 	if player.Parent == nil then
@@ -746,6 +838,7 @@ end
 
 local function onPlayerRemoving(player: Player)
 	lastRemoteCall[player] = nil
+	profileFetchBuckets[player] = nil
 	local session = sessions[player]
 	if session then
 		sessions[player] = nil
@@ -785,7 +878,7 @@ end
 
 local function getActiveSession(player: Player): Session?
 	local session = sessions[player]
-	if session == nil or session.Releasing then
+	if session == nil or session.Releasing or session.HandedOff then
 		return nil
 	end
 	return session
@@ -833,7 +926,7 @@ function PlayerDataManager.Update(player: Player, mutator: (data: PlayerData) ->
 	return true
 end
 
--- Forces an immediate save (e.g. right before a teleport). Yields.
+-- Forces an immediate save. Yields.
 function PlayerDataManager.SaveNow(player: Player): boolean
 	local session = getActiveSession(player)
 	if session == nil then
@@ -843,6 +936,72 @@ function PlayerDataManager.SaveNow(player: Player): boolean
 		task.wait()
 	end
 	return saveSession(session, false)
+end
+
+--[[
+	Teleport hand-off. Call right before TeleportAsync: saves the profile and frees the
+	session lock, so the destination server loads it at once instead of waiting until
+	this server notices the player left. From then on the profile is read-only here
+	(GetProfile returns nil, every change is refused). If the teleport fails and the
+	player stays, call ReclaimAfterTeleport. Yields. Returns false if the profile could
+	not be saved: it then stays live here and is saved when the player leaves.
+]]
+function PlayerDataManager.ReleaseForTeleport(player: Player): boolean
+	local session = getActiveSession(player)
+	if session == nil then
+		return false
+	end
+	session.HandedOff = true -- refuses changes from now on
+	activeReleases += 1
+	while session.Saving do
+		task.wait()
+	end
+	local ok = saveSession(session, true)
+	activeReleases -= 1
+	if not ok and not session.Lost then
+		-- Not written, so the lock is still ours: keep it live (a pending final release saves it).
+		session.HandedOff = false
+	end
+	return ok
+end
+
+--[[
+	After a failed teleport: takes the lock back so the profile is live again here.
+	Never steals a lock another server still holds (the player may have arrived there
+	after all); then the player is asked to rejoin. Yields. Returns true when live.
+]]
+function PlayerDataManager.ReclaimAfterTeleport(player: Player): boolean
+	local session = sessions[player]
+	if session == nil or session.Releasing or session.Lost then
+		return false
+	end
+	if not session.HandedOff then
+		return true
+	end
+	local data, err = loadData(player, session.Key, false)
+	if data ~= nil then
+		session.Data = data
+		session.HandedOff = false
+	end
+	if sessions[player] ~= session or session.Releasing or player.Parent == nil then
+		-- The player left while we reloaded: free the lock we may have just taken.
+		if data ~= nil then
+			activeReleases += 1
+			while session.Saving do
+				task.wait()
+			end
+			saveSession(session, true)
+			activeReleases -= 1
+		end
+		return false
+	end
+	if data == nil then
+		warn(`[PlayerDataManager] {session.Key}: could not reclaim after a failed teleport ({err})`)
+		player:Kick("Your data is moving between servers. Please rejoin in a moment.")
+		return false
+	end
+	syncAttributes(player, data)
+	return true
 end
 
 --------------------------------------------------------------------------------
@@ -913,7 +1072,7 @@ function PlayerDataManager.CommitSpin(player: Player, rolledRarity: Rarity, luck
 		if gacha.PityCounter + 1 >= GameConfigs.Gacha.MythicPity then
 			finalRarity = "Mythic"
 		end
-		if finalRarity == "Mythic" then
+		if finalRarity == "Mythic" or finalRarity == "Hyper" then
 			gacha.PityCounter = 0
 		else
 			gacha.PityCounter += 1
@@ -965,6 +1124,9 @@ function PlayerDataManager.EquipStyle(player: Player, slot: number, styleId: str
 	PlayerDataManager.Update(player, function(data)
 		data.StyleSlots[slot] = styleId
 	end)
+	if styleId ~= "" then
+		styleEquippedEvent:Fire(player, slot, styleId)
+	end
 	return true, nil
 end
 
@@ -980,6 +1142,29 @@ function PlayerDataManager.SetActiveStyleSlot(player: Player, slot: number): (bo
 		data.ActiveStyleSlot = slot
 	end)
 	return true, nil
+end
+
+-- Error codes: NotLoaded, UnknownKiller. `killerId` is a GameConfigs.Killers id or "Random".
+function PlayerDataManager.EquipKiller(player: Player, killerId: string): (boolean, string?)
+	if not PlayerDataManager.IsLoaded(player) then
+		return false, "NotLoaded"
+	end
+	if killerId ~= "Random" and GameConfigs.Killers[killerId] == nil then
+		return false, "UnknownKiller"
+	end
+	PlayerDataManager.Update(player, function(data)
+		data.EquippedKiller = killerId
+	end)
+	return true, nil
+end
+
+-- The killer this player plays in Casual matches, or nil for a random one.
+function PlayerDataManager.GetEquippedKiller(player: Player): string?
+	local profile = PlayerDataManager.GetProfile(player)
+	if profile == nil or GameConfigs.Killers[profile.EquippedKiller] == nil then
+		return nil
+	end
+	return profile.EquippedKiller
 end
 
 -- Style id in the active slot, or nil if that slot is empty.
@@ -1187,6 +1372,46 @@ function PlayerDataManager.RecordTimeTrialLap(player: Player, lapSeconds: number
 end
 
 --------------------------------------------------------------------------------
+-- Public API: developer-product receipts
+--------------------------------------------------------------------------------
+
+export type ReceiptGrantResult = "Granted" | "AlreadyGranted" | "NotLoaded" | "SaveFailed"
+
+--[[
+	Grants one developer-product receipt exactly once.
+	`mutator` applies the reward to the profile (must not yield). The receipt id is
+	stored in the same change and the profile is saved before this returns, so the
+	caller may answer PurchaseGranted only when the result is "Granted" or
+	"AlreadyGranted". Yields (DataStore save).
+]]
+function PlayerDataManager.GrantReceipt(player: Player, purchaseId: string, mutator: (data: PlayerData) -> ()): ReceiptGrantResult
+	local session = getActiveSession(player)
+	if session == nil then
+		return "NotLoaded"
+	end
+	if table.find(session.Data.Purchases.Receipts, purchaseId) ~= nil then
+		return "AlreadyGranted"
+	end
+	PlayerDataManager.Update(player, function(data)
+		mutator(data)
+		local receipts = data.Purchases.Receipts
+		table.insert(receipts, purchaseId)
+		while #receipts > DataConfig.MaxStoredReceipts do
+			table.remove(receipts, 1)
+		end
+	end)
+	while session.Saving do
+		task.wait()
+	end
+	if session.Releasing or session.HandedOff or sessions[player] ~= session then
+		-- The player is leaving (or the lock was lost): we cannot confirm the write here.
+		-- NotProcessedYet makes Roblox retry; the receipt id makes the retry safe.
+		return "SaveFailed"
+	end
+	return if saveSession(session, false) then "Granted" else "SaveFailed"
+end
+
+--------------------------------------------------------------------------------
 -- Global Best MMR Hall of Fame Leaderboard (OrderedDataStore with Studio fallback)
 --------------------------------------------------------------------------------
 
@@ -1231,10 +1456,15 @@ function PlayerDataManager.SyncGlobalMMR(player: Player)
 	localBestMMR[player.UserId] = best
 	local store = getGlobalMMRStore()
 	if store ~= nil then
+		local userId = player.UserId
 		task.spawn(function()
-			pcall(function()
-				store:SetAsync(tostring(player.UserId), math.floor(best))
+			local ok = withRetries(`global MMR {userId}`, function()
+				store:SetAsync(tostring(userId), math.floor(best))
 			end)
+			if not ok and localBestMMR[userId] == best then
+				-- Let the next sync (next match or join) try again.
+				localBestMMR[userId] = nil
+			end
 		end)
 	end
 end
@@ -1310,8 +1540,31 @@ local function passesCooldown(player: Player): boolean
 	return true
 end
 
+-- GetProfile token bucket: a burst for UI start-up, then a steady trickle.
+local PROFILE_FETCH_BURST = 6
+local PROFILE_FETCH_PER_SECOND = 2
+
+local function allowProfileFetch(player: Player): boolean
+	local now = os.clock()
+	local bucket = profileFetchBuckets[player]
+	if bucket == nil then
+		bucket = { Tokens = PROFILE_FETCH_BURST, At = now }
+		profileFetchBuckets[player] = bucket
+	end
+	bucket.Tokens = math.min(PROFILE_FETCH_BURST, bucket.Tokens + (now - bucket.At) * PROFILE_FETCH_PER_SECOND)
+	bucket.At = now
+	if bucket.Tokens < 1 then
+		return false
+	end
+	bucket.Tokens -= 1
+	return true
+end
+
 local function bindRemotes()
 	Remotes.Functions.GetProfile.OnServerInvoke = function(player: Player)
+		if not allowProfileFetch(player) then
+			return nil
+		end
 		local profile = PlayerDataManager.GetProfile(player)
 		return if profile then deepCopy(profile) else nil
 	end
@@ -1324,6 +1577,16 @@ local function bindRemotes()
 			return false, "BadRequest"
 		end
 		return PlayerDataManager.EquipStyle(player, slot, styleId)
+	end
+
+	Remotes.Functions.EquipKiller.OnServerInvoke = function(player: Player, killerId: unknown)
+		if not passesCooldown(player) then
+			return false, "TooFast"
+		end
+		if type(killerId) ~= "string" or #killerId > 64 then
+			return false, "BadRequest"
+		end
+		return PlayerDataManager.EquipKiller(player, killerId)
 	end
 
 	Remotes.Functions.SetActiveStyleSlot.OnServerInvoke = function(player: Player, slot: unknown)

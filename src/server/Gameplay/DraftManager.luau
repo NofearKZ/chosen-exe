@@ -34,6 +34,7 @@ local DraftConfig = GameConfigs.Draft
 local MAX_STYLE_BANS = (DraftConfig :: any).KillerBansStyles or 2
 
 local RARITY_RANK: { [string]: number } = {
+	Hyper = 6,
 	Mythic = 5,
 	Legendary = 4,
 	Epic = 3,

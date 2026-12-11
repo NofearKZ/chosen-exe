@@ -9,11 +9,16 @@
 	  Setting_ShakeStrength (0..1, default 1.0)
 	  Setting_ReduceGlitch  (boolean, default false)
 	  Setting_LowVFX        (boolean, default false)
+	  Setting_ShiftLock     (boolean, default true) match shift lock, see ShiftLockController
 ]]
 
 local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local GameConfigs = require(ReplicatedStorage.Shared.Configs.GameConfigs)
+local Remotes = require(ReplicatedStorage.Shared.Remotes)
 local UI = require(script.Parent.Parent.Util.UI)
 local Sfx = require(script.Parent.Parent.Util.Sfx)
+local CursorLock = require(script.Parent.Parent.Util.CursorLock)
 
 local player = Players.LocalPlayer
 local Colors = UI.Colors
@@ -34,6 +39,28 @@ local function setDefault(attr: string, value: any)
 	end
 end
 
+-- Sends every saved setting to the server shortly after the player changes one
+-- (SettingsSync keeps them in the profile, so they follow the player to the arena).
+local SAVE_DELAY = 1.2
+local saveQueued = false
+local function queueSave()
+	if saveQueued then
+		return
+	end
+	saveQueued = true
+	task.delay(SAVE_DELAY, function()
+		saveQueued = false
+		local values: { [string]: number | boolean } = {}
+		for name in GameConfigs.ClientSettings do
+			local v = player:GetAttribute(`Setting_{name}`)
+			if type(v) == "number" or type(v) == "boolean" then
+				values[name] = v
+			end
+		end
+		Remotes.Events.SaveSettings:FireServer(values)
+	end)
+end
+
 function SettingsController.GetNumber(name: string, default: number): number
 	local v = player:GetAttribute(`Setting_{name}`)
 	return if type(v) == "number" then v else default
@@ -48,9 +75,9 @@ function SettingsController.Open()
 	if modal ~= nil then
 		modal.Visible = true
 		if fitScale ~= nil then
-			-- Fit phone screens (the panel is 440x408 at full size).
+			-- Fit phone screens (the panel is 440x460 at full size).
 			local vp = workspace.CurrentCamera.ViewportSize
-			fitScale.Scale = math.min(1, (vp.Y - 70) / 408, vp.X * 0.92 / 440)
+			fitScale.Scale = math.min(1, (vp.Y - 70) / 460, vp.X * 0.92 / 440)
 		end
 		-- Centre in the space below Roblox's top bar (matters on phones).
 		modal.Position = UDim2.new(0.5, 0, 0.52, 30)
@@ -125,15 +152,19 @@ local function makeStepRow(parent: Instance, order: number, title: string, attrN
 	minus.Activated:Connect(function()
 		local cur = SettingsController.GetNumber(attrName, 0.8)
 		player:SetAttribute(`Setting_{attrName}`, math.clamp(math.round((cur - 0.1) * 10) / 10, 0, 1))
+		queueSave()
 		Sfx.play("UI_Click")
 		refresh()
 	end)
 	plus.Activated:Connect(function()
 		local cur = SettingsController.GetNumber(attrName, 0.8)
 		player:SetAttribute(`Setting_{attrName}`, math.clamp(math.round((cur + 0.1) * 10) / 10, 0, 1))
+		queueSave()
 		Sfx.play("UI_Click")
 		refresh()
 	end)
+	-- Saved settings arrive from the server after the menu is built.
+	player:GetAttributeChangedSignal(`Setting_{attrName}`):Connect(refresh)
 	refresh()
 end
 
@@ -169,9 +200,12 @@ local function makeToggleRow(parent: Instance, order: number, title: string, att
 	end
 	btn.Activated:Connect(function()
 		player:SetAttribute(`Setting_{attrName}`, not SettingsController.GetBool(attrName, false))
+		queueSave()
 		Sfx.play("UI_Click")
 		refresh()
 	end)
+	-- Saved settings arrive from the server after the menu is built.
+	player:GetAttributeChangedSignal(`Setting_{attrName}`):Connect(refresh)
 	refresh()
 end
 
@@ -255,6 +289,8 @@ function SettingsController.Start()
 	setDefault("Setting_TerrorVolume", 0.85)
 	setDefault("Setting_ShakeStrength", 1.0)
 	setDefault("Setting_ReduceGlitch", false)
+	-- Shift lock is on in every match; this menu is the only place to turn it off.
+	setDefault("Setting_ShiftLock", true)
 	-- The OSD and HUD are built for landscape; keep phones from rotating to portrait.
 	local playerGui = player:WaitForChild("PlayerGui") :: PlayerGui
 	playerGui.ScreenOrientation = Enum.ScreenOrientation.LandscapeSensor
@@ -296,13 +332,14 @@ function SettingsController.Start()
 	modal = UI.glitchPanel({
 		AnchorPoint = Vector2.new(0.5, 0.5),
 		Position = UDim2.fromScale(0.5, 0.5),
-		Size = UDim2.fromOffset(440, 408),
+		Size = UDim2.fromOffset(440, 460),
 		BackgroundTransparency = 0.04,
 		Visible = false,
 		ZIndex = 36,
 		Parent = gui,
 	}, Colors.AccentCyan)
 	UI.padding(modal, 14)
+	CursorLock.Watch(modal)
 
 	local header = UI.apply(Instance.new("Frame"), {
 		Size = UDim2.new(1, 0, 0, 32),
@@ -345,6 +382,7 @@ function SettingsController.Start()
 	makeStepRow(body, 4, "Camera Shake", "ShakeStrength")
 	makeToggleRow(body, 5, "Reduce Glitch Flashes", "ReduceGlitch")
 	makeToggleRow(body, 6, "Low VFX Mode", "LowVFX")
+	makeToggleRow(body, 7, "Match Shift Lock", "ShiftLock")
 
 	-- Same "screen inside a screen" look as the lobby channels.
 	modal.BackgroundColor3 = Color3.new(0, 0, 0)

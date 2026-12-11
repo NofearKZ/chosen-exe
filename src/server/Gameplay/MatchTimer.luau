@@ -2,7 +2,7 @@
 --[[
 	MatchTimer (server, one instance per match)
 	Counts the 30-minute hard limit (GameConfigs.Match.TimeLimitSeconds = 1800),
-	syncs the remaining time to clients (TimerSync) and fires Expired once.
+	publishes the remaining time as workspace.MatchTimeRemaining and fires Expired once.
 	At expiry the match halts; GameManager asks ImpactTracker to arbitrate.
 
 	Usage:
@@ -16,7 +16,6 @@
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local GameConfigs = require(ReplicatedStorage.Shared.Configs.GameConfigs)
-local Remotes = require(ReplicatedStorage.Shared.Remotes)
 local Signal = require(ReplicatedStorage.Shared.Util.Signal)
 
 local MatchTimer = {}
@@ -68,13 +67,10 @@ function MatchTimer.IsExpired(self: MatchTimer): boolean
 	return self._expired
 end
 
+-- Publishes the remaining time as the workspace attribute MatchTimeRemaining (seconds).
+-- (The TimerSync remote had no client listener and only filled the client's event queue.)
 function MatchTimer._sync(self: MatchTimer)
-	local remaining = math.ceil(self:GetRemaining())
-	for _, player in self._getRecipients() do
-		if player.Parent ~= nil then
-			Remotes.Events.TimerSync:FireClient(player, remaining, self.LimitSeconds)
-		end
-	end
+	workspace:SetAttribute("MatchTimeRemaining", math.ceil(self:GetRemaining()))
 end
 
 function MatchTimer.Start(self: MatchTimer)
@@ -118,6 +114,7 @@ end
 function MatchTimer.Destroy(self: MatchTimer)
 	self:Stop()
 	self._running = false
+	workspace:SetAttribute("MatchTimeRemaining", nil)
 	self.Tick:DisconnectAll()
 	self.Expired:DisconnectAll()
 end

@@ -129,6 +129,18 @@ local function resolveMorphArchetype(morphName: string): string
 	return morphName
 end
 
+-- Height multiple (of KillerSizing.SurvivorHeight) for a killer morph, or nil for other morphs.
+local function killerHeightScale(morphName: string): number?
+	for _, killer in GameConfigs.Killers do
+		if killer.Morph == morphName then
+			return killer.HeightScale
+		elseif killer.AlternateMorph == morphName then
+			return killer.AlternateHeightScale or killer.HeightScale
+		end
+	end
+	return nil
+end
+
 -- Detects a v5 Blender Skinned Mesh R15 model imported via Roblox Studio Import 3D
 -- (contains Bone hierarchy such as LowerTorso / UpperTorso / Head).
 local function isSkinnedR15(template: Model): boolean
@@ -144,6 +156,27 @@ local function isSkinnedR15(template: Model): boolean
 		end
 	end
 	return hasTorsoBone and hasMesh
+end
+
+-- World Y of the lowest visible point of a model (invisible helper parts such as the
+-- imported RootPart are skipped). Falls back to the bounding box when nothing is visible.
+local function visibleBottomY(model: Model): number
+	local bottom = math.huge
+	for _, d in model:GetDescendants() do
+		if d:IsA("BasePart") and d.Transparency < 1 and d.Name ~= "RootPart" and d.Name ~= "HumanoidRootPart" then
+			local cf = d.CFrame
+			local size = d.Size
+			local half = math.abs(cf.RightVector.Y) * size.X * 0.5
+				+ math.abs(cf.UpVector.Y) * size.Y * 0.5
+				+ math.abs(cf.LookVector.Y) * size.Z * 0.5
+			bottom = math.min(bottom, cf.Position.Y - half)
+		end
+	end
+	if bottom == math.huge then
+		local boxCF, boxSize = model:GetBoundingBox()
+		return boxCF.Position.Y - boxSize.Y * 0.5
+	end
+	return bottom
 end
 
 -- Attaches a Skinned Mesh R15 clone directly onto the player's hidden R15 character without
@@ -187,8 +220,21 @@ local function applySkinnedR15Skin(player: Player, template: Model, targetCFrame
 		end
 	end
 
-	local bboxCF, bboxSize = clone:GetBoundingBox()
-	local modelBottomY = bboxCF.Position.Y - bboxSize.Y * 0.5
+	-- Killers are drawn taller than survivors (only the look: the hidden collision
+	-- body underneath keeps its size). MorphScale feeds the camera and run cadence.
+	local heightScale = killerHeightScale(template.Name)
+	if heightScale ~= nil then
+		local _, rawSize = clone:GetBoundingBox()
+		local targetHeight = GameConfigs.KillerSizing.SurvivorHeight * heightScale
+		if rawSize.Y > 0.5 then
+			clone:ScaleTo(clone:GetScale() * targetHeight / rawSize.Y)
+		end
+	end
+	character:SetAttribute("MorphScale", heightScale)
+
+	-- Stand on the lowest part a player sees: the templates' invisible RootPart hangs about
+	-- a stud below the feet, and the bounding box (which counts it) left every model floating.
+	local modelBottomY = visibleBottomY(clone)
 	local pivotCF = clone:GetPivot()
 
 	-- Compute ground-aligned pivot offset so the skinned model's feet sit cleanly on the floor

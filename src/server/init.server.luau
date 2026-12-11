@@ -19,13 +19,26 @@ local LobbyIsland = require(script.Systems.LobbyIsland)
 local ArenaCoverBuilder = require(script.Systems.ArenaCoverBuilder)
 local TimeTrial = require(script.Systems.TimeTrial)
 local DailyQuestsManager = require(script.Systems.DailyQuestsManager)
-local BarrierGuard = require(script.Gameplay.BarrierGuard)
 local AdminAccess = require(script.Systems.AdminAccess)
+local Analytics = require(script.Systems.Analytics)
+local PurchaseManager = require(script.Systems.PurchaseManager)
+local RetentionManager = require(script.Systems.RetentionManager)
+local SettingsSync = require(script.Systems.SettingsSync)
 
 PlayerDataManager.Start()
+Analytics.Start()
+-- Owns MarketplaceService.ProcessReceipt (both places: a receipt may arrive anywhere).
+PurchaseManager.Start()
+-- Settings menu choices follow the player between the lobby and the arena.
+SettingsSync.Start()
+if not Matchmaker.IsArenaPlace() then
+	-- Daily login streak and the first-join tutorial live in the lobby.
+	RetentionManager.Start()
+	-- Killer models for the wardrobe's killer preview.
+	LobbyHubManager.PublishKillerPreviews()
+end
 -- Arena admin panel permissions (sets the IsAdmin attribute in the arena place only).
 AdminAccess.Start(Matchmaker.IsArenaPlace())
-BarrierGuard.Start()
 GachaManager.Start()
 DailyQuestsManager.Start()
 -- Builds the lobby island (lobby place only) before its prompts are wired.

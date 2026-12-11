@@ -29,6 +29,8 @@ local Matchmaker = require(script.Parent.Matchmaker)
 local PlayerDataManager = require(script.Parent.PlayerDataManager)
 local DailyQuestsManager = require(script.Parent.Parent.Systems.DailyQuestsManager)
 local AdminAccess = require(script.Parent.Parent.Systems.AdminAccess)
+local Analytics = require(script.Parent.Parent.Systems.Analytics)
+local BadgeAwarder = require(script.Parent.Parent.Systems.BadgeAwarder)
 
 local Gameplay = script.Parent.Parent.Gameplay
 local AbilityManager = require(Gameplay.AbilityManager)
@@ -79,8 +81,22 @@ local MATCH_ATTRIBUTES = {
 	"SurvivorClass",
 	"BaseWalkSpeed",
 	"StunnedUntil",
+	"StunImmuneUntil",
+	"SlowedUntil",
+	"SlowMultiplier",
 	"SpeedBoostUntil",
 }
+
+-- Killer melee. The Killer aims at where survivors were on its own screen (one round trip
+-- plus the interpolation buffer in the past), so the server also tests each survivor
+-- rewound along its velocity by that delay. The rewind is capped so speed boosts and
+-- springs cannot create huge reach.
+local ATTACK_COOLDOWN_SLACK = 0.25 -- remote arrival jitter; the client still waits the full cooldown
+local ATTACK_INTERP_SECONDS = 0.1 -- other characters render about this far in the past
+local ATTACK_MAX_REWIND = 0.45 -- seconds of survivor movement we rewind at most
+local ATTACK_MAX_REWIND_STUDS = 10
+local ATTACK_POINT_BLANK = 3 -- inside this horizontal distance any facing counts
+local ATTACK_MAX_DY = 7.5
 
 local GameManager = {}
 
@@ -236,6 +252,24 @@ local function runMatch(info: MatchInfo)
 	end
 	broadcastState()
 
+	-- Analytics funnel + the Chosen's badge (real matches only).
+	if info.AdminTest ~= true then
+		for _, player in participants do
+			local role = if player == killer then "Killer" else "Survivor"
+			Analytics.Onboarding(player, Analytics.OnboardingSteps.FirstMatchJoined)
+			Analytics.FunnelStart(player, "Match", info.MatchId)
+			Analytics.FunnelStep(player, "Match", 1, "Started", Analytics.Fields(`Role - {role}`, `Mode - {info.Mode}`))
+			table.insert(
+				connections,
+				player:GetAttributeChangedSignal("IsSuper"):Connect(function()
+					if player:GetAttribute("IsSuper") == true then
+						BadgeAwarder.Award(player, "ChosenAwakened")
+					end
+				end)
+			)
+		end
+	end
+
 	----------------------------------------------------------------------------
 	-- Heroes, styles and killer: Ranked draft or Casual loadouts
 	----------------------------------------------------------------------------
@@ -269,8 +303,17 @@ local function runMatch(info: MatchInfo)
 		elseif type(studioKillerAttr) == "string" and GameConfigs.Killers[studioKillerAttr] ~= nil then
 			killerId = studioKillerAttr
 		else
-			local killerIds = sortedKeys(GameConfigs.Killers)
-			killerId = killerIds[Random.new():NextInteger(1, #killerIds)]
+			-- The killer the player picked in the lobby, or a random one.
+			if killer ~= nil then
+				PlayerDataManager.WaitForProfile(killer, 10)
+			end
+			local picked = if killer ~= nil then PlayerDataManager.GetEquippedKiller(killer) else nil
+			if picked ~= nil then
+				killerId = picked
+			else
+				local killerIds = sortedKeys(GameConfigs.Killers)
+				killerId = killerIds[Random.new():NextInteger(1, #killerIds)]
+			end
 		end
 		for _, survivor in survivors do
 			PlayerDataManager.WaitForProfile(survivor, 10)
@@ -293,15 +336,16 @@ local function runMatch(info: MatchInfo)
 	-- Subsystems
 	----------------------------------------------------------------------------
 
-	local handicap = HandicapManager.new(#survivors)
+	-- A solo Killer Studio test has no survivors; the handicap still needs a count.
+	local handicap = HandicapManager.new(math.max(#survivors, 1))
 	local chosen = ChosenSelector.new(info.Mode, survivors, killer)
 	local health = HealthSystem.new(survivors, classOf)
 	local impact = ImpactTracker.new(survivors, killer)
 	local timer = MatchTimer.new(GameConfigs.Match.TimeLimitSeconds, getRecipients)
 	local showdown: ShowdownCombat.ShowdownCombat? = nil
 
-	-- World mood: the arena slides from Day toward Corrupted with match time and restored
-	-- emeralds (whichever is further along), and goes fully Corrupted in the Showdown.
+	-- World mood: the arena is always night. Tension (Night -> NightTense) rises with match
+	-- time and restored emeralds (whichever is further along) and peaks in the Showdown.
 	local function publishCorruption(elapsedSeconds: number)
 		local value
 		if state == "Showdown" then
@@ -390,9 +434,12 @@ local function runMatch(info: MatchInfo)
 			local currentShowdown = showdown
 			return currentShowdown ~= nil and currentShowdown:TriggerAwaken(player)
 		end,
-		TriggerSuperOverdrive = function(player: Player): boolean
+		TriggerSuperOverdrive = function(player: Player): (boolean, number)
 			local currentShowdown = showdown
-			return currentShowdown ~= nil and currentShowdown:TriggerSuperOverdrive(player)
+			if currentShowdown == nil then
+				return false, 0
+			end
+			return currentShowdown:TriggerSuperOverdrive(player)
 		end,
 	})
 
@@ -690,6 +737,37 @@ local function runMatch(info: MatchInfo)
 				end
 
 				if info.AdminTest ~= true then
+					PlayerDataManager.Update(player, function(data)
+						data.Stats.MatchesPlayed += 1
+					end)
+					Analytics.Wallet(player, { Coins = coinsEarned, NormalSpins = spinsEarned }, "Gameplay", `Match{outcome}`)
+					if masteryLuckySpins > 0 then
+						Analytics.Wallet(player, { LuckySpins = masteryLuckySpins }, "Gameplay", "MasteryTier")
+					end
+					Analytics.Onboarding(player, Analytics.OnboardingSteps.FirstMatchFinished)
+					Analytics.FunnelStep(
+						player,
+						"Match",
+						3,
+						"Finished",
+						Analytics.Fields(`Role - {role}`, `Outcome - {outcome}`, `Reason - {reason}`)
+					)
+					Analytics.FunnelEnd(player, "Match")
+					Analytics.Custom(
+						player,
+						"MatchLength",
+						math.floor(lastElapsed),
+						Analytics.Fields(`Role - {role}`, `Outcome - {outcome}`, `Mode - {info.Mode}`)
+					)
+					BadgeAwarder.Award(player, "FirstMatch")
+					if role == "Survivor" and health:GetState(player) == "Escaped" then
+						BadgeAwarder.Award(player, "FirstEscape")
+					elseif role == "Killer" and outcome == "Win" then
+						BadgeAwarder.Award(player, "KillerVictory")
+					end
+				end
+
+				if info.AdminTest ~= true then
 					DailyQuestsManager.RecordMetric(player, "MatchPlayed", 1)
 				end
 				if outcome == "Win" and info.AdminTest ~= true then
@@ -873,6 +951,11 @@ local function runMatch(info: MatchInfo)
 		altars:Stop()
 		publishCorruption(lastElapsed)
 		broadcastState({ Scenario = "Evacuation" })
+		if info.AdminTest ~= true then
+			for _, player in getRecipients() do
+				Analytics.FunnelStep(player, "Match", 2, "Finale")
+			end
+		end
 
 		-- The Chosen may be mid-reassignment: wait briefly.
 		local current = chosen:GetChosen()
@@ -894,6 +977,9 @@ local function runMatch(info: MatchInfo)
 				local style = GameConfigs.Styles[styleOf[player] or ""]
 				return if style then style.SuperMorph else nil
 			end,
+			GetSuperHero = function(player: Player): string?
+				return heroOf[player]
+			end,
 			RestoreNormal = function(player: Player, cframe: CFrame)
 				expectRespawn[player] = true
 				player:SetAttribute("BaseWalkSpeed", GameConfigs.Movement.SurvivorWalkSpeed)
@@ -901,40 +987,49 @@ local function runMatch(info: MatchInfo)
 				prepareCharacter(player, nil)
 			end,
 			GetRecipients = getRecipients,
+			AurasEnabled = function(): boolean
+				return events:GetModifier("AuraRevealEnabled", 1) ~= 0
+			end,
 		})
 		showdown = newShowdown
 
+		-- SuperEndsAt (serverNow() time, 0 = no form clock) rides along with every Super
+		-- state change; clients also read workspace attribute SuperEndsAt.
 		newShowdown.ScenarioChanged:Connect(function(scenario: ShowdownCombat.Scenario)
-			broadcastState({ Scenario = scenario })
+			broadcastState({ Scenario = scenario, SuperEndsAt = newShowdown:GetSuperEndsAt() })
 		end)
 		newShowdown.SurvivorEscaped:Connect(function(player: Player, wasSuper: boolean)
 			if wasSuper then
 				impact:RecordSuperEscape(player)
-				broadcastState({ SuperActive = false })
+				broadcastState({ SuperActive = false, SuperEndsAt = 0 })
 			end
 		end)
 		newShowdown.SuperReverted:Connect(function(_player: Player)
-			broadcastState({ SuperActive = false })
+			broadcastState({ SuperActive = false, SuperEndsAt = 0 })
 		end)
 		newShowdown.DuelFinished:Connect(function(winner: ShowdownCombat.DuelWinner)
 			endMatch("Duel", if winner == "Survivors" then "Survivors" else "Killer")
 		end)
+		-- The Super exists only after the reveal, so the Super state is announced here.
+		newShowdown.SuperAwakened:Connect(function(superPlayer: Player)
+			if ended then
+				return
+			end
+			local superStyleId = styleOf[superPlayer] or ""
+			local superStyle = if superStyleId ~= "" then GameConfigs.Styles[superStyleId] else nil
+			local superHeroId = heroOf[superPlayer] or (if superStyle ~= nil then superStyle.Hero else "")
+			local superRarity = if superStyle ~= nil then superStyle.Rarity else ""
+			broadcastState({
+				SuperActive = true,
+				SuperUserId = superPlayer.UserId,
+				SuperStyleId = superStyleId,
+				SuperHeroId = superHeroId,
+				SuperRarity = superRarity,
+				SuperEndsAt = newShowdown:GetSuperEndsAt(),
+			})
+		end)
 
 		newShowdown:Start(current)
-		local superPlayer = newShowdown:GetSuper()
-		local superStyleId = if superPlayer ~= nil then (styleOf[superPlayer] or "") else ""
-		local superStyle = if superStyleId ~= "" then GameConfigs.Styles[superStyleId] else nil
-		local superHeroId = if superPlayer ~= nil
-			then (heroOf[superPlayer] or (if superStyle ~= nil then superStyle.Hero else ""))
-			else ""
-		local superRarity = if superStyle ~= nil then superStyle.Rarity else ""
-		broadcastState({
-			SuperActive = superPlayer ~= nil,
-			SuperUserId = if superPlayer ~= nil then superPlayer.UserId else 0,
-			SuperStyleId = superStyleId,
-			SuperHeroId = superHeroId,
-			SuperRarity = superRarity,
-		})
 	end
 
 	----------------------------------------------------------------------------
@@ -943,21 +1038,34 @@ local function runMatch(info: MatchInfo)
 
 	local killerReadyAt = 0
 	local function onKillerAttack(player: Player)
+		local debugAttack = testMatch or workspace:GetAttribute("DebugKillerAttack") == true
+		local function reject(reason: string)
+			if debugAttack then
+				print(`[KillerAttack] REJECT {player.Name}: {reason} (state {state})`)
+			end
+		end
 		if player ~= killer or ended or (state ~= "InProgress" and state ~= "Showdown") then
+			reject("role/phase")
 			return
 		end
 		local now = os.clock()
+		if now < killerReadyAt - ATTACK_COOLDOWN_SLACK then
+			reject(string.format("cooldown %.2fs", killerReadyAt - now))
+			return
+		end
 		local stunnedUntil = player:GetAttribute("StunnedUntil")
-		if now < killerReadyAt or (type(stunnedUntil) == "number" and serverNow() < stunnedUntil) then
+		if type(stunnedUntil) == "number" and serverNow() < stunnedUntil then
+			reject(string.format("stunned %.2fs", stunnedUntil - serverNow()))
 			return
 		end
 		local root = getRoot(player)
 		if root == nil then
+			reject("no HumanoidRootPart")
 			return
 		end
 		killerReadyAt = now + HealthConfig.KillerAttackCooldownSeconds
 		abilities:OnKillerAttack()
-		broadcastVFX("KillerSwing", root.Position + root.CFrame.LookVector * 3)
+		broadcastVFX("KillerSwing", root.Position + root.CFrame.LookVector * 3, { UserId = player.UserId })
 
 		local rawLook = horizontal(root.CFrame.LookVector)
 		local look = if rawLook.Magnitude > 0.01 then rawLook.Unit else Vector3.new(0, 0, -1)
@@ -965,6 +1073,18 @@ local function runMatch(info: MatchInfo)
 		local attackRange = if killerId == "Mimic" and abilities:GetMimicForm() == "TrueForm"
 			then GameConfigs.Passives.MimicForm.BeastAttackRange
 			else HealthConfig.KillerAttackRange
+		local rewind = math.min(player:GetNetworkPing() * 2 + ATTACK_INTERP_SECONDS, ATTACK_MAX_REWIND)
+
+		-- Is a point within the swing (range, height up to maxDY and the forward cone)?
+		-- Returns the distance.
+		local function inReach(position: Vector3, maxDY: number): (boolean, number)
+			local offset = position - root.Position
+			local flat = horizontal(offset)
+			local distance = flat.Magnitude
+			local inFront = distance < ATTACK_POINT_BLANK or look:Dot(flat.Unit) >= cosLimit
+			return distance <= attackRange and math.abs(offset.Y) <= maxDY and inFront, distance
+		end
+
 		local currentShowdown = showdown
 		local target: Player? = nil
 		local targetDistance = math.huge
@@ -974,16 +1094,31 @@ local function runMatch(info: MatchInfo)
 			if isSuper or survivorState == "Healthy" or survivorState == "Injured" or survivorState == "Downed" then
 				local survivorRoot = getRoot(survivor)
 				if survivorRoot ~= nil then
-					local offset = survivorRoot.Position - root.Position
-					local flat = horizontal(offset)
-					local distance = flat.Magnitude
-					local inFront = distance < 0.75 or look:Dot(flat.Unit) >= cosLimit
-					if
-						distance <= attackRange
-						and math.abs(offset.Y) <= 7.5
-						and inFront
-						and distance < targetDistance
-					then
+					local back = horizontal(survivorRoot.AssemblyLinearVelocity) * rewind
+					if back.Magnitude > ATTACK_MAX_REWIND_STUDS then
+						back = back.Unit * ATTACK_MAX_REWIND_STUDS
+					end
+					-- The Super can fly, so the swing reaches a little higher against it.
+					local maxDY = if isSuper then GameConfigs.Super.KillerHitMaxDY else ATTACK_MAX_DY
+					local okNow, distanceNow = inReach(survivorRoot.Position, maxDY)
+					local okPast, distancePast = inReach(survivorRoot.Position - back, maxDY)
+					local distance = math.min(if okNow then distanceNow else math.huge, if okPast then distancePast else math.huge)
+					if debugAttack then
+						print(
+							string.format(
+								"[KillerAttack]   %s %s now=%.1f past=%.1f dy=%.1f range=%.1f rewind=%.2fs -> %s",
+								survivor.Name,
+								tostring(survivorState),
+								distanceNow,
+								distancePast,
+								survivorRoot.Position.Y - root.Position.Y,
+								attackRange,
+								rewind,
+								tostring(okNow or okPast)
+							)
+						)
+					end
+					if distance < targetDistance then
 						target = survivor
 						targetDistance = distance
 					end
@@ -992,17 +1127,21 @@ local function runMatch(info: MatchInfo)
 		end
 
 		if target == nil then
+			if debugAttack then
+				print(`[KillerAttack] MISS {player.Name}: no survivor in reach`)
+			end
 			-- Studio / admin solo Killer test: allow hitting the interactive StudioTestDummy target bot!
 			if testMatch then
 				local dummy = workspace:FindFirstChild("StudioTestDummy")
 				local dRoot = if dummy then dummy:FindFirstChild("HumanoidRootPart") else nil
 				local dHum = if dummy then dummy:FindFirstChildOfClass("Humanoid") else nil
 				if dummy ~= nil and dRoot ~= nil and dRoot:IsA("BasePart") and dHum ~= nil then
-					local offset = dRoot.Position - root.Position
-					local flat = horizontal(offset)
-					local dist = flat.Magnitude
-					local inFront = dist < 0.75 or look:Dot(flat.Unit) >= cosLimit
-					if dist <= HealthConfig.KillerAttackRange and math.abs(offset.Y) <= 7.5 and inFront then
+					local flat = horizontal(dRoot.Position - root.Position)
+					local inSwing, dist = inReach(dRoot.Position, ATTACK_MAX_DY)
+					if debugAttack then
+						print(string.format("[KillerAttack]   dummy dist=%.1f -> %s", dist, if inSwing then "HIT" else "MISS"))
+					end
+					if inSwing then
 						local hp = math.max(0, dHum.Health - 30)
 						dHum.Health = hp
 						local pushDir = if dist > 0.1 then flat.Unit else look
@@ -1032,6 +1171,9 @@ local function runMatch(info: MatchInfo)
 			abilities:OnKillerHitLanded()
 		else
 			local hitRes = health:ApplyHit(target, player)
+			if debugAttack then
+				print(`[KillerAttack] HIT {target.Name} -> {tostring(hitRes)}`)
+			end
 			if hitRes ~= nil then
 				abilities:OnKillerHitLanded()
 			end
@@ -1045,6 +1187,10 @@ local function runMatch(info: MatchInfo)
 		end
 		if type(pingType) ~= "string" or typeof(position) ~= "Vector3" then
 			return
+		end
+		local magnitude = (position :: Vector3).Magnitude
+		if magnitude ~= magnitude or magnitude == math.huge then
+			return -- NaN / infinite position
 		end
 		local known = false
 		for _, name in GameConfigs.Pings.Types do

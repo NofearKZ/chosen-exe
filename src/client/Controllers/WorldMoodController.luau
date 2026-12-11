@@ -1,15 +1,16 @@
 --!strict
 --[[
 	WorldMoodController (client)
-	Blends the arena light from WorldMoods.Day toward WorldMoods.Corrupted by the
-	WorldCorruption workspace attribute (set by GameManager), and lays WorldMoods.BloodFog
-	over it while that match event is active.
+	The arena is always night: it blends WorldMoods.Night toward WorldMoods.NightTense by
+	the WorldCorruption workspace attribute (set by GameManager; the time of day never
+	changes), and lays WorldMoods.BloodFog over it while that match event is active.
 
 	Scenes override the arena light: the TV-room main menu (LocalPlayer attribute
 	InMainMenu) uses WorldMoods.MenuRoom, and the lobby island uses the preset named by the
 	workspace attribute LobbyMood (e.g. "Eclipse"). Switching scenes blends over ~0.4 s.
 
-	It writes ClockTime, ambient colours, the atmosphere, bloom and clouds. Brightness and the
+	It writes ClockTime, exposure, ambient and key-light colours, the atmosphere, bloom, clouds and the
+	night sky (WorldMoods.NightSky; scenes keep their own sky). Brightness and the
 	colour grade are only published (GetBase): AudioVFXController writes those, adding
 	lightning and the Terror Radius dread on top.
 ]]
@@ -19,7 +20,6 @@ local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 
-local GameConfigs = require(ReplicatedStorage.Shared.Configs.GameConfigs)
 local WorldMoods = require(ReplicatedStorage.Shared.Configs.WorldMoods)
 
 type Mood = WorldMoods.Mood
@@ -34,7 +34,7 @@ local WorldMoodController = {}
 local started = false
 local corruption = 0
 local fogWeight = 0
-local current: Mood = WorldMoods.Day
+local current: Mood = WorldMoods.Night
 local player = Players.LocalPlayer
 
 local function readTargetCorruption(): number
@@ -61,7 +61,7 @@ local function compute(): Mood
 	if scene ~= nil then
 		return WorldMoods.Blend(scene, scene, 0)
 	end
-	local mood = WorldMoods.Blend(WorldMoods.Day, WorldMoods.Corrupted, corruption)
+	local mood = WorldMoods.Blend(WorldMoods.Night, WorldMoods.NightTense, corruption)
 	if fogWeight > 0.001 then
 		local fog = WorldMoods.BloodFog
 		mood.AtmosphereDensity += (fog.AtmosphereDensity - mood.AtmosphereDensity) * fogWeight
@@ -90,10 +90,50 @@ local function setColor(instance: Instance, property: string, value: Color3)
 	end
 end
 
+-- The engine's default sky faces (darkened by the engine at night).
+local DEFAULT_SKY = {
+	Bk = "rbxasset://textures/sky/sky512_bk.tex",
+	Dn = "rbxasset://textures/sky/sky512_dn.tex",
+	Ft = "rbxasset://textures/sky/sky512_ft.tex",
+	Lf = "rbxasset://textures/sky/sky512_lf.tex",
+	Rt = "rbxasset://textures/sky/sky512_rt.tex",
+	Up = "rbxasset://textures/sky/sky512_up.tex",
+}
+
+local function applyNightSky(sky: Sky)
+	local spec = WorldMoods.NightSky
+	local faces = spec.Skybox or DEFAULT_SKY
+	if sky.SkyboxBk ~= faces.Bk then
+		sky.SkyboxBk = faces.Bk
+		sky.SkyboxDn = faces.Dn
+		sky.SkyboxFt = faces.Ft
+		sky.SkyboxLf = faces.Lf
+		sky.SkyboxRt = faces.Rt
+		sky.SkyboxUp = faces.Up
+	end
+	if sky.StarCount ~= spec.StarCount then
+		sky.StarCount = spec.StarCount
+	end
+	if sky.CelestialBodiesShown ~= spec.CelestialBodiesShown then
+		sky.CelestialBodiesShown = spec.CelestialBodiesShown
+	end
+	if sky.MoonAngularSize ~= spec.MoonAngularSize then
+		sky.MoonAngularSize = spec.MoonAngularSize
+	end
+	if sky.SunTextureId ~= spec.SunTextureId then
+		sky.SunTextureId = spec.SunTextureId
+	end
+	if sky.SunAngularSize ~= spec.SunAngularSize then
+		sky.SunAngularSize = spec.SunAngularSize
+	end
+end
+
 local function apply(mood: Mood)
 	setNumber(Lighting, "ClockTime", mood.ClockTime, 0.005)
+	setNumber(Lighting, "ExposureCompensation", mood.Exposure, 0.005)
 	setColor(Lighting, "Ambient", mood.Ambient)
 	setColor(Lighting, "OutdoorAmbient", mood.OutdoorAmbient)
+	setColor(Lighting, "ColorShift_Top", mood.ColorShiftTop)
 
 	local atmosphere = Lighting:FindFirstChild(WorldMoods.Names.Atmosphere) or Lighting:FindFirstChildOfClass("Atmosphere")
 	if atmosphere == nil then
@@ -120,15 +160,7 @@ local function apply(mood: Mood)
 
 	local sky = Lighting:FindFirstChild(WorldMoods.Names.Sky) or Lighting:FindFirstChildOfClass("Sky")
 	if sky ~= nil and sky:IsA("Sky") and scenePreset() == nil then
-		local imgs = GameConfigs.Images
-		if type(imgs.SkyArenaFt) == "string" and imgs.SkyArenaFt ~= "" and sky.SkyboxFt ~= imgs.SkyArenaFt then
-			sky.SkyboxFt = imgs.SkyArenaFt
-			sky.SkyboxBk = imgs.SkyArenaBk
-			sky.SkyboxLf = imgs.SkyArenaLf
-			sky.SkyboxRt = imgs.SkyArenaRt
-			sky.SkyboxUp = imgs.SkyArenaUp
-			sky.SkyboxDn = imgs.SkyArenaDn
-		end
+		applyNightSky(sky)
 	end
 
 	local clouds = workspace.Terrain:FindFirstChildOfClass("Clouds")
@@ -144,7 +176,7 @@ function WorldMoodController.GetBase(): Mood
 	return current
 end
 
--- Smoothed corruption, 0 (Day) .. 1 (Corrupted).
+-- Smoothed tension, 0 (Night) .. 1 (NightTense).
 function WorldMoodController.GetCorruption(): number
 	return corruption
 end

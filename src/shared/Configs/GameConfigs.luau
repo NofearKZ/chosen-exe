@@ -16,7 +16,7 @@
 
 export type Role = "Survivor" | "Killer"
 export type MatchMode = "Casual" | "Ranked"
-export type Rarity = "Common" | "Rare" | "Epic" | "Legendary" | "Mythic"
+export type Rarity = "Common" | "Rare" | "Epic" | "Legendary" | "Mythic" | "Hyper"
 export type SurvivorClass = "Runner" | "Stunner" | "Scanner" | "Controller"
 export type KillerClass = "Chaser" | "Stealth" | "Controller" | "Juggernaut"
 export type RankId = "D" | "C" | "B" | "A" | "S" | "X"
@@ -24,7 +24,32 @@ export type MatchEventId = "BloodFog" | "ChaosOverload" | "SignalJam"
 export type MatchState = "Waiting" | "Draft" | "InProgress" | "Showdown" | "Ended"
 export type HealthState = "Healthy" | "Injured" | "Downed" | "Cocooned" | "Eliminated" | "Escaped"
 export type QTEResult = "Great" | "Good" | "Fail"
+-- One card of a hero transformation cutscene (GameConfigs.Super.TransformCutscenes).
+export type CutsceneCaption = { At: number, Until: number, Text: string, Glitch: boolean? }
 export type SuperAbility = "HomingStrike" | "ChaosBurst" | "AuraDash"
+-- What a Super signature (or an Overdrive copy of a killer ability) does.
+export type SuperMoveKind = "Strikes" | "Overload" | "Hold" | "Stealth" | "SpinRush" | "Pounce" | "Shockwave" | "Shell" | "Snare" | "Eclipse"
+export type SuperMoveConfig = {
+	Id: string,
+	DisplayName: string,
+	ShortLabel: string,
+	Kind: SuperMoveKind,
+	CooldownSeconds: number,
+	Color: Color3,
+	Range: number?, -- target / effect radius
+	DurationSeconds: number?,
+	SpeedMultiplier: number?,
+	DuelDamage: number?, -- per hit (Strikes: per strike)
+	Strikes: number?,
+	IntervalSeconds: number?,
+	Visual: string?, -- Strikes: "Streak" (only trails) | "SpinBall" | "Crimson"
+	ChargeSeconds: number?,
+	TickSeconds: number?,
+	TickDuelDamage: number?,
+	SlowMultiplier: number?,
+	TelegraphSeconds: number?,
+	HoldSeconds: number?,
+}
 export type PingType = "Help" | "KillerHere" | "Altar" | "OnMyWay" | "Danger"
 export type HandicapRule = "AltarQTEChance" | "RingSpawnInterval" | "AmbientNoiseHints"
 export type KillerAbilitySlot = "Primary" | "Secondary"
@@ -154,6 +179,9 @@ export type KillerConfig = {
 	BaseWalkSpeed: number, -- studs/s (Roblox default Humanoid.WalkSpeed is 16)
 	Morph: string, -- Full rigged R15 model name in ServerStorage.KillerMorphs
 	AlternateMorph: string?, -- Secondary form model (Mimic TrueForm)
+	-- Model height as a multiple of KillerSizing.SurvivorHeight (the morph is scaled to it).
+	HeightScale: number,
+	AlternateHeightScale: number?, -- for AlternateMorph
 	Passive: string?, -- Optional killer passive ("Bloodlust" | "SpinJump" | "WeightlessGlide" | "Metamorphosis" | "HeavyPresence")
 	PassiveDescription: string?,
 	TerrorRadiusMultiplier: number?, -- Optional per-killer base terror radius multiplier
@@ -191,8 +219,6 @@ local MATCH_PLACE_ID = 131761986460291
 
 local GamePasses = {
 	ChosenBlessing = 0, -- PLACEHOLDER: game pass id
-	HyperSuper = 0, -- PLACEHOLDER: Classic Speedster Hyper (White) Super skin GamePass
-	DarkSuper = 0, -- PLACEHOLDER: Classic Speedster Dark (Black) Super skin GamePass
 }
 
 --------------------------------------------------------------------------------
@@ -222,7 +248,7 @@ local Matchmaking = {
 	-- Match validation metadata (MatchId, IsRanked, KillerUserId, SurvivorUserIds)
 	-- is written to MemoryStoreService before teleporting.
 	ReservationMapName = "MatchReservations",
-	ReservationTTLSeconds = 120,
+	ReservationTTLSeconds = 300,
 	-- Ranked pairs Killer and Survivors of the exact same rank.
 	RankedRequireExactRank = true,
 	TickSeconds = 1,
@@ -238,9 +264,14 @@ local Matchmaking = {
 	RoleFillSeconds = 10,
 	ReserveRetryAttempts = 3,
 	TeleportRetryAttempts = 3,
-	MatchInfoFetchAttempts = 5,
-	MatchInfoFetchDelaySeconds = 2,
+	MatchInfoFetchAttempts = 8,
+	MatchInfoFetchDelaySeconds = 1.5,
 	RemoteCooldownSeconds = 0.5,
+	-- Profiles are saved and unlocked right before a teleport (at most this long), so the
+	-- next server loads them at once.
+	ProfileHandOffTimeoutSeconds = 12,
+	-- A player still in the lobby this long after a successful TeleportAsync is set back to Idle.
+	TeleportWatchdogSeconds = 45,
 	-- Studio test mode only (IsStudioTestMode inside Studio):
 	StudioTestMinSurvivors = 1, -- 1 Killer + 1 Survivor is enough
 	StudioTestFillWaitSeconds = 3,
@@ -258,6 +289,8 @@ local Match = {
 	TimeLimitSeconds = 1800, -- 30:00 hard limit, resolved by ImpactTracker (no automatic Killer win)
 	AltarCountMin = 9,
 	AltarCountMax = 10,
+	-- Altars and cover must stay within this radius from the arena centre (the cliff guards sit at r=382).
+	ArenaPlayableRadius = 350, -- the floor runs to ~r=385
 	EmeraldsRequired = 7,
 	EscapePortalCount = 2,
 }
@@ -319,7 +352,7 @@ local SurvivorHeroes: { [string]: SurvivorHeroConfig } = {
 	Overdrive = {
 		DisplayName = "Overdrive",
 		Class = "Runner",
-		Rarity = "Epic",
+		Rarity = "Hyper",
 		Title = "Neon Velocity Hacker",
 		Lore = "A rogue turbine-driven frame who hijacks the island's static frequency to overclock stamina and manifest kinetic barriers on impact.",
 		Stats = { Speed = 5, Utility = 4, Control = 3 },
@@ -430,15 +463,7 @@ local Styles: { [string]: StyleConfig } = {
 		SuperMorph = "CHOSEN_v5_Crocodile_Super",
 	},
 
-	-- Epic (2)
-	Overdrive_Default = {
-		DisplayName = "Overdrive",
-		Hero = "Overdrive",
-		Class = "Runner",
-		Rarity = "Epic",
-		Accessories = {},
-		SuperMorph = "CHOSEN_v5_Overdrive_Super",
-	},
+	-- Epic (1)
 	Sol_Default = {
 		DisplayName = "Sol",
 		Hero = "Sol",
@@ -484,27 +509,16 @@ local Styles: { [string]: StyleConfig } = {
 		SuperMorph = "CHOSEN_v5_Project50_Super",
 	},
 
-	-- GamePass Exclusive Super Skins for Classic Speedster (excluded from Gacha rolls)
-	Speedster_Hyper = {
-		DisplayName = "Hyper Speedster",
-		Hero = "Speedster",
+	-- Hyper (rarer than Mythic): only Overdrive.
+	Overdrive_Default = {
+		DisplayName = "Overdrive",
+		Hero = "Overdrive",
 		Class = "Runner",
-		Rarity = "Mythic",
+		Rarity = "Hyper",
 		Accessories = {},
-		SuperMorph = "CHOSEN_v5_Speedster_Hyper",
-		GamePassKey = "HyperSuper",
-		AuraOverride = "Hyper",
+		SuperMorph = "CHOSEN_v5_Overdrive_Super",
 	},
-	Speedster_Dark = {
-		DisplayName = "Dark Speedster",
-		Hero = "Speedster",
-		Class = "Runner",
-		Rarity = "Mythic",
-		Accessories = {},
-		SuperMorph = "CHOSEN_v5_Speedster_Dark",
-		GamePassKey = "DarkSuper",
-		AuraOverride = "Dark",
-	},
+
 }
 
 --------------------------------------------------------------------------------
@@ -526,6 +540,7 @@ local Killers: { [string]: KillerConfig } = {
 		DuelMaxHP = 300,
 		BaseWalkSpeed = 29.5,
 		Morph = "CHOSEN_v5_OriginalX",
+		HeightScale = 1.5,
 		Passive = "Bloodlust",
 		PassiveDescription = "Land hits (+35%) and sustain visible chases (+5%/s within 45 studs) to reach 100% Bloodlust and unlock [Q] Crimson Pursuit.",
 		TerrorRadiusMultiplier = 1.0,
@@ -542,8 +557,9 @@ local Killers: { [string]: KillerConfig } = {
 		DuelMaxHP = 295,
 		BaseWalkSpeed = 29.0,
 		Morph = "CHOSEN_v5_ClassicX",
+		HeightScale = 1.25,
 		Passive = "SpinJump",
-		PassiveDescription = "Double-tap [Space] or press [V] to curl into a crimson spinning ball for a high-altitude Spin Jump.",
+		PassiveDescription = "Double-tap [Space] or press [V] to curl into a crimson spinning ball for a high-altitude Spin Jump. Land on a survivor from above to hit them and bounce off.",
 		TerrorRadiusMultiplier = 0.92,
 		Accessories = { "Acc_Killer_OriginalX_Head" },
 	},
@@ -558,6 +574,7 @@ local Killers: { [string]: KillerConfig } = {
 		DuelMaxHP = 365,
 		BaseWalkSpeed = 27.2,
 		Morph = "CHOSEN_v5_AncientX",
+		HeightScale = 1.4,
 		Passive = "HeavyPresence",
 		PassiveDescription = "Natural juggernaut frame reduces all incoming stun durations by 35% and knockback by 30%.",
 		TerrorRadiusMultiplier = 1.15,
@@ -574,6 +591,7 @@ local Killers: { [string]: KillerConfig } = {
 		DuelMaxHP = 280,
 		BaseWalkSpeed = 28.4,
 		Morph = "CHOSEN_v5_CursedPlush",
+		HeightScale = 1.2,
 		Passive = "WeightlessGlide",
 		PassiveDescription = "Hovers silently with a reduced Terror Radius and glides smoothly across elevation gaps.",
 		TerrorRadiusMultiplier = 0.78,
@@ -591,11 +609,22 @@ local Killers: { [string]: KillerConfig } = {
 		BaseWalkSpeed = 28.6,
 		Morph = "CHOSEN_v5_Mimic_Disguise",
 		AlternateMorph = "CHOSEN_v5_Mimic_TrueForm",
+		-- The Faker: its Disguise passes for a survivor, its True Form is twice that height.
+		HeightScale = 1.0,
+		AlternateHeightScale = 2.0,
 		Passive = "Metamorphosis",
 		PassiveDescription = "Press [R] to toggle between stealthy Disguise (55% Terror Radius) and monstrous True Form (faster, longer reach, Black Sun Pounce).",
 		TerrorRadiusMultiplier = 0.55,
 		Accessories = { "Acc_Killer_Mimic_Head" },
 	},
+}
+
+-- Killers are taller than survivors (Killers[*].HeightScale). Only the look is scaled:
+-- the collision body stays survivor-sized so every killer fits the same map gaps.
+local KillerSizing = {
+	SurvivorHeight = 5.2, -- studs, feet to head top of a survivor in a match
+	-- Camera rises with the model: extra camera height = (scale - 1) * SurvivorHeight * this.
+	CameraLiftPerScale = 0.7,
 }
 
 --------------------------------------------------------------------------------
@@ -650,14 +679,16 @@ local ClassMastery = {
 -- Gacha
 --------------------------------------------------------------------------------
 
-local RarityOrder: { Rarity } = { "Common", "Rare", "Epic", "Legendary", "Mythic" }
+local RarityOrder: { Rarity } = { "Common", "Rare", "Epic", "Legendary", "Mythic", "Hyper" }
 
+-- Percent odds, shown to players before a spin. Hyper is rarer than Mythic.
 local RarityWeights: { [Rarity]: number } = {
-	Common = 60,
+	Common = 59.8,
 	Rare = 25,
 	Epic = 11,
 	Legendary = 3.5,
 	Mythic = 0.5,
+	Hyper = 0.2,
 }
 
 -- Lucky Spins remove these rarities from the roll; remaining weights are renormalized.
@@ -670,12 +701,14 @@ local DuplicateRefundCoins: { [Rarity]: number } = {
 	Epic = 60,
 	Legendary = 150,
 	Mythic = 400,
+	Hyper = 900,
 }
 
 local Gacha = {
 	RarityOrder = RarityOrder,
 	Weights = RarityWeights, -- percent, sums to 100
 	-- The 150th spin without a Mythic is a guaranteed Mythic. All spins (Normal and Lucky) count.
+	-- A Hyper pull also resets the counter (it is rarer than Mythic).
 	MythicPity = 150,
 	LuckySpinExcludedRarities = LuckySpinExcludedRarities,
 	DuplicateRefundCoins = DuplicateRefundCoins,
@@ -727,24 +760,172 @@ local Rings = {
 
 local Super = {
 	MaxHP = 150,
-	KillerHitDamage = 30, -- 5 clean hits to defeat Super (no passive time drain!)
+	KillerHitDamage = 30, -- 5 clean hits; the form also ends after FormDurationSeconds
 	HitInvulnerableSeconds = 0.85,
-	KillerStunSeconds = 1.2, -- Scenario A (evacuation): Killer is stunned, never killed
+	KillerStunSeconds = 0.7, -- Scenario A (evacuation): Killer is stunned, never killed
 	DuelHitStunSeconds = 0.4, -- Scenario B (duel): short flinch on each hit
-	KnockbackSpeed = 70,
+	-- After a Super stun the Killer cannot be stunned again (by the Super or by survivor
+	-- class abilities) for this long; hits still land with weaker knockback.
+	KillerStunImmunitySeconds = 2.0,
+	KnockbackSpeed = 50,
+	ImmuneKnockbackMultiplier = 0.4, -- knockback share while the Killer is stun-immune
 	-- Cooldown-based Super abilities (0 HP/ring cost).
 	HomingStrikeRange = 46, -- max distance to lock on
 	HomingStrikeHitRange = 18, -- server accepts the hit within this distance (accounts for rebound + latency)
-	HomingStrikeCooldownSeconds = 1.5,
+	HomingStrikeCooldownSeconds = 4,
 	HomingStrikeDuelDamage = 25,
 	ChaosBurstRadius = 16,
-	ChaosBurstCooldownSeconds = 6,
+	ChaosBurstCooldownSeconds = 8,
 	ChaosBurstDuelDamage = 18,
-	AuraDashCooldownSeconds = 2.2,
+	AuraDashCooldownSeconds = 5,
 	AuraDashInvulnerableSeconds = 0.5,
-	OverdriveCooldownSeconds = 16,
-	SuperWalkSpeed = 62,
+	-- Aura Dash is ground-only: the server allows this many studs of root height above
+	-- the normal standing height (latency slack).
+	AuraDashMaxGroundGap = 4.5,
+	-- Chaos Overdrive ([C] while Super).
+	OverdriveCooldownSeconds = 20,
+	OverdriveInvulnerableSeconds = 1.0,
+	OverdriveSpeedSeconds = 2.4,
+	OverdriveSpeedMultiplier = 1.15,
+	OverdriveRadius = 22,
+	OverdriveDuelDamage = 22,
+	SuperWalkSpeed = 35,
 	PortalTouchRange = 8,
+	-- Finale clock: the Super form lasts this long after the reveal. A duel extends the
+	-- deadline to at least DuelMinSeconds after the duel starts.
+	FormDurationSeconds = 75,
+	DuelMinSeconds = 60,
+	-- Hero transformation cutscenes, by hero id. The Chosen's own camera plays a few
+	-- shots while the hero's Super track starts with the cutscene; everyone else keeps
+	-- playing (the Chosen is invulnerable through it). Heroes without an entry use the
+	-- short default transform.
+	--   Captions: { { At = seconds from the start, Text = "line" } } shown in sync with
+	--   the track. Left empty here: put in the lines you want, timed to the track.
+	TransformCutscenes = {
+		-- Timed to the Overdrive theme (owner's lines). Each caption is a black card typed
+		-- out live from At to Until (seconds from the start of the track); Glitch = the red,
+		-- shaking final card. The morph swap lands at CurlSeconds (10.9, between the last two
+		-- cards); the client cuts to gameplay when the last card ends (12.6 on the track; the
+		-- theme is preloaded so it starts with the transform) and the server hands control
+		-- back at CurlSeconds + RevealSeconds = 12.7.
+		Overdrive = {
+			CurlSeconds = 10.9,
+			RevealSeconds = 1.8,
+			Captions = {
+				{ At = 2.294, Until = 3.64, Text = "ACTIVATING PROTOCOL" },
+				{ At = 4.5, Until = 5.0, Text = "FAKER" },
+				{ At = 6.0, Until = 7.0, Text = "ACTIVATING MODE" },
+				{ At = 8.0, Until = 8.5, Text = "AGGRESSIVE" },
+				{ At = 9.583, Until = 10.928, Text = "YOU WON'T GET AWAY FROM ME" },
+				{ At = 11.6, Until = 12.6, Text = "YOU CHEAP C-C-COPY", Glitch = true },
+			} :: { CutsceneCaption },
+		},
+	} :: { [string]: { CurlSeconds: number, RevealSeconds: number, Captions: { CutsceneCaption } } },
+	ExpireWarningSeconds = 10, -- HUD warning before the form ends
+	-- The Killer sees the Super through walls for KillerAuraPulseSeconds every interval.
+	KillerAuraPulseIntervalSeconds = 6,
+	KillerAuraPulseSeconds = 3,
+	-- Signature moves of the Legendary+ Super forms, by hero id. They take the [C] slot
+	-- (Chaos Overdrive) of their form; [Q] stays Chaos Burst. Duel damage only counts in a duel; in the evacuation
+	-- every hit stuns / knocks back the Killer as usual (stun immunity still applies).
+	Signatures = {
+		ModernSpeedster = {
+			Id = "SonicBarrage",
+			DisplayName = "Sonic Barrage",
+			ShortLabel = "BARRAGE",
+			Kind = "Strikes",
+			CooldownSeconds = 14,
+			Color = Color3.fromRGB(70, 200, 255),
+			Range = 40,
+			Strikes = 5,
+			IntervalSeconds = 0.22,
+			DuelDamage = 7,
+			Visual = "Streak",
+		},
+		Speedster = {
+			Id = "HomingChain",
+			DisplayName = "Homing Chain",
+			ShortLabel = "CHAIN",
+			Kind = "Strikes",
+			CooldownSeconds = 14,
+			Color = Color3.fromRGB(48, 140, 255),
+			Range = 40,
+			Strikes = 3,
+			IntervalSeconds = 0.36,
+			DuelDamage = 11,
+			Visual = "SpinBall",
+		},
+		Project50 = {
+			Id = "Overload",
+			DisplayName = "Overload",
+			ShortLabel = "OVERLOAD",
+			Kind = "Overload",
+			CooldownSeconds = 18,
+			Color = Color3.fromRGB(255, 70, 70),
+			Range = 18,
+			ChargeSeconds = 0.8,
+			DurationSeconds = 4,
+			TickSeconds = 0.5,
+			TickDuelDamage = 4,
+			DuelDamage = 12, -- the release burst
+			SlowMultiplier = 0.6, -- Killer speed inside the field
+		},
+		Psychic = {
+			Id = "TelekineticHold",
+			DisplayName = "Telekinetic Hold",
+			ShortLabel = "HOLD",
+			Kind = "Hold",
+			CooldownSeconds = 16,
+			Color = Color3.fromRGB(80, 255, 200),
+			Range = 42,
+			TelegraphSeconds = 0.4,
+			HoldSeconds = 1.0,
+			DuelDamage = 10,
+		},
+	} :: { [string]: SuperMoveConfig },
+	-- Overdrive's Super copies the Killer's kit: [Q] = the Killer's Primary, [C] = the
+	-- Killer's Secondary, turned against the Killer. Cooldowns are the Killer's x
+	-- CooldownMultiplier, durations x DurationMultiplier.
+	OverdriveCopy = {
+		HeroId = "Overdrive",
+		CooldownMultiplier = 0.8,
+		DurationMultiplier = 0.8,
+		Color = Color3.fromRGB(80, 255, 236),
+		StrikeDuelDamage = 20, -- Crimson Pursuit copy
+		SpinDuelDamage = 14, -- Spin / Lunge copies (contact hit)
+		PounceDuelDamage = 18,
+		ShockwaveDuelDamage = 16,
+		SnareStunSeconds = 1.2,
+		SnareLifetimeSeconds = 30,
+		MaxSnares = 3,
+		EclipseSeconds = 8,
+		EclipseDamageMultiplier = 1.5,
+		-- Killer ability id -> what the copy does.
+		Kinds = {
+			CrimsonPursuit = "Strikes",
+			GodsTrickery = "Stealth",
+			CrimsonSpin = "SpinRush",
+			StaticMirage = "Stealth",
+			VoidShockwave = "Shockwave",
+			UnstoppableShell = "Shell",
+			CrimsonLunge = "Stealth",
+			StitchSnare = "Snare",
+			FalseLunge = "SpinRush",
+			BlackSunPounce = "Pounce",
+			BlackSunAwakening = "Eclipse",
+		} :: { [string]: SuperMoveKind },
+	},
+	-- A Killer hit grounds the Super (no flight, energy 0) and slows it briefly.
+	KillerHitFlightLockSeconds = 1.5,
+	KillerHitSlowSeconds = 1.0,
+	KillerHitSlowMultiplier = 0.8,
+	KillerHitMaxDY = 9, -- vertical reach of a Killer swing against the Super
+	-- Server speed telemetry: allowed distance per ~1 s window is
+	-- SuperWalkSpeed * buff * SpeedCheckTolerance * time + SpeedCheckSlackStuds.
+	SpeedCheckTolerance = 1.35,
+	SpeedCheckSlackStuds = 10,
+	SpeedCheckExemptSeconds = 1.0, -- no speed or altitude-cap check this long after a dash or launch
+	SpeedEnforce = false, -- false = log only; true = snap back to the last valid position
 }
 
 local HandicapRules: { [HandicapRule]: HandicapRuleConfig } = {
@@ -879,21 +1060,20 @@ local Altars = {
 }
 
 local Movement = {
-	-- Speedster-platformer pace (Roblox default is 16 / jump 7.2). Killers scale with this.
+	-- Speedster-platformer pace (Roblox default is 16 / jump 7.2). Killer speeds are absolute
+	-- (Killers[*].BaseWalkSpeed): change them together with this to keep the chase ratio.
 	SurvivorWalkSpeed = 26,
-	SprintMultiplier = 1.46,
+	SprintMultiplier = 1.5, -- sprint 39 vs the fastest killer 29.5 (the playtested margin)
 	-- Momentum: the first step starts at this share of the target speed and builds up.
 	RunStartFraction = 0.6,
 	RunAccelRate = 5,
 	SuperRunStartFraction = 0.45,
 	SuperRunAccelRate = 3.2,
-	-- Jump heights in studs. Barriers stay closed to Killers: BarrierGuard puts a
-	-- Killer-only collision cap on top of each one, so only Survivors get over them.
+	-- Jump heights in studs. Killers have no vault: they jump the low Barriers (3.6 studs).
 	SurvivorJumpHeight = 7.5,
 	KillerJumpHeight = 6,
-	SuperJumpHeight = 13,
+	SuperJumpHeight = 10, -- jump apex stays below SuperFlightMaxAltitude
 	JumpCutMultiplier = 0.5, -- releasing Space while rising keeps this share (short hop)
-	BarrierCapHeight = 16,
 	StaminaMax = 100,
 	StaminaDrainPerSecond = 12,
 	StaminaRegenPerSecond = 10,
@@ -906,13 +1086,22 @@ local Movement = {
 	VaultSeconds = 0.45,
 	RunnerVaultSeconds = 0.3, -- Runner: faster vaulting
 	SpringLaunchSpeed = 132, -- default; a spring part can override with attribute LaunchSpeed
+	SpringLaunchMultiplier = 1.0, -- scales every spring, including per-part LaunchSpeed (arena springs carry 136-140)
 	BoostPadDefaultSpeed = 88,
 	BoostPadDurationSeconds = 0.72,
-	SuperHoverLift = 1.0,
-	SuperFlightClimbSpeed = 32, -- active upward climb speed when holding Jump in Super form (even mid-fall!)
+	-- Super flight: holding Jump climbs while energy lasts; energy refills only on the ground.
+	SuperFlightClimbSpeed = 22, -- upward climb speed while flight thrust is active
 	SuperFlightAccelRate = 10.5, -- responsiveness when reversing a fall into climb
-	SuperFlightMaxAltitude = 42, -- fair arena ceiling above ground so Super can reach all decks & bridges
-	SuperGlideMaxFallSpeed = 12, -- gentle controlled glide ceiling
+	SuperFlightMaxAltitude = 15, -- max root height above the surface below
+	SuperFlightEnergySeconds = 4, -- seconds of flight thrust on a full meter
+	SuperFlightRefillPerSecond = 1.0, -- energy regained per second on the ground
+	SuperFlightRefillDelaySeconds = 0.5, -- ground time before refill starts
+	SuperFlightMinStartEnergy = 0.75, -- energy needed to take off from the ground
+	-- Server referee (latency slack; the client predicts the same rules).
+	SuperFlightAltitudeTolerance = 4, -- studs above SuperFlightMaxAltitude before a snap-down
+	SuperFlightServerGraceSeconds = 0.8, -- airtime that costs no server energy (normal jumps are free)
+	SuperFlightServerSlackSeconds = 1.0, -- extra airtime allowed after energy runs out
+	SuperFlightLockSeconds = 1.5, -- no flight after a server snap-down
 }
 
 local PingTypes: { PingType } = { "Help", "KillerHere", "Altar", "OnMyWay", "Danger" }
@@ -1044,8 +1233,24 @@ local Passives = {
 		JumpHeightMultiplier = 1.52,
 		SpinDurationSeconds = 0.78,
 	},
+	-- Classic X contact hits: landing on a survivor from a Spin Jump (stomp) or ramming one
+	-- during [Q] Crimson Spin counts as a Killer hit, then Classic X bounces off.
+	ClassicXContact = {
+		StompWindowSeconds = 1.8, -- after a Spin Jump, until Classic X lands
+		StompRadius = 4.2, -- horizontal reach under Classic X
+		StompMinAbove = 1.6, -- Classic X's root must be this much above the survivor's root
+		StompMaxAbove = 9,
+		StompBounceUp = 58,
+		StompBounceBack = 12,
+		SpinRadius = 4.6,
+		SpinMaxDY = 5,
+		SpinBounceBack = 44,
+		SpinBounceUp = 22,
+	},
 	RingBoost = {
-		MinRingsToStart = 10,
+		-- Was 10 (= the whole Healthy shield): one boost left the player under 10 rings, so
+		-- Ring Boost could not be lit again for the rest of the match.
+		MinRingsToStart = 3,
 		DrainRingsPerSecond = 2.5,
 		SpeedMultiplier = 1.60,
 		TickSeconds = 0.20,
@@ -1053,7 +1258,9 @@ local Passives = {
 	Bloodlust = {
 		Max = 100,
 		GainPerHit = 35,
-		ChaseGainPerSecond = 5,
+		ChaseGainPerSecond = 7,
+		-- Gain while a survivor is within ChaseRange but behind cover (stalking).
+		StalkGainPerSecond = 2.5,
 		ChaseRange = 45,
 		PursuitMinRange = 15,
 		PursuitMaxRange = 65,
@@ -1472,7 +1679,7 @@ local KillerAbilities: { [string]: KillerAbilityPair } = {
 			Id = "CrimsonSpin",
 			DisplayName = "Crimson Spin",
 			ShortLabel = "SPIN",
-			Description = "Curl into a roaring crimson spin-ball surge (152% speed for 2.2s). Passive: Spin Jump.",
+			Description = "Curl into a roaring crimson spin-ball surge (152% speed for 2.2s). Ramming a survivor hits them and bounces you back. Passive: Spin Jump stomp.",
 			CooldownSeconds = 13,
 			DurationSeconds = 2.2,
 			SpeedMultiplier = 1.52,
@@ -1580,6 +1787,52 @@ local Economy = {
 	LuckySpinCostCoins = 350,
 }
 
+-- Daily login streak (lobby place). Day N of a streak gives Days[N]; after the last
+-- entry the streak keeps counting and the rewards repeat from RepeatFromDay.
+-- Missing a UTC day resets the streak to day 1.
+export type WalletReward = { Coins: number?, NormalSpins: number?, LuckySpins: number? }
+
+local LoginRewards = {
+	Days = {
+		{ Coins = 50 },
+		{ Coins = 75 },
+		{ NormalSpins = 1 },
+		{ Coins = 100 },
+		{ Coins = 125 },
+		{ NormalSpins = 2 },
+		{ Coins = 150, LuckySpins = 1 },
+	} :: { WalletReward },
+	RepeatFromDay = 4,
+}
+
+-- First-join tutorial (lobby OSD tour). Steps are shown in order; the reward is
+-- granted once, when the last step is reached.
+local Tutorial = {
+	StepCount = 5,
+	Reward = { Coins = 100, NormalSpins = 1 } :: WalletReward,
+}
+
+-- Badge ids (Creator Hub > Engagement > Badges). 0 = not created yet: never awarded.
+local Badges = {
+	FirstMatch = 0, -- finished a first match (any role)
+	FirstEscape = 0, -- escaped through a portal as a Survivor
+	KillerVictory = 0, -- won a match as the Killer
+	ChosenAwakened = 0, -- became the Chosen's Super form
+	MythicPull = 0, -- pulled a Mythic style from the gacha
+	TimeTrialGold = 0, -- earned the gold medal on the lobby track
+	LoginStreak7 = 0, -- 7-day login streak
+}
+
+-- Developer products (Creator Hub > Monetization > Developer Products).
+-- Id 0 = the product does not exist yet: it is hidden in the shop and never granted.
+export type DevProductConfig = { Id: number, Name: string, Reward: WalletReward, Order: number }
+
+local DevProducts: { [string]: DevProductConfig } = {
+	CoinsSmall = { Id = 0, Name = "500 Coins", Reward = { Coins = 500 }, Order = 1 },
+	CoinsMedium = { Id = 0, Name = "1,400 Coins", Reward = { Coins = 1400 }, Order = 2 },
+	CoinsLarge = { Id = 0, Name = "3,600 Coins", Reward = { Coins = 3600 }, Order = 3 },
+}
+
 local Audio = {
 	-- Studs, scaled by MatchEvent_TerrorRadiusMultiplier (BloodFog). 64 -> 88 with the
 	-- faster Phase 4 movement, so the warning still arrives about as early in seconds.
@@ -1601,10 +1854,13 @@ local Audio = {
 		Victory = "", -- Optional one-shot; skipped when empty
 		Defeat = "", -- Optional one-shot; skipped when empty
 	},
-	-- Dedicated Super themes for Mythic forms (Classic Speedster & Project 50).
-	MythicSuperThemes = {
-		Speedster = "", -- Mythic Classic Speedster Super theme
-		Project50 = "", -- Mythic Project 50 Super theme
+	-- Dedicated Super form themes, keyed by style id or hero id (style wins), any rarity.
+	-- Heroes without an entry use Music.SuperDefault (Duel in a duel).
+	SuperThemes = {
+		ModernSpeedster = "rbxassetid://82966910106293", -- assets/audio/04_super_modern_speedster.mp3
+		Overdrive = "rbxassetid://127289243463850", -- assets/audio/05_super_overdrive.mp3
+		Project50 = "rbxassetid://125984967372384", -- assets/audio/06_super_project50.mp3
+		Speedster = "", -- Classic Speedster: not set yet (uses SuperDefault)
 	} :: { [string]: string },
 	-- Per-category base music volume before Settings MusicVolume scaling.
 	MusicVolumes = {
@@ -1612,7 +1868,7 @@ local Audio = {
 		Lobby = 0.55,
 		MatchAmbient = 0.48,
 		SuperDefault = 0.50,
-		MythicSuper = 0.55,
+		HeroSuper = 0.55,
 		Duel = 0.54,
 		Result = 0.55,
 	},
@@ -1659,6 +1915,7 @@ local Audio = {
 		GACHA_Reveal_Epic = "rbxassetid://133207246884427",
 		GACHA_Reveal_Legendary = "rbxassetid://101572191607172",
 		GACHA_Reveal_Mythic = "rbxassetid://77383813586412",
+		GACHA_Reveal_Hyper = "rbxassetid://77383813586412", -- same sting as Mythic until a Hyper one exists
 		QUEUE_Tick = "rbxassetid://105105461512268",
 		QUEUE_Found = "rbxassetid://128575494713689",
 		TT_Count = "rbxassetid://140614977931488",
@@ -1868,11 +2125,33 @@ local Data = {
 	StartingCoins = 200,
 	StartingNormalSpins = 5,
 	StartingLuckySpins = 1,
+	-- Developer-product receipts remembered per profile (duplicate-grant protection).
+	MaxStoredReceipts = 50,
 }
 
 --------------------------------------------------------------------------------
 -- Assembly & validation
 --------------------------------------------------------------------------------
+
+-- Keyboard binds shared by the interaction prompts and help texts.
+local Controls = {
+	-- Hold to charge an altar or break a cocoon, tap to kick an altar (Killer).
+	-- Not E: E is the second hero skill (and the Super's Aura Dash).
+	InteractKey = Enum.KeyCode.T,
+}
+
+-- Player settings kept in the profile, so they follow the player from the lobby to
+-- the arena (SettingsController saves, Systems/SettingsSync validates and restores).
+-- "Volume" = a number 0..1 in 0.1 steps, "Toggle" = a boolean.
+local ClientSettings: { [string]: "Volume" | "Toggle" } = {
+	MusicVolume = "Volume",
+	SFXVolume = "Volume",
+	TerrorVolume = "Volume",
+	ShakeStrength = "Volume",
+	ReduceGlitch = "Toggle",
+	LowVFX = "Toggle",
+	ShiftLock = "Toggle",
+}
 
 local GameConfigs = {
 	-- Bypasses cross-place teleportation so matches run locally in Studio Playtest.
@@ -1910,6 +2189,9 @@ local GameConfigs = {
 	Impact = Impact,
 	Movement = Movement,
 	Pings = Pings,
+	Controls = Controls,
+	KillerSizing = KillerSizing,
+	ClientSettings = ClientSettings,
 	ClassAbilities = ClassAbilities,
 	Passives = Passives,
 	HeroAbilities = HeroAbilities,
@@ -1917,6 +2199,10 @@ local GameConfigs = {
 	TimeTrial = TimeTrial,
 	KillerAbilities = KillerAbilities,
 	Economy = Economy,
+	LoginRewards = LoginRewards,
+	Tutorial = Tutorial,
+	Badges = Badges,
+	DevProducts = DevProducts,
 	Audio = Audio,
 	Animations = Animations,
 	DailyQuests = DailyQuests,
@@ -1961,6 +2247,13 @@ local function validate()
 		assert(HandicapRules[rule] ~= nil, `GameConfigs: missing handicap rule {rule}`)
 	end
 	assert(Super.MaxHP > 0 and Super.KillerHitDamage > 0, "GameConfigs: Super HP config must be positive")
+	assert(Super.FormDurationSeconds > 0 and Super.DuelMinSeconds > 0, "GameConfigs: Super form timers must be positive")
+	assert(Super.KillerAuraPulseIntervalSeconds >= Super.KillerAuraPulseSeconds, "GameConfigs: Super aura pulses overlap")
+	assert(Movement.SuperFlightEnergySeconds > 0, "GameConfigs: SuperFlightEnergySeconds must be positive")
+	assert(
+		Movement.SuperFlightMaxAltitude > Movement.SuperJumpHeight,
+		"GameConfigs: SuperFlightMaxAltitude must exceed SuperJumpHeight"
+	)
 	assert(Altars.QTEGreatSize < Altars.QTEZoneSize, "GameConfigs: QTE great zone must fit in the normal zone")
 	assert(Altars.QTEZoneStartMax + Altars.QTEZoneSize <= 1, "GameConfigs: QTE zone can overflow the bar")
 	assert(Match.AltarCountMin >= Match.EmeraldsRequired, "GameConfigs: fewer altars than emeralds required")
@@ -1975,6 +2268,19 @@ local function validate()
 
 	for _, styleId in Data.StarterStyles do
 		assert(Styles[styleId] ~= nil, `GameConfigs: unknown starter style {styleId}`)
+	end
+	assert(#LoginRewards.Days >= 1, "GameConfigs: LoginRewards.Days is empty")
+	assert(
+		LoginRewards.RepeatFromDay >= 1 and LoginRewards.RepeatFromDay <= #LoginRewards.Days,
+		"GameConfigs: LoginRewards.RepeatFromDay must point at a configured day"
+	)
+	assert(Tutorial.StepCount >= 1, "GameConfigs: Tutorial.StepCount must be >= 1")
+	local productIds: { [number]: string } = {}
+	for key, product in DevProducts do
+		if product.Id > 0 then
+			assert(productIds[product.Id] == nil, `GameConfigs: products {key} and {productIds[product.Id]} share id {product.Id}`)
+			productIds[product.Id] = key
+		end
 	end
 	assert(Data.StyleSlotCount >= 1, "GameConfigs: StyleSlotCount must be >= 1")
 

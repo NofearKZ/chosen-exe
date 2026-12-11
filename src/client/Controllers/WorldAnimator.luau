@@ -20,6 +20,10 @@ local UI = require(script.Parent.Parent.Util.UI)
 local SettingsController = require(script.Parent.SettingsController)
 
 local ALTAR_HUM_SOUND_ID = "rbxassetid://84275134698349" -- CHOSEN_SFX_AltarHum_Loop
+-- Altar lights stay local so the night ground is not flooded red (the place ships range 64, brightness 4.5).
+local ALTAR_CORE_LIGHT_RANGE = 26
+local ALTAR_RING_LIGHT_RANGE = 16
+local ALTAR_RING_LIGHT_BRIGHTNESS = 1.2
 
 local player = Players.LocalPlayer
 
@@ -36,7 +40,14 @@ type AltarAnim = {
 	ProgressGui: BillboardGui,
 	ProgressFill: Frame,
 	ProgressText: TextLabel,
+	StatusGui: BillboardGui, -- restored / not restored marker, seen through walls
+	StatusIcon: TextLabel,
+	StatusText: TextLabel,
+	KillerAura: Highlight?, -- the Killer sees every altar's aura
 }
+
+local ALTAR_OPEN_COLOR = Color3.fromRGB(235, 45, 60)
+local ALTAR_RESTORED_COLOR = Color3.fromRGB(255, 214, 90)
 
 type FloatPart = {
 	Part: BasePart,
@@ -89,6 +100,17 @@ local function registerAltar(child: Instance, idx: number)
 	end
 	registeredAltars[child] = true
 
+	for _, d in child:GetDescendants() do
+		if d:IsA("PointLight") then
+			if d.Parent == core then
+				d.Range = math.min(d.Range, ALTAR_CORE_LIGHT_RANGE)
+			else
+				d.Range = math.min(d.Range, ALTAR_RING_LIGHT_RANGE)
+				d.Brightness = math.min(d.Brightness, ALTAR_RING_LIGHT_BRIGHTNESS)
+			end
+		end
+	end
+
 	local bb = UI.apply(Instance.new("BillboardGui"), {
 		Name = "AltarProgressWorld",
 		Adornee = core,
@@ -111,6 +133,39 @@ local function registerAltar(child: Instance, idx: number)
 		Font = UI.FontMono,
 		TextColor3 = UI.Colors.Emerald,
 		Parent = bb,
+	})
+
+	-- Status marker: a red diamond with the charge for altars still to restore, a gold
+	-- check for restored ones. Always on top so the team can read the map at a glance.
+	local statusGui = UI.apply(Instance.new("BillboardGui"), {
+		Name = "AltarStatusMarker",
+		Adornee = core,
+		Size = UDim2.fromOffset(56, 40),
+		StudsOffset = Vector3.new(0, 6.2, 0),
+		MaxDistance = 420,
+		AlwaysOnTop = true,
+		LightInfluence = 0,
+		Enabled = false,
+		Parent = core,
+	})
+	local statusIcon = UI.label({
+		Size = UDim2.new(1, 0, 0, 24),
+		Text = "◆",
+		TextSize = 22,
+		Font = UI.FontMono,
+		TextColor3 = ALTAR_OPEN_COLOR,
+		TextStrokeTransparency = 0.35,
+		Parent = statusGui,
+	})
+	local statusText = UI.label({
+		Position = UDim2.fromOffset(0, 24),
+		Size = UDim2.new(1, 0, 0, 14),
+		Text = "",
+		TextSize = 11,
+		Font = UI.FontMono,
+		TextColor3 = ALTAR_OPEN_COLOR,
+		TextStrokeTransparency = 0.35,
+		Parent = statusGui,
 	})
 
 	-- Rising glowing crimson embers
@@ -192,6 +247,10 @@ local function registerAltar(child: Instance, idx: number)
 		ProgressGui = bb,
 		ProgressFill = fill,
 		ProgressText = lbl,
+		StatusGui = statusGui,
+		StatusIcon = statusIcon,
+		StatusText = statusText,
+		KillerAura = nil,
 	})
 end
 
@@ -402,7 +461,7 @@ function WorldAnimator.Start()
 				a.Core.CFrame = a.BaseCFrame * CFrame.new(0, bob, 0) * CFrame.Angles(0, t * spinSpeed, 0)
 
 				if a.Light ~= nil then
-					a.Light.Brightness = if completed then 3.0 else (1.0 + frac * 1.8)
+					a.Light.Brightness = if completed then 2.4 else (0.8 + frac * 1.4)
 				end
 
 				-- Embers & mist scale smoothly with charging progress
@@ -429,7 +488,43 @@ function WorldAnimator.Start()
 				a.Hum.Volume = if completed then 0.28 else (0.16 + frac * 0.24)
 				a.Hum.PlaybackSpeed = if completed then 1.15 else (0.94 + frac * 0.22)
 
-				local showWorldBar = player:GetAttribute("InMatch") == true and pct > 0 and not completed
+				-- Restored / not restored marker for everyone in the match.
+				local inMatchNow = player:GetAttribute("InMatch") == true
+				a.StatusGui.Enabled = inMatchNow
+				if inMatchNow then
+					local markColor = if completed then ALTAR_RESTORED_COLOR else ALTAR_OPEN_COLOR
+					a.StatusIcon.Text = if completed then "✔" else "◆"
+					a.StatusIcon.TextColor3 = markColor
+					a.StatusText.Text = if completed then "RESTORED" else `{math.floor(pct)}%`
+					a.StatusText.TextColor3 = markColor
+					a.StatusIcon.TextTransparency = if completed then 0.25 else 0
+				end
+
+				-- The Killer sees every altar's aura through walls (restored ones fade).
+				local isKillerNow = inMatchNow and player:GetAttribute("MatchRole") == "Killer"
+				if isKillerNow then
+					local aura = a.KillerAura
+					if aura == nil or aura.Parent == nil then
+						aura = UI.apply(Instance.new("Highlight"), {
+							Name = "KillerAltarAura",
+							Adornee = a.Model,
+							DepthMode = Enum.HighlightDepthMode.AlwaysOnTop,
+							Parent = a.Core,
+						}) :: Highlight
+						a.KillerAura = aura
+					end
+					local auraHighlight = aura :: Highlight
+					local pulse = 0.5 + 0.5 * math.sin(t * 2.4 + a.Phase)
+					auraHighlight.FillColor = if completed then ALTAR_RESTORED_COLOR else ALTAR_OPEN_COLOR
+					auraHighlight.OutlineColor = auraHighlight.FillColor
+					auraHighlight.FillTransparency = if completed then 0.9 else 0.62 + pulse * 0.16
+					auraHighlight.OutlineTransparency = if completed then 0.7 else 0.1
+				elseif a.KillerAura ~= nil then
+					a.KillerAura:Destroy()
+					a.KillerAura = nil
+				end
+
+				local showWorldBar = inMatchNow and pct > 0 and not completed
 				a.ProgressGui.Enabled = showWorldBar
 				if showWorldBar then
 					a.ProgressFill.Size = UDim2.fromScale(frac, 1)

@@ -16,6 +16,7 @@ local GameConfigs = require(ReplicatedStorage.Shared.Configs.GameConfigs)
 local Remotes = require(ReplicatedStorage.Shared.Remotes)
 local UI = require(script.Parent.Parent.Util.UI)
 local Sfx = require(script.Parent.Parent.Util.Sfx)
+local CursorLock = require(script.Parent.Parent.Util.CursorLock)
 
 type Payload = { [string]: any }
 
@@ -45,6 +46,7 @@ local RARITY_COLORS: { [string]: Color3 } = {
 	Epic = Color3.fromRGB(185, 85, 255),
 	Legendary = Color3.fromRGB(255, 196, 48),
 	Mythic = Color3.fromRGB(255, 42, 78),
+	Hyper = Color3.fromRGB(80, 255, 236),
 }
 
 local function killerName(killerId: string): string
@@ -284,6 +286,7 @@ function DraftUIController.Start()
 		Visible = false,
 		Parent = gui,
 	}, Colors.Gold)
+	CursorLock.Watch(panel)
 	panelScale = Instance.new("UIScale")
 	panelScale.Parent = panel
 	updateResponsiveScale()

@@ -55,7 +55,7 @@ export type AbilityContext = {
 	AurasEnabled: () -> boolean,
 	OnPursuitHit: ((Player) -> boolean)?,
 	TriggerAwaken: ((Player) -> boolean)?,
-	TriggerSuperOverdrive: ((Player) -> boolean)?,
+	TriggerSuperOverdrive: ((Player) -> (boolean, number))?, -- (used, cooldownSeconds)
 }
 
 type Snare = {
@@ -122,6 +122,8 @@ type AbilityFields = {
 	-- ModernSpeedster Ring Boost drain accumulators
 	_ringBoostActive: { [Player]: boolean },
 	_ringDrainAccum: { [Player]: number },
+	-- ClassicX stomp / Crimson Spin contact watch (one at a time)
+	_classicContact: RBXScriptConnection?,
 	_running: boolean,
 	_destroyed: boolean,
 }
@@ -150,6 +152,10 @@ local function hasLineOfSight(origin: Vector3, targetPos: Vector3, ignoreInstanc
 	local rp = RaycastParams.new()
 	rp.FilterType = Enum.RaycastFilterType.Exclude
 	rp.FilterDescendantsInstances = ignoreInstances
+	-- Only solid geometry blocks sight: fog volumes, markers, decals-on-parts and other
+	-- non-collidable decor must not hide a survivor.
+	rp.RespectCanCollide = true
+	rp.IgnoreWater = true
 	local result = workspace:Raycast(origin, diff, rp)
 	return result == nil
 end
@@ -179,6 +185,7 @@ function AbilityManager.new(context: AbilityContext): AbilityManager
 		_mimicTransforming = false,
 		_ringBoostActive = {},
 		_ringDrainAccum = {},
+		_classicContact = nil,
 		_running = false,
 		_destroyed = false,
 	} :: AbilityFields, AbilityManager)
@@ -315,12 +322,17 @@ function AbilityManager._hitKillerControl(
 		kbMult *= 0.35
 	end
 
+	-- After a Super stun the Killer is stun-immune for a moment (ShowdownCombat sets
+	-- StunImmuneUntil). While immune, survivor stuns neither stun him nor end his Pursuit.
+	local immuneUntil = killer:GetAttribute("StunImmuneUntil")
+	local stunImmune = type(immuneUntil) == "number" and serverNow() < immuneUntil
+
 	-- Interrupt active Crimson Pursuit with mandatory 1.4s fatigue!
-	if self._pursuit ~= nil and stunSeconds > 0 then
+	if self._pursuit ~= nil and stunSeconds > 0 and not stunImmune then
 		self:_endPursuit(true, "Stunned")
 	end
 
-	if stunSeconds > 0 then
+	if stunSeconds > 0 and not stunImmune then
 		local finalStun = stunSeconds * stunMult
 		local existing = killer:GetAttribute("StunnedUntil")
 		local targetUntil = serverNow() + finalStun
@@ -744,6 +756,89 @@ function AbilityManager._stopRingBoost(self: AbilityManager, player: Player)
 	end
 end
 
+function AbilityManager._stopClassicContact(self: AbilityManager)
+	local conn = self._classicContact
+	if conn ~= nil then
+		conn:Disconnect()
+		self._classicContact = nil
+	end
+end
+
+--[[
+	Classic X contact hits. "Stomp": after a Spin Jump, landing on a survivor from above.
+	"Spin": running into a survivor during [Q] Crimson Spin. Either one counts as a normal
+	Killer hit (HealthSystem.ApplyHit keeps shields and hit recovery), then Classic X
+	bounces off: straight up after a stomp, backwards after a spin (which ends it).
+	One contact per activation; the watch ends at the deadline or when Classic X lands.
+]]
+function AbilityManager._watchClassicContact(self: AbilityManager, killer: Player, mode: "Stomp" | "Spin", seconds: number)
+	self:_stopClassicContact()
+	local cfg = GameConfigs.Passives.ClassicXContact
+	local endsAt = os.clock() + seconds
+	local leftGround = false
+	self._classicContact = RunService.Heartbeat:Connect(function()
+		if self._destroyed or not self._running or killer.Parent == nil or os.clock() > endsAt then
+			self:_stopClassicContact()
+			return
+		end
+		local kRoot = getRoot(killer)
+		if kRoot == nil then
+			self:_stopClassicContact()
+			return
+		end
+		local kVel = kRoot.AssemblyLinearVelocity
+		if mode == "Stomp" then
+			-- The stomp is over once Classic X is back on the ground.
+			local character = killer.Character
+			local humanoid = if character then character:FindFirstChildOfClass("Humanoid") else nil
+			local airborne = humanoid ~= nil and humanoid.FloorMaterial == Enum.Material.Air
+			if airborne then
+				leftGround = true
+			elseif leftGround then
+				self:_stopClassicContact()
+				return
+			end
+			if kVel.Y > -2 then
+				return -- only while coming down
+			end
+		end
+		for _, survivor in self._context.Survivors do
+			local state = survivor:GetAttribute("HealthState")
+			if (state ~= "Healthy" and state ~= "Injured") or self._context.IsSuper(survivor) then
+				continue
+			end
+			local sRoot = getRoot(survivor)
+			if sRoot == nil then
+				continue
+			end
+			local offset = kRoot.Position - sRoot.Position
+			local flat = horizontal(offset)
+			local hit = if mode == "Stomp"
+				then flat.Magnitude <= cfg.StompRadius and offset.Y >= cfg.StompMinAbove and offset.Y <= cfg.StompMaxAbove
+				else flat.Magnitude <= cfg.SpinRadius and math.abs(offset.Y) <= cfg.SpinMaxDY
+			if not hit then
+				continue
+			end
+			self:_stopClassicContact()
+			local away = if flat.Magnitude > 0.1 then flat.Unit else -horizontal(kRoot.CFrame.LookVector).Unit
+			local bounce = if mode == "Stomp"
+				then away * cfg.StompBounceBack + Vector3.new(0, cfg.StompBounceUp, 0)
+				else away * cfg.SpinBounceBack + Vector3.new(0, cfg.SpinBounceUp, 0)
+			if mode == "Spin" then
+				killer:SetAttribute("SpinDashUntil", nil)
+				killer:SetAttribute("SpeedBuffUntil", nil)
+			end
+			Remotes.Events.ApplyKnockback:FireClient(killer, bounce)
+			local result = self._context.Health:ApplyHit(survivor, killer)
+			if result ~= nil then
+				self:OnKillerHitLanded()
+			end
+			self:_broadcastVFX("RingHit", sRoot.Position, { UserId = killer.UserId, AbilityId = `ClassicX{mode}` })
+			return
+		end
+	end)
+end
+
 function AbilityManager.UsePassiveAction(self: AbilityManager, player: Player, action: string)
 	if not self._running or self._destroyed or not self._context.CanUseAbilities() then
 		return
@@ -788,6 +883,10 @@ function AbilityManager.UsePassiveAction(self: AbilityManager, player: Player, a
 			Color = spinColor,
 			Duration = cfg.SpinDurationSeconds,
 		})
+		if isKiller then
+			-- Classic X can stomp a survivor on the way down.
+			self:_watchClassicContact(player, "Stomp", GameConfigs.Passives.ClassicXContact.StompWindowSeconds)
+		end
 	elseif action == "RingBoostStart" then
 		-- Exclusive to ModernSpeedster Survivor with >= 10 Rings!
 		if isKiller or self._context.HeroOf[player] ~= "ModernSpeedster" then
@@ -802,7 +901,7 @@ function AbilityManager.UsePassiveAction(self: AbilityManager, player: Player, a
 		local cfg = GameConfigs.Passives.RingBoost
 		local currentRings = self._context.Health:GetRings(player)
 		if currentRings < cfg.MinRingsToStart then
-			self:_sendCooldown(player, "Passive_RingBoost", 0, "RingBoost", nil, "Need10Rings")
+			self:_sendCooldown(player, "Passive_RingBoost", 0, "RingBoost", nil, "NeedRings")
 			return
 		end
 		self._ringBoostActive[player] = true
@@ -843,8 +942,11 @@ function AbilityManager.UseHeroAbility(self: AbilityManager, player: Player, slo
 		end
 		if self._context.IsSuper(player) then
 			local fn = self._context.TriggerSuperOverdrive
-			if fn ~= nil and fn(player) then
-				self:_sendCooldown(player, "Hero_C", 18, "Awaken")
+			if fn ~= nil then
+				local used, cooldown = fn(player)
+				if used then
+					self:_sendCooldown(player, "Hero_C", cooldown, "Awaken")
+				end
 			end
 		end
 		return
@@ -1252,6 +1354,8 @@ function AbilityManager.UseKillerAbility(self: AbilityManager, player: Player, s
 		killer:SetAttribute("SpinDashUntil", serverNow() + dur)
 		self:_applySpeedBuff(killer, dur, spec.SpeedMultiplier or 1.52)
 		self:_broadcastVFX("CrimsonSpin", root.Position, { Color = Color3.fromRGB(238, 28, 48), Duration = dur, UserId = kUid, AbilityId = id })
+		-- Ramming a survivor mid-spin hits them and bounces Classic X back.
+		self:_watchClassicContact(killer, "Spin", dur)
 	elseif id == "StaticMirage" then
 		local dur = spec.DurationSeconds or 4.5
 		self:_spawnDecoy(root.CFrame, Color3.fromRGB(32, 92, 245), dur)
@@ -1350,10 +1454,12 @@ function AbilityManager._update(self: AbilityManager, dt: number)
 				if s.Character ~= nil then table.insert(ignoreList, s.Character) end
 			end
 			local chasing = false
+			local stalking = false
 			for _, surv in self._context.Survivors do
 				if self._context.Health:IsActive(surv) or self._context.IsSuper(surv) then
 					local sRoot = getRoot(surv)
 					if sRoot ~= nil and (sRoot.Position - kRoot.Position).Magnitude <= cfg.ChaseRange then
+						stalking = true
 						if hasLineOfSight(kRoot.Position + Vector3.new(0, 1.8, 0), sRoot.Position + Vector3.new(0, 1.5, 0), ignoreList) then
 							chasing = true
 							break
@@ -1363,6 +1469,8 @@ function AbilityManager._update(self: AbilityManager, dt: number)
 			end
 			if chasing then
 				self:_setBloodlust(self._bloodlust + cfg.ChaseGainPerSecond * dt)
+			elseif stalking then
+				self:_setBloodlust(self._bloodlust + cfg.StalkGainPerSecond * dt)
 			end
 		end
 	end
@@ -1461,6 +1569,7 @@ function AbilityManager.Destroy(self: AbilityManager)
 	end
 	self._destroyed = true
 	self._running = false
+	self:_stopClassicContact()
 	self:_endPursuit(false, "Destroy")
 	self:_setKillerStealth(false)
 	for _, snare in self._snares do

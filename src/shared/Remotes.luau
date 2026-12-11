@@ -82,6 +82,11 @@ local Remotes = {
 		OpenLobbyModal = event("OpenLobbyModal"), -- S->C (tab: "Play" | "Gacha" | "Wardrobe" | "Mastery" | "Quests")
 		QuestProgressUpdated = event("QuestProgressUpdated"), -- S->C (dailyQuests table)
 
+		-- Retention (RetentionManager) & purchases (PurchaseManager)
+		RewardToast = event("RewardToast"), -- S->C (kind: "Login" | "Tutorial" | "Purchase", info: {Title, Coins?, NormalSpins?, LuckySpins?, Streak?})
+		TutorialStep = event("TutorialStep"), -- C->S (step: number) the next tutorial step the player reached
+		SaveSettings = event("SaveSettings"), -- C->S (values: {[name]: number | boolean}) Settings menu, see SettingsSync
+
 		-- Ranked draft (30s ban & pick)
 		DraftStateChanged = event("DraftStateChanged"), -- S->C (draft state; Killer pick hidden from survivors)
 		DraftAction = event("DraftAction"), -- C->S (action: "Ban" | "Pick", id: string)
@@ -109,10 +114,10 @@ local Remotes = {
 		CocoonStateChanged = event("CocoonStateChanged"), -- S->C (userId, stage, endsAtServerTime)
 		CocoonBreak = event("CocoonBreak"), -- C->S (targetUserId: number, holding: boolean)
 		ApplyKnockback = event("ApplyKnockback"), -- S->C (velocity: Vector3) to the knocked-back player
-		AuraReveal = event("AuraReveal"), -- S->C (userId, seconds) survivors see the Killer's aura
+		AuraReveal = event("AuraReveal"), -- S->C (userId, seconds) highlight a player through walls (Killer aura for survivors; Chosen/Super aura for the Killer in the finale)
 
 		-- Final phase: Super form & duel
-		SuperAbility = event("SuperAbility"), -- C->S (ability: "HomingStrike" | "ChaosBurst" | "AuraDash")
+		SuperAbility = event("SuperAbility"), -- C->S (ability: "HomingStrike" | "SuperQ" | "AuraDash"; "SuperQ" = the form's [Q] move, "ChaosBurst" is accepted as an alias)
 		SuperRingsChanged = event("SuperRingsChanged"), -- S->C (rings, maxRings)
 		DuelStateChanged = event("DuelStateChanged"), -- S->C (killerHP, killerMaxHP)
 
@@ -144,6 +149,7 @@ local Remotes = {
 		GetProfile = func("GetProfile"), -- C->S () -> profile snapshot | nil
 		EquipStyle = func("EquipStyle"), -- C->S (slot: number, styleId: string) -> (ok, errorCode?)
 		SetActiveStyleSlot = func("SetActiveStyleSlot"), -- C->S (slot: number) -> (ok, errorCode?)
+		EquipKiller = func("EquipKiller"), -- C->S (killerId: string | "Random") -> (ok, errorCode?) killer for Casual
 
 		-- Gacha & Shop (GachaManager)
 		RequestSpin = func("RequestSpin"), -- C->S (lucky: boolean) -> spin result | (false, errorCode)

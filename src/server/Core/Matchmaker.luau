@@ -41,6 +41,8 @@ local GameConfigs = require(ReplicatedStorage.Shared.Configs.GameConfigs)
 local Remotes = require(ReplicatedStorage.Shared.Remotes)
 local Signal = require(ReplicatedStorage.Shared.Util.Signal)
 local PlayerDataManager = require(script.Parent.PlayerDataManager)
+local AdminAccess = require(script.Parent.Parent.Systems.AdminAccess)
+local Analytics = require(script.Parent.Parent.Systems.Analytics)
 
 type Role = GameConfigs.Role
 type MatchMode = GameConfigs.MatchMode
@@ -414,6 +416,9 @@ function Matchmaker.JoinQueue(player: Player, mode: MatchMode): (boolean, string
 	}
 	states[player] = "Queued"
 	sendStatus(player, { State = "Queued", Mode = mode, Role = role, Rank = rank, WaitSeconds = 0 })
+	Analytics.Onboarding(player, Analytics.OnboardingSteps.FirstQueue)
+	Analytics.FunnelStart(player, "Queue")
+	Analytics.FunnelStep(player, "Queue", 1, "Queued", Analytics.Fields(`Mode - {mode}`, `Role - {role}`))
 	return true, nil
 end
 
@@ -422,6 +427,7 @@ function Matchmaker.LeaveQueue(player: Player): boolean
 		return false
 	end
 	setIdle(player)
+	Analytics.FunnelEnd(player, "Queue")
 	return true
 end
 
@@ -526,6 +532,31 @@ local function allPresent(players: { Player }): boolean
 	return true
 end
 
+-- Saves and unlocks every profile right before a teleport (in parallel), so the
+-- destination server loads them at once instead of waiting for this server to let go.
+local function handOffProfiles(players: { Player })
+	local pending = #players
+	for _, player in players do
+		task.spawn(function()
+			PlayerDataManager.ReleaseForTeleport(player)
+			pending -= 1
+		end)
+	end
+	local deadline = os.clock() + MatchmakingConfig.ProfileHandOffTimeoutSeconds
+	while pending > 0 and os.clock() < deadline do
+		task.wait()
+	end
+end
+
+-- A teleport failed: make the profiles of the players still here live again.
+local function reclaimProfiles(players: { Player })
+	for _, player in players do
+		if player.Parent ~= nil then
+			task.spawn(PlayerDataManager.ReclaimAfterTeleport, player)
+		end
+	end
+end
+
 local function launchMatch(group: MatchGroup)
 	local info = createMatchInfo(group)
 	local players: { Player } = {}
@@ -533,6 +564,7 @@ local function launchMatch(group: MatchGroup)
 		table.insert(players, entry.Player)
 		states[entry.Player] = "MatchFound"
 		sendStatus(entry.Player, { State = "MatchFound", Mode = info.Mode, Role = entry.Role, MatchId = info.MatchId })
+		Analytics.FunnelStep(entry.Player, "Queue", 2, "MatchFound")
 	end
 
 	if localTestMode then
@@ -564,7 +596,10 @@ local function launchMatch(group: MatchGroup)
 	for _, player in players do
 		states[player] = "Teleporting"
 		sendStatus(player, { State = "Teleporting", Mode = info.Mode, MatchId = info.MatchId })
+		Analytics.FunnelStep(player, "Queue", 3, "Teleporting")
 	end
+
+	handOffProfiles(players)
 
 	local options = Instance.new("TeleportOptions")
 	options.ReservedServerAccessCode = reservation.AccessCode
@@ -572,8 +607,21 @@ local function launchMatch(group: MatchGroup)
 
 	local ok = teleportPlayers(GameConfigs.MATCH_PLACE_ID, players, options)
 	if not ok then
+		reclaimProfiles(players)
 		abortLaunch(group, "TeleportFailed", false)
+		return
 	end
+
+	-- Watchdog: a player still here long after a successful TeleportAsync never left.
+	task.delay(MatchmakingConfig.TeleportWatchdogSeconds, function()
+		for _, player in players do
+			if player.Parent ~= nil and states[player] == "Teleporting" then
+				warn(`[Matchmaker] {player.Name} did not leave after the match teleport; back to Idle`)
+				task.spawn(PlayerDataManager.ReclaimAfterTeleport, player)
+				setIdle(player, "TeleportFailed")
+			end
+		end
+	end)
 end
 
 local function sendQueuedStatuses(entries: { QueueEntry }, settings: MatchSettings, now: number)
@@ -721,24 +769,44 @@ local function validateParticipant(player: Player)
 	if info ~= nil and Matchmaker.GetRoleInMatch(info, player.UserId) ~= nil then
 		return
 	end
-	warn(`[Matchmaker] {player.Name} is not a participant of this match; returning to lobby`)
-	task.spawn(Matchmaker.ReturnToLobby, { player })
+	if info == nil and AdminAccess.IsAdmin(player) then
+		-- An admin opened the arena directly (no queued match): stay and use the admin panel.
+		Remotes.Events.Notify:FireClient(player, "AdminNoMatch")
+		return
+	end
+	local notice = if info == nil then "MatchDataMissing" else "NotInMatch"
+	warn(`[Matchmaker] {player.Name} has no place in this server ({notice}); returning to lobby`)
+	Remotes.Events.Notify:FireClient(player, notice)
+	task.spawn(Matchmaker.ReturnToLobby, { player }, notice)
 end
 
 local function startMatchServer()
 	Players.PlayerAdded:Connect(validateParticipant)
+
+	-- A failed return teleport: the profile is already saved, so a kick loses nothing.
+	TeleportService.TeleportInitFailed:Connect(function(instance: Instance, result: Enum.TeleportResult, message: string)
+		if instance:IsA("Player") and instance.Parent ~= nil then
+			local player = instance :: Player
+			warn(`[Matchmaker] return teleport of {player.Name} failed: {result.Name} {message}`)
+			player:Kick("The match is over. Please rejoin the lobby.")
+		end
+	end)
+
 	task.spawn(function()
 		currentMatch = fetchMatchInfo()
 		matchInfoResolved = true
-		for _, player in Players:GetPlayers() do
-			validateParticipant(player)
-		end
 		local info = currentMatch
 		if info ~= nil then
 			print(`[Matchmaker] match {info.MatchId} loaded ({info.Mode})`)
-			matchInfoLoaded:Fire(info)
 		else
-			warn("[Matchmaker] no valid match metadata for this server")
+			-- Usually the arena place was opened directly instead of through the lobby queue.
+			warn(`[Matchmaker] no match metadata for this server (private server id "{game.PrivateServerId}")`)
+		end
+		for _, player in Players:GetPlayers() do
+			task.spawn(validateParticipant, player)
+		end
+		if info ~= nil then
+			matchInfoLoaded:Fire(info)
 		end
 	end)
 end
@@ -764,9 +832,9 @@ end
 --[[
 	After the final: match server -> teleport to LOBBY_PLACE_ID (kicks with a message if
 	the teleport fails). Lobby / Studio test mode -> the players are already here: their
-	queue state goes back to Idle.
+	queue state goes back to Idle. notice: optional Notify key the lobby shows on arrival.
 ]]
-function Matchmaker.ReturnToLobby(players: { Player }): boolean
+function Matchmaker.ReturnToLobby(players: { Player }, notice: string?): boolean
 	local present: { Player } = {}
 	for _, player in players do
 		if player.Parent ~= nil then
@@ -791,9 +859,10 @@ function Matchmaker.ReturnToLobby(players: { Player }): boolean
 
 	local ok = false
 	if GameConfigs.LOBBY_PLACE_ID ~= 0 then
-		-- Display only: the lobby client skips the TV-room menu after a match.
+		handOffProfiles(present)
+		-- Display only: the lobby client skips the TV-room menu after a match and shows the notice.
 		local options = Instance.new("TeleportOptions")
-		options:SetTeleportData({ ReturnFromMatch = true })
+		options:SetTeleportData({ ReturnFromMatch = true, Notice = notice })
 		ok = teleportPlayers(GameConfigs.LOBBY_PLACE_ID, present, options)
 	else
 		warn("[Matchmaker] LOBBY_PLACE_ID is not set")
@@ -873,6 +942,7 @@ local function startLobby()
 	TeleportService.TeleportInitFailed:Connect(function(player: Instance, result: Enum.TeleportResult, message: string)
 		if player:IsA("Player") and states[player :: Player] == "Teleporting" then
 			warn(`[Matchmaker] teleport of {player.Name} failed: {result.Name} {message}`)
+			task.spawn(PlayerDataManager.ReclaimAfterTeleport, player :: Player)
 			setIdle(player :: Player, "TeleportFailed")
 		end
 	end)

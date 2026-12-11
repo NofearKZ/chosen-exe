@@ -15,11 +15,15 @@
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
 
 local GameConfigs = require(ReplicatedStorage.Shared.Configs.GameConfigs)
 local Remotes = require(ReplicatedStorage.Shared.Remotes)
 
 local PlayerDataManager = require(script.Parent.Parent.Core.PlayerDataManager)
+local Analytics = require(script.Parent.Analytics)
+local BadgeAwarder = require(script.Parent.BadgeAwarder)
+local PurchaseManager = require(script.Parent.PurchaseManager)
 
 type Rarity = GameConfigs.Rarity
 
@@ -127,6 +131,16 @@ function GachaManager.Spin(player: Player, lucky: boolean): (boolean, SpinResult
 		end
 	end
 
+	local spinCurrency = if lucky then "LuckySpins" else "NormalSpins"
+	Analytics.Wallet(player, { [spinCurrency] = -1 } :: any, "Gacha", rarity)
+	if refund > 0 then
+		Analytics.Wallet(player, { Coins = refund }, "Gameplay", "DuplicateRefund")
+	end
+	Analytics.Onboarding(player, Analytics.OnboardingSteps.FirstSpin)
+	if rarity == "Mythic" or rarity == "Hyper" then
+		BadgeAwarder.Award(player, "MythicPull")
+	end
+
 	local profile = PlayerDataManager.GetProfile(player)
 	local gacha = if profile then profile.Gacha else nil
 	return true,
@@ -150,12 +164,18 @@ function GachaManager.BuySpin(player: Player, lucky: boolean): (boolean, { [stri
 	if now - (lastSpinAt[player] or -math.huge) < GachaConfig.SpinCooldownSeconds then
 		return false, "TooFast"
 	end
+	if not PurchaseManager.IsSpinPurchaseAllowed(player) then
+		return false, "Restricted"
+	end
 	local cost = if lucky then GameConfigs.Economy.LuckySpinCostCoins else GameConfigs.Economy.NormalSpinCostCoins
 	if not PlayerDataManager.TrySpendCoins(player, cost) then
 		return false, "NotEnoughCoins"
 	end
 	lastSpinAt[player] = now
 	PlayerDataManager.AddSpins(player, 1, lucky)
+	local sku = if lucky then "LuckySpin" else "NormalSpin"
+	Analytics.Wallet(player, { Coins = -cost }, "Shop", sku)
+	Analytics.Wallet(player, { [if lucky then "LuckySpins" else "NormalSpins"] = 1 } :: any, "Shop", sku)
 	local profile = PlayerDataManager.GetProfile(player)
 	return true,
 		{
@@ -176,7 +196,7 @@ function GachaManager.Start()
 			return false, "BadRequest"
 		end
 		local ok, result = GachaManager.Spin(player, lucky)
-		if ok then
+		if ok and RunService:IsStudio() then
 			print(`[GachaManager] {player.Name} spun {(result :: SpinResult).StyleId}`)
 		end
 		return ok, result

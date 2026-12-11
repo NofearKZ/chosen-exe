@@ -318,6 +318,39 @@ local function bindHubPrompts()
 	end
 end
 
+--[[
+	Lobby only: copies every killer model into ReplicatedStorage.KillerPreviews so the
+	wardrobe can show the real killer in its 3D preview. The copies are anchored, carry
+	no scripts or animation controllers, and are never used for gameplay.
+]]
+function LobbyHubManager.PublishKillerPreviews()
+	local ServerStorage = game:GetService("ServerStorage")
+	local source = ServerStorage:FindFirstChild(GameConfigs.World.KillerMorphs)
+	if source == nil or ReplicatedStorage:FindFirstChild("KillerPreviews") ~= nil then
+		return
+	end
+	local folder = Instance.new("Folder")
+	folder.Name = "KillerPreviews"
+	for _, model in source:GetChildren() do
+		if not model:IsA("Model") then
+			continue
+		end
+		local copy = model:Clone()
+		for _, d in copy:GetDescendants() do
+			if d:IsA("BasePart") then
+				d.Anchored = true
+				d.CanCollide = false
+				d.CanQuery = false
+				d.CanTouch = false
+			elseif d:IsA("LuaSourceContainer") or d:IsA("AnimationController") or d:IsA("Humanoid") then
+				d:Destroy()
+			end
+		end
+		copy.Parent = folder
+	end
+	folder.Parent = ReplicatedStorage
+end
+
 function LobbyHubManager.Start()
 	if started then
 		return

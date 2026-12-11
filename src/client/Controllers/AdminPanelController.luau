@@ -19,6 +19,7 @@ local UserInputService = game:GetService("UserInputService")
 local GameConfigs = require(ReplicatedStorage.Shared.Configs.GameConfigs)
 local Remotes = require(ReplicatedStorage.Shared.Remotes)
 local UI = require(script.Parent.Parent.Util.UI)
+local CursorLock = require(script.Parent.Parent.Util.CursorLock)
 
 local AdminPanelController = {}
 
@@ -116,6 +117,7 @@ local function build()
 	})
 	UI.corner(panel, 8)
 	UI.stroke(panel, ACCENT, 1.6, 0.15)
+	CursorLock.Watch(panel)
 	local sizeLimit = Instance.new("UISizeConstraint")
 	sizeLimit.MaxSize = Vector2.new(PANEL_WIDTH, 620)
 	sizeLimit.Parent = panel

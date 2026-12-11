@@ -1,9 +1,10 @@
 --!strict
 --[[
 	ArenaCoverBuilder (server, Arena place only)
-	Populates strategic sightline blockers (rock ridge spires, ruined stone archway walls,
-	and tall fogwood pine groves) plus subtle ground-level drifting mist pockets across the
-	compacted Arena valley so players cannot see across the entire map at once.
+	Populates sightline blockers (climbable boulder clusters, ruined stone archway walls and
+	climbable stepped pines) plus ground-level mist pockets across the Arena valley, so
+	players cannot see across the whole map. Rocks and pines step up at most STEP_MAX studs,
+	so both roles can climb them; anything lower than a step has no collision.
 
 	- Strictly idempotent: skips if Workspace.ArenaSightlineBlockers already exists (e.g. baked in Edit).
 	- Automatically measures exact oriented bounding boxes around every ArenaVerticality BasePart
@@ -22,7 +23,7 @@ type BoxEx = { CF: CFrame, HalfX: number, HalfZ: number }
 
 local FOLDER_NAME = "ArenaSightlineBlockers"
 local SEED = 20110623
-local MAX_PLAYABLE_R = 320
+local MAX_PLAYABLE_R = GameConfigs.Match.ArenaPlayableRadius
 
 local started = false
 
@@ -60,6 +61,8 @@ local function collectExclusions(): ({ CircleEx }, { BoxEx })
 					local look = Vector3.new(cf.LookVector.X, 0, cf.LookVector.Z)
 					if look.Magnitude > 0.05 then
 						addCircle(cf.Position + look.Unit * addLookAhead, radius * 0.85)
+						-- Pads launch along the player's run, so keep both sides clear.
+						addCircle(cf.Position - look.Unit * addLookAhead, radius * 0.85)
 					end
 				end
 			end
@@ -68,7 +71,7 @@ local function collectExclusions(): ({ CircleEx }, { BoxEx })
 
 	scanFolder(GameConfigs.World.Altars, 14)
 	scanFolder(GameConfigs.World.Loops, 42)
-	scanFolder(GameConfigs.World.BoostPads, 11, 20)
+	scanFolder(GameConfigs.World.BoostPads, 14, 20)
 	scanFolder(GameConfigs.World.Springs, 11)
 	scanFolder(GameConfigs.World.Portals, 22)
 	scanFolder(GameConfigs.World.SurvivorSpawns, 12)
@@ -146,54 +149,87 @@ local function makePart(props: {
 	return p
 end
 
--- Archetype 1: Tall layered alpine rock monolith / ridge spur
-local function buildRockRidge(parent: Instance, idx: number, pos: Vector3, yaw: number, rng: Random)
+-- Archetype 1: boulder cluster. One tall boulder (blocks sightlines) with smaller step
+-- boulders around it; every step is at most STEP_MAX studs higher than the last, so both
+-- roles can climb it, and the top is a lookout.
+local STEP_MAX = 4.5 -- the Killer jumps 6, survivors 7.5
+local function buildRockCluster(parent: Instance, idx: number, pos: Vector3, yaw: number, rng: Random)
 	local model = Instance.new("Model")
 	model.Name = `SightRock_{idx}`
 	model.Parent = parent
 
-	local width = rng:NextNumber(26, 38)
-	local height = rng:NextNumber(32, 46)
-	local depth = rng:NextNumber(11, 16)
 	local baseCF = CFrame.new(pos) * CFrame.Angles(0, yaw, 0)
+	local rockColor = Color3.fromRGB(rng:NextInteger(58, 70), rng:NextInteger(60, 72), rng:NextInteger(70, 84))
+	local mossColor = Color3.fromRGB(rng:NextInteger(40, 52), rng:NextInteger(70, 86), rng:NextInteger(54, 66))
+	local steps = rng:NextInteger(2, 3)
+	local topHeight = STEP_MAX * (steps + 1) - rng:NextNumber(0, 1)
 
-	local rockColor = Color3.fromRGB(rng:NextInteger(64, 78), rng:NextInteger(68, 82), rng:NextInteger(74, 88))
-	local mossColor = Color3.fromRGB(rng:NextInteger(54, 72), rng:NextInteger(98, 122), rng:NextInteger(56, 70))
-
-	local core = makePart({
-		Name = "Core",
-		Size = Vector3.new(width, height, depth),
-		CFrame = baseCF * CFrame.new(0, height * 0.5 - 4, 0),
+	-- Main boulder: two crossed blocks give an eight-sided silhouette instead of a slab.
+	local mainW = rng:NextNumber(11, 14)
+	local mainD = rng:NextNumber(9, 12)
+	local main = makePart({
+		Name = "Boulder",
+		Size = Vector3.new(mainW, topHeight + 3, mainD),
+		CFrame = baseCF * CFrame.new(0, (topHeight + 3) * 0.5 - 3, 0),
 		Color = rockColor,
 		Material = Enum.Material.Rock,
 		Parent = model,
 	})
-	model.PrimaryPart = core
-
-	-- Mossy cap crest
+	model.PrimaryPart = main
 	makePart({
-		Name = "MossCap",
-		Size = Vector3.new(width * 0.92, 3.4, depth * 0.92),
-		CFrame = baseCF * CFrame.new(0, height - 3.6, 0),
+		Name = "BoulderCross",
+		Size = Vector3.new(mainW * 0.78, topHeight + 1.8, mainD * 0.78),
+		CFrame = baseCF * CFrame.new(0, (topHeight + 1.8) * 0.5 - 3, 0) * CFrame.Angles(0, math.rad(45), 0),
+		Color = rockColor:Lerp(Color3.fromRGB(44, 48, 56), 0.2),
+		Material = Enum.Material.Slate,
+		Parent = model,
+	})
+	makePart({
+		Name = "Moss",
+		Size = Vector3.new(mainW * 0.7, 0.6, mainD * 0.7),
+		CFrame = baseCF * CFrame.new(0, topHeight + 0.2, 0),
 		Color = mossColor,
 		Material = Enum.Material.Grass,
 		Parent = model,
 	})
 
-	-- Flanking buttress shoulders so the silhouette reads natural from every angle
-	for _, side in { -1, 1 } do
-		local bH = height * rng:NextNumber(0.58, 0.80)
-		local bW = width * rng:NextNumber(0.32, 0.45)
-		local bD = depth * rng:NextNumber(0.85, 1.15)
+	-- Step boulders spiral up one side of the main boulder.
+	local side = if rng:NextNumber() < 0.5 then -1 else 1
+	for i = 1, steps do
+		local h = STEP_MAX * i - rng:NextNumber(0, 0.6)
+		local w = rng:NextNumber(6.5, 8.5)
+		local d = rng:NextNumber(6.5, 8.5)
+		local angle = side * (math.rad(-40) + (i - 1) * math.rad(55))
+		local dist = mainW * 0.5 + w * 0.35
+		local offset = Vector3.new(math.sin(angle) * dist, 0, math.cos(angle) * dist)
 		makePart({
-			Name = if side < 0 then "ShoulderL" else "ShoulderR",
-			Size = Vector3.new(bW, bH, bD),
-			CFrame = baseCF * CFrame.new(side * (width * 0.46), bH * 0.5 - 4, rng:NextNumber(-2.5, 2.5))
-				* CFrame.Angles(0, rng:NextNumber(-0.22, 0.22), 0),
-			Color = rockColor:Lerp(Color3.fromRGB(52, 56, 62), 0.25),
-			Material = Enum.Material.Slate,
+			Name = `Step_{i}`,
+			Size = Vector3.new(w, h + 3, d),
+			CFrame = baseCF * CFrame.new(offset + Vector3.new(0, (h + 3) * 0.5 - 3, 0))
+				* CFrame.Angles(0, rng:NextNumber(0, math.pi), 0),
+			Color = rockColor:Lerp(Color3.fromRGB(80, 84, 92), rng:NextNumber(0.05, 0.25)),
+			Material = Enum.Material.Rock,
 			Parent = model,
 		})
+	end
+
+	-- Loose rubble at the foot (walk-over height, no collision).
+	for r = 1, 3 do
+		local a = rng:NextNumber(0, math.pi * 2)
+		local dist = mainW * 0.5 + rng:NextNumber(3, 7)
+		local size = rng:NextNumber(1.2, 2.2)
+		local pebble = makePart({
+			Name = `Rubble_{r}`,
+			Size = Vector3.new(size, size * 0.7, size),
+			CFrame = baseCF * CFrame.new(math.cos(a) * dist, size * 0.2, math.sin(a) * dist)
+				* CFrame.Angles(rng:NextNumber(0, 1), rng:NextNumber(0, 3), 0),
+			Color = rockColor,
+			Material = Enum.Material.Rock,
+			CanCollide = false,
+			Parent = model,
+		})
+		pebble.CanQuery = false
+		pebble.CanTouch = false
 	end
 end
 
@@ -269,52 +305,72 @@ local function buildRuinedWall(parent: Instance, idx: number, pos: Vector3, yaw:
 	end
 end
 
--- Archetype 3: Tall Fogwood Pine Cluster (open trunk runner clearance, wide canopy breaking elevated sightlines!)
+-- Archetype 3: stepped pine. Solid foliage tiers you can climb: each tier top is at most
+-- STEP_MAX above the one below, and the lowest tier starts on the ground, so nobody gets
+-- stuck under a canopy. Two crossed blocks per tier give an eight-sided low-poly look.
 local function buildPineGrove(parent: Instance, idx: number, pos: Vector3, rng: Random)
 	local model = Instance.new("Model")
 	model.Name = `SightGrove_{idx}`
 	model.Parent = parent
 
-	local count = rng:NextInteger(2, 3)
+	local count = rng:NextInteger(1, 2)
 	local firstTrunk: Part? = nil
 	for t = 1, count do
-		local ox = if t == 1 then 0 else rng:NextNumber(-9, 9)
-		local oz = if t == 1 then 0 else rng:NextNumber(-9, 9)
+		local ox = if t == 1 then 0 else rng:NextNumber(-13, 13)
+		local oz = if t == 1 then 0 else rng:NextNumber(-13, 13)
+		local tiers = rng:NextInteger(3, 4)
+		local baseW = rng:NextNumber(15, 18)
+		-- Tiers count up from the lowest ground around the tree, so the first step is never
+		-- taller than STEP_MAX on a slope (on the high side it is just lower).
 		local gy = terrainGroundY(pos.X + ox, pos.Z + oz) or pos.Y
-		local trunkH = rng:NextNumber(34, 48)
+		for k = 0, 7 do
+			local a = k / 8 * math.pi * 2
+			local r = baseW * 0.5 + 1.5
+			local around = terrainGroundY(pos.X + ox + math.cos(a) * r, pos.Z + oz + math.sin(a) * r)
+			if around ~= nil and around < gy then
+				gy = around
+			end
+		end
 		local tPos = Vector3.new(pos.X + ox, gy, pos.Z + oz)
+		local leafColor = Color3.fromRGB(rng:NextInteger(26, 36), rng:NextInteger(58, 74), rng:NextInteger(50, 62))
+		local topY = 0
 
-		local trunk = makePart({
-			Name = `Trunk_{t}`,
-			Size = Vector3.new(3.2, trunkH, 3.2),
-			CFrame = CFrame.new(tPos + Vector3.new(0, trunkH * 0.5 - 3, 0)),
-			Color = Color3.fromRGB(72, 54, 42),
-			Material = Enum.Material.Wood,
+		for tier = 1, tiers do
+			local tierTop = STEP_MAX * tier - rng:NextNumber(0, 0.4)
+			local bottom = if tier == 1 then -2 else tierTop - STEP_MAX - 1.5
+			local h = tierTop - bottom
+			local w = baseW * (1 - (tier - 1) * 0.22)
+			local spin = rng:NextNumber(0, math.pi)
+			for k = 0, 1 do
+				local part = makePart({
+					Name = `Canopy_{t}_{tier}_{k}`,
+					Size = Vector3.new(w, h, w),
+					CFrame = CFrame.new(tPos + Vector3.new(0, bottom + h * 0.5, 0)) * CFrame.Angles(0, spin + k * math.rad(45), 0),
+					Color = if k == 0 then leafColor else leafColor:Lerp(Color3.fromRGB(20, 40, 34), 0.25),
+					Material = Enum.Material.LeafyGrass,
+					Parent = model,
+				})
+				if tier == 1 and k == 0 and firstTrunk == nil then
+					firstTrunk = part
+					model.PrimaryPart = part
+				end
+			end
+			topY = tierTop
+		end
+
+		-- Trunk tip above the top tier (decoration, no collision so it never blocks a landing).
+		local tipH = rng:NextNumber(6, 9)
+		local tip = makePart({
+			Name = `Tip_{t}`,
+			Size = Vector3.new(2.6, tipH, 2.6),
+			CFrame = CFrame.new(tPos + Vector3.new(0, topY + tipH * 0.5, 0)) * CFrame.Angles(0, math.rad(45), 0),
+			Color = leafColor:Lerp(Color3.fromRGB(16, 34, 30), 0.35),
+			Material = Enum.Material.LeafyGrass,
+			CanCollide = false,
 			Parent = model,
 		})
-		if firstTrunk == nil then
-			firstTrunk = trunk
-			model.PrimaryPart = trunk
-		end
-
-		local leafColor = Color3.fromRGB(rng:NextInteger(28, 42), rng:NextInteger(66, 86), rng:NextInteger(42, 56))
-		for tier = 1, 3 do
-			local tierY = 12 + (tier - 1) * (trunkH * 0.25)
-			local tierW = (26 - tier * 4.5) * rng:NextNumber(0.92, 1.12)
-			local tierH = rng:NextNumber(10, 13)
-			local canopy = makePart({
-				Name = `Canopy_{t}_{tier}`,
-				Size = Vector3.new(tierW, tierH, tierW),
-				CFrame = CFrame.new(tPos + Vector3.new(0, tierY, 0)) * CFrame.Angles(0, rng:NextNumber(0, math.pi), 0),
-				Color = leafColor,
-				Material = Enum.Material.Grass,
-				CanCollide = false,
-				Parent = model,
-			})
-			canopy.CanQuery = false
-			canopy.CanTouch = false
-			canopy.CastShadow = false
-		end
+		tip.CanQuery = false
+		tip.CanTouch = false
 	end
 end
 
@@ -379,12 +435,12 @@ function ArenaCoverBuilder.Build(): Folder?
 	-- Breaks cross-map line of sight across every compass chord!
 	local candidates: { { Kind: string, R: number, Count: number, OwnR: number } } = {
 		{ Kind = "Ruin", R = 56, Count = 5, OwnR = 10 },
-		{ Kind = "Rock", R = 104, Count = 10, OwnR = 11 },
+		{ Kind = "Rock", R = 104, Count = 6, OwnR = 13 },
 		{ Kind = "Ruin", R = 160, Count = 8, OwnR = 10 },
-		{ Kind = "Rock", R = 216, Count = 10, OwnR = 11 },
-		{ Kind = "Grove", R = 82, Count = 12, OwnR = 8 },
-		{ Kind = "Grove", R = 186, Count = 15, OwnR = 8 },
-		{ Kind = "Grove", R = 258, Count = 15, OwnR = 8 },
+		{ Kind = "Rock", R = 216, Count = 6, OwnR = 13 },
+		{ Kind = "Grove", R = 82, Count = 10, OwnR = 11 },
+		{ Kind = "Grove", R = 186, Count = 13, OwnR = 11 },
+		{ Kind = "Grove", R = 258, Count = 14, OwnR = 11 },
 		{ Kind = "Mist", R = 125, Count = 10, OwnR = 6 },
 		{ Kind = "Mist", R = 230, Count = 10, OwnR = 6 },
 	}
@@ -406,7 +462,7 @@ function ArenaCoverBuilder.Build(): Folder?
 						local yaw = angle + math.pi * 0.5 + rng:NextNumber(-0.35, 0.35)
 						if ring.Kind == "Rock" then
 							rocks += 1
-							buildRockRidge(folder, rocks, pos, yaw, rng)
+							buildRockCluster(folder, rocks, pos, yaw, rng)
 							table.insert(circles, { X = x, Z = z, Radius = ring.OwnR + 10 })
 						elseif ring.Kind == "Ruin" then
 							ruins += 1

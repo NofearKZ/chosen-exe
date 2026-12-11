@@ -52,6 +52,7 @@ local COLORS = {
 	Metal = Color3.fromRGB(34, 32, 38),
 	Red = Color3.fromRGB(220, 30, 48),
 	RedNeon = Color3.fromRGB(255, 40, 60),
+	WarmLamp = Color3.fromRGB(255, 178, 132),
 	White = Color3.fromRGB(228, 228, 234),
 	Asphalt = Color3.fromRGB(26, 24, 30),
 	Gold = Color3.fromRGB(255, 196, 60),
@@ -265,7 +266,7 @@ local function buildGround(hub: Folder)
 			local mid = (pos + nextPos) / 2
 			if shapeAt(mid.X, mid.Z) < 0.86 then
 				local cf = CFrame.lookAt(at(mid.X, 0.03, mid.Z).Position, at(nextPos.X, 0.03, nextPos.Z).Position)
-				neon(cracks, Vector3.new(0.35, 0.08, step.Magnitude + 0.3), cf, COLORS.RedNeon, "Crack")
+				part(cracks, Vector3.new(0.35, 0.08, step.Magnitude + 0.3), cf, Color3.fromRGB(110, 22, 26), { Material = Enum.Material.CrackedLava, Collide = false, Shadow = false, Name = "Crack" })
 			end
 			pos = nextPos
 		end
@@ -276,7 +277,7 @@ local function buildGround(hub: Folder)
 	local palette = {
 		{ Color3.fromRGB(12, 10, 14), Enum.Material.Slate },
 		{ Color3.fromRGB(210, 24, 44), Enum.Material.Neon },
-		{ Color3.fromRGB(255, 0, 214), Enum.Material.Neon },
+		{ Color3.fromRGB(40, 34, 44), Enum.Material.Metal },
 		{ Color3.fromRGB(230, 230, 236), Enum.Material.SmoothPlastic },
 		{ Color3.fromRGB(20, 16, 22), Enum.Material.Basalt },
 	}
@@ -301,14 +302,16 @@ end
 -- Spawn plaza
 --------------------------------------------------------------------------------
 
-local function ring(parent: Instance, centre: CFrame, radius: number, width: number, segments: number, color: Color3, name: string)
+local function ring(parent: Instance, centre: CFrame, radius: number, width: number, segments: number, color: Color3, name: string): { Part }
+	local parts = {}
 	for i = 0, segments - 1 do
 		local a0 = (i / segments) * math.pi * 2
 		local a1 = ((i + 1) / segments) * math.pi * 2
 		local p0 = centre * Vector3.new(radius * math.cos(a0), 0, radius * math.sin(a0))
 		local p1 = centre * Vector3.new(radius * math.cos(a1), 0, radius * math.sin(a1))
-		neon(parent, Vector3.new(width, 0.1, (p1 - p0).Magnitude + width * 0.5), CFrame.lookAt((p0 + p1) / 2, p1), color, name)
+		table.insert(parts, neon(parent, Vector3.new(width, 0.1, (p1 - p0).Magnitude + width * 0.5), CFrame.lookAt((p0 + p1) / 2, p1), color, name))
 	end
+	return parts
 end
 
 local function lampPost(parent: Instance, cf: CFrame, color: Color3, height: number?)
@@ -324,17 +327,19 @@ local function buildPlaza(hub: Folder)
 	local centre = at(0, 0, 0)
 	part(plaza, Vector3.new(0.4, 22, 22), centre * CFrame.new(0, 0.2, 0) * CFrame.Angles(0, 0, math.rad(90)), Color3.fromRGB(30, 28, 34), { Material = Enum.Material.DiamondPlate, Shape = Enum.PartType.Cylinder, Name = "SpawnDisk" })
 	ring(plaza, centre * CFrame.new(0, 0.43, 0), 10.6, 0.6, 32, COLORS.RedNeon, "SpawnRing")
-	ring(plaza, centre * CFrame.new(0, 0.05, 0), 26, 0.5, 48, Color3.fromRGB(150, 20, 34), "PlazaRing")
+	for _, inlay in ring(plaza, centre * CFrame.new(0, 0.05, 0), 26, 0.5, 48, Color3.fromRGB(86, 30, 36), "PlazaRing") do
+		inlay.Material = Enum.Material.Metal
+	end
 	-- Spokes from the spawn ring to the plaza ring.
 	for i = 0, 7 do
 		local a = (i / 8) * math.pi * 2
 		local p0 = centre * Vector3.new(11.5 * math.cos(a), 0.05, 11.5 * math.sin(a))
 		local p1 = centre * Vector3.new(25.5 * math.cos(a), 0.05, 25.5 * math.sin(a))
-		neon(plaza, Vector3.new(0.3, 0.08, (p1 - p0).Magnitude), CFrame.lookAt((p0 + p1) / 2, p1), Color3.fromRGB(120, 16, 30), "Spoke")
+		part(plaza, Vector3.new(0.3, 0.08, (p1 - p0).Magnitude), CFrame.lookAt((p0 + p1) / 2, p1), Color3.fromRGB(70, 26, 32), { Material = Enum.Material.Metal, Collide = false, Shadow = false, Name = "Spoke" })
 	end
 	for i = 0, 7 do
 		local a = (i / 8) * math.pi * 2 + math.pi / 8
-		lampPost(plaza, at(30 * math.cos(a), 0, 30 * math.sin(a)), COLORS.RedNeon)
+		lampPost(plaza, at(30 * math.cos(a), 0, 30 * math.sin(a)), COLORS.WarmLamp)
 	end
 
 	local spawn = workspace:FindFirstChildOfClass("SpawnLocation")
@@ -725,7 +730,7 @@ local function buildTrack(hub: Folder)
 			part(road, Vector3.new(0.9, 0.7, len), cf * CFrame.new(side * (TRACK_WIDTH / 2 + 0.45), 0.05, 0), curb, { Name = "Curb", Collide = false })
 		end
 		if not nearWall((t0 + t1) / 2) and i % 2 == 0 then
-			neon(road, Vector3.new(0.4, 0.05, len * 0.45), cf * CFrame.new(0, 0.32, 0), Color3.fromRGB(120, 110, 120), "CentreLine")
+			part(road, Vector3.new(0.4, 0.05, len * 0.45), cf * CFrame.new(0, 0.32, 0), Color3.fromRGB(150, 144, 136), { Material = Enum.Material.SmoothPlastic, Collide = false, Shadow = false, Name = "CentreLine" })
 		end
 		if i % 6 == 3 then
 			local outward = Vector3.new(math.cos((t0 + t1) / 2) / TRACK_A, 0, math.sin((t0 + t1) / 2) / TRACK_B).Unit
@@ -785,7 +790,7 @@ local function buildTrack(hub: Folder)
 		end
 		local springCF = trackFrame(theta - math.rad(5), 0.5) * CFrame.Angles(math.rad(-32), 0, 0)
 		local spring = part(springsFolder, Vector3.new(5, 0.6, 5), springCF, Color3.fromRGB(255, 220, 40), { Material = Enum.Material.Neon, Collide = false, Name = `Spring_TT{index}`, Shadow = false })
-		spring:SetAttribute("LaunchSpeed", 128)
+		spring:SetAttribute("LaunchSpeed", GameConfigs.Movement.SpringLaunchSpeed)
 		-- Coil and base under the pad (decor only).
 		local baseCF = trackFrame(theta - math.rad(5), 0.3)
 		part(decor, Vector3.new(6, 0.5, 6), baseCF, Color3.fromRGB(200, 30, 44), { Name = "SpringBase", Collide = false })

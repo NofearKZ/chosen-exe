@@ -1,11 +1,18 @@
 --!strict
 --[[
-	WorldMoods: the arena's light presets.
+	WorldMoods: the light presets.
 
-	Day is the base look: a bright, saturated midday in which something is slightly off.
-	Corrupted is where the world slides to as the match goes on. GameManager publishes the
-	progress as the workspace attribute WorldCorruption (0..1); WorldMoodController blends the
-	two on the client. BloodFog is laid over either while that match event is active.
+	The arena is always NIGHT: a cool, moonlit night that stays readable (silhouettes and
+	ground visible, warm lights on altars, pads and springs as landmarks). The time of day
+	never changes during a match.
+
+	"Day for night": the engine blacks out any skybox after dusk, so the arena runs at a
+	morning ClockTime with a dim, cold sun drawn as the moon (NightSky.SunTextureId) over a
+	painted night skybox with its own stars. Brightness, ColorShiftTop and the ambients make
+	it read as moonlight. Tension rises only through NightTense: thicker haze, a
+	harsher grade and a faint red tint. GameManager publishes match progress as the workspace
+	attribute WorldCorruption (0..1, the finale jumps to 1); WorldMoodController blends Night
+	toward NightTense by it. BloodFog is laid over either while that match event is active.
 
 	Brightness and the Grade* values are the baseline only: AudioVFXController writes them,
 	adding lightning and the Terror Radius dread on top.
@@ -31,7 +38,9 @@ export type Mood = {
 	CloudCover: number,
 	CloudDensity: number,
 	CloudColor: Color3,
-	MoteColor: Color3, -- drifting motes around the camera: pollen by day, ash when corrupted
+	MoteColor: Color3, -- drifting motes around the camera: dust at night, ash when tense
+	Exposure: number, -- Lighting.ExposureCompensation (keeps the night readable on phones)
+	ColorShiftTop: Color3, -- Lighting.ColorShift_Top: the colour of the key light (moon / sun)
 }
 
 local WorldMoods = {}
@@ -52,51 +61,76 @@ WorldMoods.MaxProgressCorruption = 0.8
 -- Lightning and thunder only roll in once the world is this corrupted.
 WorldMoods.StormFromCorruption = 0.5
 
-WorldMoods.Day = {
-	ClockTime = 13.8,
-	Brightness = 2.15,
-	Ambient = Color3.fromRGB(64, 70, 82),
-	OutdoorAmbient = Color3.fromRGB(112, 126, 146),
-	GradeSaturation = 0.06,
-	GradeContrast = 0.12,
-	GradeTint = Color3.fromRGB(242, 246, 255),
-	AtmosphereDensity = 0.54,
-	AtmosphereOffset = 0.04,
-	AtmosphereHaze = 3.2,
-	AtmosphereGlare = 0.14,
-	AtmosphereColor = Color3.fromRGB(132, 148, 168),
-	AtmosphereDecay = Color3.fromRGB(64, 78, 102),
-	BloomIntensity = 0.35,
-	BloomThreshold = 1.5,
-	BloomSize = 24,
-	CloudCover = 0.65,
-	CloudDensity = 0.72,
-	CloudColor = Color3.fromRGB(228, 234, 244),
-	MoteColor = Color3.fromRGB(230, 238, 248),
+WorldMoods.Night = {
+	ClockTime = 9.2, -- the "sun" is the moon (see NightSky): high in the east, long soft shadows
+	Brightness = 1.1,
+	Ambient = Color3.fromRGB(56, 60, 74),
+	OutdoorAmbient = Color3.fromRGB(84, 92, 116),
+	GradeSaturation = -0.06,
+	GradeContrast = 0.14,
+	GradeTint = Color3.fromRGB(232, 238, 255),
+	AtmosphereDensity = 0.3,
+	AtmosphereOffset = 0.22,
+	AtmosphereHaze = 0.6,
+	AtmosphereGlare = 0,
+	AtmosphereColor = Color3.fromRGB(30, 36, 56),
+	AtmosphereDecay = Color3.fromRGB(16, 18, 34),
+	BloomIntensity = 0.55,
+	BloomThreshold = 1.3,
+	BloomSize = 22,
+	CloudCover = 0.45,
+	CloudDensity = 0.3,
+	CloudColor = Color3.fromRGB(40, 46, 64),
+	MoteColor = Color3.fromRGB(176, 196, 255),
+	Exposure = 0.15,
+	ColorShiftTop = Color3.fromRGB(150, 172, 230),
 } :: Mood
 
-WorldMoods.Corrupted = {
-	ClockTime = 16.5,
-	Brightness = 2.05,
-	Ambient = Color3.fromRGB(104, 72, 84),
-	OutdoorAmbient = Color3.fromRGB(152, 98, 110),
-	GradeSaturation = -0.14,
-	GradeContrast = 0.12,
-	GradeTint = Color3.fromRGB(255, 222, 224),
-	AtmosphereDensity = 0.56,
-	AtmosphereOffset = 0.06,
-	AtmosphereHaze = 3.2,
-	AtmosphereGlare = 0.34,
-	AtmosphereColor = Color3.fromRGB(176, 78, 90),
-	AtmosphereDecay = Color3.fromRGB(112, 52, 68),
-	BloomIntensity = 0.58,
-	BloomThreshold = 1.15,
-	BloomSize = 26,
-	CloudCover = 0.78,
-	CloudDensity = 0.82,
-	CloudColor = Color3.fromRGB(142, 60, 72),
-	MoteColor = Color3.fromRGB(218, 134, 142),
+-- Same night, later in the match: denser haze, harsher contrast, a red cast in the
+-- moonlight and the mist. Still readable: the ambients stay close to Night.
+WorldMoods.NightTense = {
+	ClockTime = 9.2,
+	Brightness = 1.0,
+	Ambient = Color3.fromRGB(62, 52, 62),
+	OutdoorAmbient = Color3.fromRGB(92, 78, 94),
+	GradeSaturation = -0.08,
+	GradeContrast = 0.2,
+	GradeTint = Color3.fromRGB(255, 222, 228),
+	AtmosphereDensity = 0.38,
+	AtmosphereOffset = 0.16,
+	AtmosphereHaze = 1.4,
+	AtmosphereGlare = 0,
+	AtmosphereColor = Color3.fromRGB(62, 28, 38),
+	AtmosphereDecay = Color3.fromRGB(30, 10, 18),
+	BloomIntensity = 0.65,
+	BloomThreshold = 1.2,
+	BloomSize = 24,
+	CloudCover = 0.6,
+	CloudDensity = 0.45,
+	CloudColor = Color3.fromRGB(70, 34, 44),
+	MoteColor = Color3.fromRGB(232, 128, 138),
+	Exposure = 0.1,
+	ColorShiftTop = Color3.fromRGB(196, 150, 170),
 } :: Mood
+
+-- The night sky of the arena: a painted night skybox (gradient, low cloud bands, stars,
+-- a faint crimson glow on the far horizon; tools: scratchpad skygen) and the moon drawn
+-- as the sun. Roblox's Lf face is the +X side, Rt the -X side.
+WorldMoods.NightSky = {
+	Skybox = {
+		Bk = "rbxassetid://77225691361602",
+		Dn = "rbxassetid://115375949961476",
+		Ft = "rbxassetid://97046376839150",
+		Lf = "rbxassetid://95778914619950",
+		Rt = "rbxassetid://75318415956699",
+		Up = "rbxassetid://74514753663267",
+	} :: { Bk: string, Dn: string, Ft: string, Lf: string, Rt: string, Up: string }?,
+	StarCount = 0, -- the skybox carries the stars (the engine shows none in daylight)
+	SunTextureId = "rbxasset://sky/moon.jpg",
+	SunAngularSize = 11,
+	MoonAngularSize = 14,
+	CelestialBodiesShown = true,
+}
 
 -- Main menu: a dark bedroom at night, lit by the CRT, a lamp and the moon through the window.
 WorldMoods.MenuRoom = {
@@ -120,31 +154,37 @@ WorldMoods.MenuRoom = {
 	CloudDensity = 0,
 	CloudColor = Color3.fromRGB(40, 40, 52),
 	MoteColor = Color3.fromRGB(190, 200, 230),
+	Exposure = 0,
+	ColorShiftTop = Color3.fromRGB(178, 186, 198),
 } :: Mood
 
 -- Lobby "Red Eclipse": a dark island under a blacked-out sun with a red corona.
 -- The lobby island builder sets workspace attribute LobbyMood = "Eclipse".
+-- Neutral, dark base (the eclipse dims the day to a star-lit dusk); red is only the
+-- accent: the corona, the low key light, the far haze and the island's own lamps.
 WorldMoods.Eclipse = {
 	ClockTime = 16.4,
-	Brightness = 2.6,
-	Ambient = Color3.fromRGB(110, 78, 88),
-	OutdoorAmbient = Color3.fromRGB(165, 100, 104),
-	GradeSaturation = -0.1,
-	GradeContrast = 0.2,
-	GradeTint = Color3.fromRGB(255, 212, 212),
-	AtmosphereDensity = 0.30,
-	AtmosphereOffset = 0.08,
-	AtmosphereHaze = 1.35,
-	AtmosphereGlare = 0.4,
-	AtmosphereColor = Color3.fromRGB(170, 46, 46),
-	AtmosphereDecay = Color3.fromRGB(70, 14, 24),
-	BloomIntensity = 0.8,
-	BloomThreshold = 1.0,
-	BloomSize = 28,
+	Brightness = 1.6,
+	Ambient = Color3.fromRGB(66, 62, 72),
+	OutdoorAmbient = Color3.fromRGB(104, 98, 112),
+	GradeSaturation = -0.12,
+	GradeContrast = 0.18,
+	GradeTint = Color3.fromRGB(246, 236, 238),
+	AtmosphereDensity = 0.28,
+	AtmosphereOffset = 0.12,
+	AtmosphereHaze = 0.9,
+	AtmosphereGlare = 0.25,
+	AtmosphereColor = Color3.fromRGB(72, 40, 48),
+	AtmosphereDecay = Color3.fromRGB(34, 16, 24),
+	BloomIntensity = 0.6,
+	BloomThreshold = 1.15,
+	BloomSize = 24,
 	CloudCover = 0,
 	CloudDensity = 0,
 	CloudColor = Color3.fromRGB(60, 16, 20),
-	MoteColor = Color3.fromRGB(210, 70, 60),
+	MoteColor = Color3.fromRGB(200, 90, 84),
+	Exposure = 0.1,
+	ColorShiftTop = Color3.fromRGB(255, 168, 150),
 } :: Mood
 
 WorldMoods.SceneAttribute = "LobbyMood"

@@ -16,9 +16,12 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 
 local Remotes = require(ReplicatedStorage.Shared.Remotes)
+local GameConfigs = require(ReplicatedStorage.Shared.Configs.GameConfigs)
 local UI = require(script.Parent.Parent.Util.UI)
 local MovementController = require(script.Parent.MovementController)
 local SettingsController = require(script.Parent.SettingsController)
+local ShiftLockController = require(script.Parent.ShiftLockController)
+local TransformCutscene = require(script.Parent.TransformCutscene)
 
 local player = Players.LocalPlayer
 
@@ -33,6 +36,15 @@ local BOOST_FOV = 93
 local LOOP_FOV = 92
 local TERROR_FOV_TIGHTEN = 5.0 -- narrows to ~65° when creeping near the Killer
 
+-- Film grain: a faint moving noise layer over the whole screen. Damage thickens it for
+-- a split second (GRAIN_BOOST_DECAY per second back to the base).
+local GRAIN_BASE_TRANSPARENCY = 0.955
+local GRAIN_HIT_TRANSPARENCY = 0.72
+local GRAIN_REDUCED_HIT_TRANSPARENCY = 0.88 -- Reduce Glitch Flashes setting
+local GRAIN_BOOST_DECAY = 3.2
+local GRAIN_FPS = 24 -- the noise jumps like film frames, not every render frame
+local GRAIN_TILE = 256
+
 local TRAUMA_DECAY = 1.35
 local MAX_SHAKE_OFFSET = 1.15 -- studs at trauma = 1
 local MAX_SHAKE_ROLL_DEG = 3.2 -- degrees at trauma = 1
@@ -46,6 +58,9 @@ local trauma = 0
 local terrorLevel = 0
 local damageFlash: ImageLabel? = nil
 local flashAlpha = 0
+local filmGrain: ImageLabel? = nil
+local grainBoost = 0 -- 0..1, kicked by damage, decays in a fraction of a second
+local grainNextShift = 0
 
 -- Smooth dynamic camera state
 local smoothedBankRoll = 0
@@ -99,6 +114,30 @@ local function triggerDamageFlash(intensity: number?)
 		flashAlpha = math.max(flashAlpha, 0.22 * mult)
 	else
 		flashAlpha = math.max(flashAlpha, 0.62 * mult)
+	end
+	grainBoost = math.max(grainBoost, math.clamp(mult, 0.5, 1))
+end
+
+-- Moves the grain tile to a new random offset at GRAIN_FPS and fades the damage boost.
+local function updateFilmGrain(dt: number)
+	local grain = filmGrain
+	if grain == nil then
+		return
+	end
+	if player:GetAttribute("InMainMenu") == true then
+		grain.Visible = false
+		return
+	end
+	grain.Visible = true
+	grainBoost = math.max(0, grainBoost - dt * GRAIN_BOOST_DECAY)
+	local hitTransparency = if SettingsController.GetBool("ReduceGlitch", false)
+		then GRAIN_REDUCED_HIT_TRANSPARENCY
+		else GRAIN_HIT_TRANSPARENCY
+	local boost = grainBoost * grainBoost * (3 - 2 * grainBoost) -- smoothstep: holds, then drops off
+	grain.ImageTransparency = GRAIN_BASE_TRANSPARENCY + (hitTransparency - GRAIN_BASE_TRANSPARENCY) * boost
+	if elapsed >= grainNextShift then
+		grainNextShift = elapsed + 1 / GRAIN_FPS
+		grain.Position = UDim2.fromOffset(-math.random(0, GRAIN_TILE), -math.random(0, GRAIN_TILE))
 	end
 end
 
@@ -167,6 +206,20 @@ function CameraFeelController.Start()
 		Active = false,
 		Parent = gui,
 	})
+	-- Oversized by one tile so the random offset never shows an edge.
+	filmGrain = UI.apply(Instance.new("ImageLabel"), {
+		Name = "FilmGrain",
+		Size = UDim2.new(1, GRAIN_TILE * 2, 1, GRAIN_TILE * 2),
+		BackgroundTransparency = 1,
+		Image = GameConfigs.Images.Static,
+		ImageColor3 = Color3.fromRGB(255, 255, 255),
+		ImageTransparency = GRAIN_BASE_TRANSPARENCY,
+		ScaleType = Enum.ScaleType.Tile,
+		TileSize = UDim2.fromOffset(GRAIN_TILE, GRAIN_TILE),
+		Active = false,
+		ZIndex = 0,
+		Parent = gui,
+	})
 
 	-- Physics & traversal feel hooks from MovementController
 	MovementController.OnMovementEvent(function(eventName, data)
@@ -201,6 +254,14 @@ function CameraFeelController.Start()
 		if effectType == "SuperTransformStart" then
 			local distStart = distanceToLocal(position)
 			local isMe = type(extra) == "table" and (extra :: { [string]: any }).UserId == player.UserId
+			-- Heroes with a cutscene (Overdrive) get the scripted camera instead of the shake.
+			if isMe and type(extra) == "table" then
+				local info = extra :: { [string]: any }
+				if info.Cutscene == true and type(info.HeroId) == "string" and type(info.Duration) == "number" then
+					TransformCutscene.Play(info.HeroId, info.Duration)
+					return
+				end
+			end
 			if isMe or distStart <= 75 then
 				local dur = if type(extra) == "table" and type((extra :: { [string]: any }).Duration) == "number"
 					then (extra :: { [string]: any }).Duration
@@ -259,6 +320,8 @@ function CameraFeelController.Start()
 	RunService:BindToRenderStep(RENDER_STEP_NAME, Enum.RenderPriority.Camera.Value + 1, function(dt: number)
 		local safeDt = math.clamp(dt, 0, 0.1)
 		elapsed += safeDt
+
+		updateFilmGrain(safeDt)
 
 		-- 1. Soft radial damage flash decay
 		local flash = damageFlash
@@ -356,7 +419,12 @@ function CameraFeelController.Start()
 
 		-- Predatory Killer vantage (+0.6 Y) & gentle 360° loop lift (+1.15 Y)
 		local isKiller = player:GetAttribute("InMatch") == true and player:GetAttribute("MatchRole") == "Killer"
-		local targetRoleY = if isLooping then 1.15 elseif isKiller then 0.60 else 0
+		-- Tall killer models lift the camera with them (KillerSizing).
+		local morphScale = char:GetAttribute("MorphScale")
+		local sizeLift = if type(morphScale) == "number" and morphScale > 1
+			then (morphScale - 1) * GameConfigs.KillerSizing.SurvivorHeight * GameConfigs.KillerSizing.CameraLiftPerScale
+			else 0
+		local targetRoleY = if isLooping then 1.15 elseif isKiller then 0.60 + sizeLift else sizeLift
 		roleOffsetY += (targetRoleY - roleOffsetY) * expAlpha(6, safeDt)
 
 		-- Subtle Injured breathing offset when alive & not boosting/looping
@@ -392,7 +460,8 @@ function CameraFeelController.Start()
 			dreadX = math.sin(elapsed * 16.5) * 0.055 * dread * effectiveShakeScale()
 		end
 
-		local desiredOffset = Vector3.new(shakeX + dreadX, roleOffsetY + landingDipY + breathY + shakeY, 0)
+		-- + the match shift lock's right-shoulder offset.
+		local desiredOffset = Vector3.new(shakeX + dreadX + ShiftLockController.GetShoulderOffset(), roleOffsetY + landingDipY + breathY + shakeY, 0)
 		if desiredOffset.Magnitude > 0.0005 then
 			hum.CameraOffset = desiredOffset
 		elseif hum.CameraOffset.Magnitude > 0.0005 then

@@ -51,7 +51,6 @@ local currentCharacter: Model? = nil
 local tracks: { [string]: AnimationTrack } = {}
 local wasVaulting = false
 local vaultStartedAt = 0
-local VAULT_DURATION = 0.42
 
 type RigJoint = Motor6D | AnimationConstraint | Bone
 type JointMap = { [string]: RigJoint }
@@ -118,6 +117,13 @@ local fallStartedAt = 0
 local fallDuration = 0.45
 local fallIsKnockdown = false
 
+-- Local swing prediction: the swing starts on the click frame (InteractionController's
+-- last attack time) instead of on the server echo, which arrives after the hit.
+local seenAttackAt = 0
+local SWING_PREDICT_WINDOW = 0.25 -- a click older than this is not predicted
+local SWING_ECHO_DEDUPE = 0.6 -- an echo this soon after a predicted swing is the same swing
+local REMOTE_SWING_SKIP = 0.2 -- remote swings skip this share of the windup (the hit already landed)
+
 -- Per-player procedural skill cast, remote KillerSwing/AltarKick, & Super spin state (visible on ALL players!)
 type TimedAnim = {
 	Style: string,
@@ -131,6 +137,11 @@ local superCurlAngle: { [Player]: number } = {}
 local remoteRunPhase: { [Player]: number } = {}
 local remotePrevPos: { [Player]: Vector3 } = {}
 local remoteSmoothSpeed: { [Player]: number } = {}
+-- Remote Downed blend: crawl weight, last seen HealthState and knockdown start time.
+local remoteCrawlW: { [Player]: number } = {}
+local remotePrevState: { [Player]: string? } = {}
+local remoteFallAt: { [Player]: number } = {}
+local REMOTE_FALL_SECONDS = 0.55
 
 -- Smooth local procedural blend weights
 local superFlightWeight = 0
@@ -307,7 +318,7 @@ local function getJointEntry(character: Model): JointEntry
 
 	local cached = jointCache[character]
 	if cached ~= nil and cached.Stamp == stamp then
-		local rootM = cached.Joints.Root
+		local rootM = cached.Joints.Root or cached.Joints.RootJoint or cached.Joints.Waist
 		-- Never stay locked onto hidden R15 Motor6Ds if SkinnedMorph bones are still replicating!
 		local bonesReady = (not expectsSkinned) or (cached.HasBones and #cached.Bones >= 10)
 		if bonesReady and rootM ~= nil and rootM.Parent ~= nil then
@@ -331,17 +342,8 @@ local function getJointEntry(character: Model): JointEntry
 			end
 		end
 	end
-	if #bones == 0 then
-		for _, desc in character:GetDescendants() do
-			if desc:IsA("Bone") then
-				table.insert(bones, desc)
-				local alias = SKINNED_BONE_ALIAS[desc.Name]
-				if alias ~= nil then
-					map[alias] = desc
-				end
-			end
-		end
-	end
+	-- Bones come only from SkinnedMorph: plain avatars can carry face bones (dynamic heads),
+	-- which must not turn the whole body into a "skinned" rig.
 	if #bones > 0 then
 		calibrateSkinnedBones(character, skinnedMorph, map, bones)
 	else
@@ -424,18 +426,28 @@ local function resolveAnimationIds()
 	end
 end
 
+-- Locomotion loops sit at Movement so one-shots (vault, kick, fall) override them.
+local TRACK_PRIORITY: { [string]: Enum.AnimationPriority } = {
+	InjuredRun = Enum.AnimationPriority.Movement,
+	DownedCrawl = Enum.AnimationPriority.Movement,
+	SuperHover = Enum.AnimationPriority.Movement,
+	AltarCharge = Enum.AnimationPriority.Action,
+	Vault = Enum.AnimationPriority.Action,
+	AltarKick = Enum.AnimationPriority.Action,
+}
+
 local function loadTracksForCharacter(character: Model)
 	table.clear(tracks)
 	currentCharacter = character
 
 	local humanoid = character:WaitForChild("Humanoid", 5)
-	if humanoid == nil or not humanoid:IsA("Humanoid") then
+	if currentCharacter ~= character or humanoid == nil or not humanoid:IsA("Humanoid") then
 		return
 	end
-	local animator = humanoid:FindFirstChildOfClass("Animator")
-	if animator == nil then
-		animator = Instance.new("Animator")
-		animator.Parent = humanoid
+	-- Use the server-made Animator (a client-made one would not replicate its tracks).
+	local animator = humanoid:FindFirstChildOfClass("Animator") or humanoid:WaitForChild("Animator", 5)
+	if currentCharacter ~= character or animator == nil or not animator:IsA("Animator") then
+		return
 	end
 
 	local legacySet = {
@@ -455,6 +467,10 @@ local function loadTracksForCharacter(character: Model)
 				return (animator :: Animator):LoadAnimation(anim)
 			end)
 			if ok and track ~= nil then
+				local priority = TRACK_PRIORITY[name]
+				if priority ~= nil then
+					track.Priority = priority
+				end
 				tracks[name] = track
 			end
 			anim:Destroy()
@@ -513,21 +529,10 @@ end
 -- Procedural R15 Pose Compositors (works identically on Bone & Motor6D!)
 --------------------------------------------------------------------------------
 
-local function stopCompetingTracks(character: Model)
-	local hum = character:FindFirstChildOfClass("Humanoid")
-	local anim = if hum then hum:FindFirstChildOfClass("Animator") else nil
-	if anim ~= nil then
-		for _, tr in anim:GetPlayingAnimationTracks() do
-			if tr.IsPlaying then
-				tr:Stop(0)
-			end
-		end
-	end
-end
-
 -- Super Transformation: SuperCurl (accelerating 360° spinball) & SuperReveal (heroic wide burst)
 local function applySuperTransformPose(target: Player, character: Model, phase: string, t: number, dt: number)
-	stopCompetingTracks(character)
+	-- Every write below uses weight 1, so Animate's tracks need no stopping (stopping them
+	-- left the Chosen frozen when the transform aborted).
 	local joints = getJoints(character)
 	if phase == "Curl" then
 		local startedAt = superCurlStart[target]
@@ -573,6 +578,29 @@ end
 
 -- Heroic Super Flight posture (customized slightly for Silver palms-forward vs Sonic jet-arms!)
 local function applySuperFlightPose(joints: JointMap, archetype: string, t: number, vY: number, hSpeed: number, weight: number)
+	if archetype == "Overdrive" then
+		-- Rocket flight on the back thrusters: climbing stands the robot upright like a
+		-- launch, cruising tips it flat into the thrust; arms pinned back as fins, legs
+		-- straight together as the nozzle line, constant engine shudder.
+		local climb = math.clamp(vY / 30, -1, 1)
+		local speedNorm = math.clamp(hSpeed / 60, 0, 1)
+		local shudder = math.sin(t * 43) * 0.016 + math.sin(t * 29) * 0.01
+		local pitch = -0.35 - speedNorm * 0.75 + math.max(climb, 0) * 0.40 - math.max(-climb, 0) * 0.15
+		local bank = math.sin(t * 1.7) * 0.06
+		blendJoint(joints, "Root", CFrame.new(0, 0.30 + shudder, 0) * CFrame.Angles(pitch + shudder, 0, bank), weight)
+		blendJoint(joints, "Waist", CFrame.Angles(0.04, 0, -bank * 0.5), weight)
+		blendJoint(joints, "Neck", CFrame.Angles(-pitch * 0.75, 0, 0), weight)
+		local fin = -0.55 - speedNorm * 0.55 - math.max(climb, 0) * 0.25
+		blendJoint(joints, "LeftShoulder", CFrame.Angles(fin, 0, -0.16), weight)
+		blendJoint(joints, "LeftElbow", CFrame.Angles(0.06, 0, 0), weight)
+		blendJoint(joints, "RightShoulder", CFrame.Angles(fin, 0, 0.16), weight)
+		blendJoint(joints, "RightElbow", CFrame.Angles(0.06, 0, 0), weight)
+		blendJoint(joints, "LeftHip", CFrame.Angles(-0.10 - speedNorm * 0.25 + shudder, 0, 0.03), weight)
+		blendJoint(joints, "LeftKnee", CFrame.Angles(-0.05, 0, 0), weight)
+		blendJoint(joints, "RightHip", CFrame.Angles(-0.14 - speedNorm * 0.25 - shudder, 0, -0.03), weight)
+		blendJoint(joints, "RightKnee", CFrame.Angles(-0.04, 0, 0), weight)
+		return
+	end
 	local climbTilt = math.clamp(vY / 38, -0.28, 0.35)
 	local fwdTilt = -0.32 - math.clamp(hSpeed / 70, 0, 0.42) + climbTilt
 	local sway = math.sin(t * 4.2) * 0.06
@@ -601,6 +629,469 @@ local function applySuperFlightPose(joints: JointMap, archetype: string, t: numb
 	blendJoint(joints, "LeftKnee", CFrame.Angles(-0.92, 0, 0), weight)
 	blendJoint(joints, "RightHip", CFrame.Angles(-0.18, 0, 0.12), weight)
 	blendJoint(joints, "RightKnee", CFrame.Angles(-0.24, 0, 0), weight)
+end
+
+-- One dedicated cast pose per skill (survivor kits, killer kits, Super moves and
+-- Overdrive's copies). `a` runs 0..1 over the cast; `env` is the shared fade in/out.
+-- Rig conventions: Root/Waist -X leans forward, Shoulder +X raises the arm forward/up,
+-- Shoulder Z -/+ spreads the Left/Right arm out, Hip +X lifts the thigh, Knee -X bends.
+local function windup(a: number, split: number): number
+	if a < split then
+		return easeOutCubic(a / split)
+	end
+	return math.max(0, 1 - (a - split) / math.max(0.05, (1 - split) * 0.45))
+end
+local function release(a: number, split: number): number
+	if a < split then
+		return 0
+	end
+	return math.sin(((a - split) / (1 - split)) * math.pi)
+end
+local function noise(seed: number): number
+	return (math.sin(seed * 12.9898) * 43758.5453) % 2 - 1
+end
+
+local function applyExtraCastPose(joints: JointMap, style: string, a: number, env: number)
+	local B = blendJoint
+	local A = CFrame.Angles
+	if style == "AdrenalineRush" then
+		-- Double-biceps flex, then a hard sprint lean with pumping arms.
+		local flex = windup(a, 0.42)
+		local go = release(a, 0.42)
+		local pump = math.sin(a * math.pi * 6) * go
+		B(joints, "Root", CFrame.new(0, 0.10 * flex, 0) * A(-0.38 * go, 0, 0), 0.94 * env)
+		B(joints, "Waist", A(0.30 * flex - 0.20 * go, 0, 0), 0.94 * env)
+		B(joints, "Neck", A(0.36 * flex + 0.25 * go, 0, 0), 0.90 * env)
+		B(joints, "LeftShoulder", A(0.25 * flex + 0.9 * pump, 0, -1.25 * flex), 0.96 * env)
+		B(joints, "LeftElbow", A(1.9 * flex + 1.2 * go, 0, 0), 0.94 * env)
+		B(joints, "RightShoulder", A(0.25 * flex - 0.9 * pump, 0, 1.25 * flex), 0.96 * env)
+		B(joints, "RightElbow", A(1.9 * flex + 1.2 * go, 0, 0), 0.94 * env)
+	elseif style == "QuickStep" then
+		-- Sharp side hop: the body tilts into the step, one leg kicks out.
+		B(joints, "Root", CFrame.new(0.45 * env, 0.25 * env, 0) * A(-0.12 * env, 0, -0.38 * env), 0.94 * env)
+		B(joints, "Waist", A(0, 0.22 * env, 0.18 * env), 0.90 * env)
+		B(joints, "LeftHip", A(0.20 * env, 0, -0.62 * env), 0.92 * env)
+		B(joints, "LeftKnee", A(-0.20 * env, 0, 0), 0.90 * env)
+		B(joints, "RightHip", A(0.45 * env, 0, 0.10 * env), 0.92 * env)
+		B(joints, "RightKnee", A(-0.95 * env, 0, 0), 0.90 * env)
+		B(joints, "LeftShoulder", A(0.40 * env, 0, -0.95 * env), 0.92 * env)
+		B(joints, "RightShoulder", A(-0.55 * env, 0, 0.55 * env), 0.92 * env)
+	elseif style == "RingMagnet" then
+		-- Palms out, then a pulling clench toward the chest.
+		local reach = windup(a, 0.35)
+		local pull = release(a, 0.35)
+		B(joints, "Waist", A(-0.10 * reach + 0.24 * pull, 0, 0), 0.92 * env)
+		B(joints, "Neck", A(0.10 * pull, 0, 0), 0.86 * env)
+		B(joints, "LeftShoulder", A(1.55 * reach + 0.95 * pull, 0, -0.25 * reach + 0.15 * pull), 0.96 * env)
+		B(joints, "LeftElbow", A(0.15 * reach + 1.65 * pull, 0, 0), 0.94 * env)
+		B(joints, "RightShoulder", A(1.55 * reach + 0.95 * pull, 0, 0.25 * reach - 0.15 * pull), 0.96 * env)
+		B(joints, "RightElbow", A(0.15 * reach + 1.65 * pull, 0, 0), 0.94 * env)
+	elseif style == "Overclock" then
+		-- Thruster ignition: crouch and brace while the back engines spool up (shaking
+		-- harder and harder), then the burst throws the body forward, arms flung back.
+		local spool = windup(a, 0.38)
+		local burst = release(a, 0.38)
+		local shake = math.sin(a * math.pi * 46) * (0.02 + spool * 0.05)
+		B(joints, "Root", CFrame.new(shake, -0.34 * spool + 0.20 * burst, 0) * A((-0.18 * spool - 0.62 * burst) * env, 0, shake), 0.95 * env)
+		B(joints, "Waist", A((-0.22 * spool + 0.08 * burst) * env, 0, 0), 0.92 * env)
+		B(joints, "Neck", A((0.30 * spool + 0.55 * burst) * env, 0, 0), 0.90 * env)
+		local arms = -0.45 * spool - 1.15 * burst
+		B(joints, "LeftShoulder", A(arms, 0, -0.30 - 0.10 * burst), 0.96 * env)
+		B(joints, "LeftElbow", A(0.55 * spool + 0.10 * burst, 0, 0), 0.94 * env)
+		B(joints, "RightShoulder", A(arms, 0, 0.30 + 0.10 * burst), 0.96 * env)
+		B(joints, "RightElbow", A(0.55 * spool + 0.10 * burst, 0, 0), 0.94 * env)
+		B(joints, "LeftHip", A((0.70 * spool - 0.30 * burst) * env, 0, 0), 0.90 * env)
+		B(joints, "LeftKnee", A((-1.00 * spool - 0.15 * burst) * env, 0, 0), 0.90 * env)
+		B(joints, "RightHip", A((0.55 * spool - 0.45 * burst) * env, 0, 0), 0.90 * env)
+		B(joints, "RightKnee", A((-0.90 * spool - 0.10 * burst) * env, 0, 0), 0.90 * env)
+	elseif style == "GuardUp" then
+		-- Boxer's guard: fists up by the face, chin tucked, knees soft.
+		B(joints, "Root", CFrame.new(0, -0.18 * env, 0) * A(-0.12 * env, 0.25 * env, 0), 0.94 * env)
+		B(joints, "Waist", A(-0.18 * env, -0.20 * env, 0), 0.92 * env)
+		B(joints, "Neck", A(-0.14 * env, 0, 0), 0.88 * env)
+		B(joints, "LeftShoulder", A(1.25 * env, 0, 0.30 * env), 0.96 * env)
+		B(joints, "LeftElbow", A(2.05 * env, 0, 0), 0.95 * env)
+		B(joints, "RightShoulder", A(1.05 * env, 0, -0.30 * env), 0.96 * env)
+		B(joints, "RightElbow", A(2.20 * env, 0, 0), 0.95 * env)
+		B(joints, "LeftHip", A(0.35 * env, 0, -0.10), 0.88 * env)
+		B(joints, "LeftKnee", A(-0.55 * env, 0, 0), 0.88 * env)
+		B(joints, "RightHip", A(0.20 * env, 0, 0.10), 0.88 * env)
+		B(joints, "RightKnee", A(-0.45 * env, 0, 0), 0.88 * env)
+	elseif style == "GroundPound" then
+		-- Jump with knees tucked and fists overhead, then a two-fist pound into the ground.
+		local up = windup(a, 0.34)
+		local down = release(a, 0.34)
+		B(joints, "Root", CFrame.new(0, 0.65 * up - 0.62 * down, 0) * A(0.12 * up - 0.55 * down, 0, 0), 0.96 * env)
+		B(joints, "Waist", A(0.20 * up - 0.55 * down, 0, 0), 0.96 * env)
+		B(joints, "LeftShoulder", A(2.85 * up + 1.05 * down, 0, -0.20), 0.98 * env)
+		B(joints, "LeftElbow", A(0.35 * up + 0.10 * down, 0, 0), 0.94 * env)
+		B(joints, "RightShoulder", A(2.85 * up + 1.05 * down, 0, 0.20), 0.98 * env)
+		B(joints, "RightElbow", A(0.35 * up + 0.10 * down, 0, 0), 0.94 * env)
+		B(joints, "LeftHip", A(1.20 * up + 1.10 * down, 0, -0.25 * down), 0.92 * env)
+		B(joints, "LeftKnee", A(-1.70 * up - 1.50 * down, 0, 0), 0.92 * env)
+		B(joints, "RightHip", A(1.20 * up + 1.10 * down, 0, 0.25 * down), 0.92 * env)
+		B(joints, "RightKnee", A(-1.70 * up - 1.50 * down, 0, 0), 0.92 * env)
+	elseif style == "HammerVault" then
+		-- Plant the hammer low in front and swing the body up and over it.
+		local plant = windup(a, 0.3)
+		local over = release(a, 0.3)
+		B(joints, "Root", CFrame.new(0, 0.85 * over, 0) * A(-0.30 * plant + 0.45 * over, 0, 0), 0.96 * env)
+		B(joints, "Waist", A(-0.35 * plant - 0.25 * over, 0, 0), 0.94 * env)
+		B(joints, "LeftShoulder", A(0.55 * plant - 0.45 * over, 0, -0.10), 0.96 * env)
+		B(joints, "LeftElbow", A(0.30, 0, 0), 0.92 * env)
+		B(joints, "RightShoulder", A(0.55 * plant - 0.45 * over, 0, 0.10), 0.96 * env)
+		B(joints, "RightElbow", A(0.30, 0, 0), 0.92 * env)
+		B(joints, "LeftHip", A(-0.50 * over + 0.30 * plant, 0, 0), 0.92 * env)
+		B(joints, "LeftKnee", A(-1.45 * over, 0, 0), 0.92 * env)
+		B(joints, "RightHip", A(-0.40 * over, 0, 0), 0.92 * env)
+		B(joints, "RightKnee", A(-1.30 * over, 0, 0), 0.92 * env)
+	elseif style == "TurtleGuard" then
+		-- Duck low under crossed forearms, tail curled in.
+		B(joints, "Root", CFrame.new(0, -0.42 * env, 0) * A(-0.30 * env, 0, 0), 0.94 * env)
+		B(joints, "Waist", A(-0.48 * env, 0, 0), 0.94 * env)
+		B(joints, "Neck", A(-0.25 * env, 0, 0), 0.90 * env)
+		B(joints, "LeftShoulder", A(2.35 * env, 0, 0.35 * env), 0.96 * env)
+		B(joints, "LeftElbow", A(1.75 * env, 0, 0), 0.95 * env)
+		B(joints, "RightShoulder", A(2.35 * env, 0, -0.35 * env), 0.96 * env)
+		B(joints, "RightElbow", A(1.75 * env, 0, 0), 0.95 * env)
+		B(joints, "LeftHip", A(0.85 * env, 0, -0.20), 0.90 * env)
+		B(joints, "LeftKnee", A(-1.35 * env, 0, 0), 0.90 * env)
+		B(joints, "RightHip", A(0.85 * env, 0, 0.20), 0.90 * env)
+		B(joints, "RightKnee", A(-1.35 * env, 0, 0), 0.90 * env)
+		B(joints, "Tail", A(0.35 * env, 0, 0), 1.0)
+	elseif style == "PropellerLift" then
+		-- Arms up in a V, legs dangling and kicking.
+		local kick = math.sin(a * math.pi * 6) * 0.25
+		B(joints, "Root", CFrame.new(0, 0.55 * env, 0) * A(0.10 * env, 0, 0), 0.94 * env)
+		B(joints, "LeftShoulder", A(2.75 * env, 0, -0.45 * env), 0.96 * env)
+		B(joints, "LeftElbow", A(0.20, 0, 0), 0.92 * env)
+		B(joints, "RightShoulder", A(2.75 * env, 0, 0.45 * env), 0.96 * env)
+		B(joints, "RightElbow", A(0.20, 0, 0), 0.92 * env)
+		B(joints, "LeftHip", A(0.20 + kick, 0, -0.08), 0.88 * env)
+		B(joints, "LeftKnee", A(-0.45 - kick, 0, 0), 0.88 * env)
+		B(joints, "RightHip", A(0.20 - kick, 0, 0.08), 0.88 * env)
+		B(joints, "RightKnee", A(-0.45 + kick, 0, 0), 0.88 * env)
+	elseif style == "RingToss" then
+		-- Underhand toss: the right arm swings from behind to forward-up.
+		local back = windup(a, 0.3)
+		local toss = release(a, 0.3)
+		B(joints, "Waist", A(-0.10 * back + 0.10 * toss, 0.35 * back - 0.30 * toss, 0), 0.92 * env)
+		B(joints, "RightShoulder", A(-0.85 * back + 1.75 * toss, 0, 0.20), 0.98 * env)
+		B(joints, "RightElbow", A(0.20, 0, 0), 0.92 * env)
+		B(joints, "LeftShoulder", A(0.45 * back, 0, -0.55), 0.90 * env)
+		B(joints, "LeftHip", A(0.35 * toss, 0, 0), 0.86 * env)
+		B(joints, "LeftKnee", A(-0.45 * toss, 0, 0), 0.86 * env)
+	elseif style == "Glide" then
+		-- Body flat out, arms spread like wings, ears swept back.
+		B(joints, "Root", CFrame.new(0, 0.30 * env, 0) * A(-0.85 * env, 0, math.sin(a * math.pi * 2) * 0.12), 0.94 * env)
+		B(joints, "Neck", A(0.70 * env, 0, 0), 0.90 * env)
+		B(joints, "LeftShoulder", A(0.10, 0, -1.50 * env), 0.96 * env)
+		B(joints, "RightShoulder", A(0.10, 0, 1.50 * env), 0.96 * env)
+		B(joints, "LeftHip", A(-0.25 * env, 0, -0.08), 0.90 * env)
+		B(joints, "RightHip", A(-0.25 * env, 0, 0.08), 0.90 * env)
+		B(joints, "EarL", A(-0.80 * env, 0, 0), 1)
+		B(joints, "EarR", A(-0.80 * env, 0, 0), 1)
+	elseif style == "FlameKick" then
+		-- Lunging flying kick with the arms thrown back.
+		B(joints, "Root", CFrame.new(0, 0.20 * env, 0) * A(0.25 * env, 0, 0), 0.94 * env)
+		B(joints, "Waist", A(0.20 * env, 0, 0), 0.92 * env)
+		B(joints, "RightHip", A(1.45 * env, 0, 0.05), 0.96 * env)
+		B(joints, "RightKnee", A(-0.12 * env, 0, 0), 0.94 * env)
+		B(joints, "LeftHip", A(-0.30 * env, 0, -0.05), 0.92 * env)
+		B(joints, "LeftKnee", A(-1.30 * env, 0, 0), 0.92 * env)
+		B(joints, "LeftShoulder", A(-0.95 * env, 0, -0.35 * env), 0.94 * env)
+		B(joints, "RightShoulder", A(-0.95 * env, 0, 0.35 * env), 0.94 * env)
+	elseif style == "Levitate" then
+		-- Cross-legged float, palms down at the sides.
+		local bob = math.sin(a * math.pi * 3) * 0.08
+		B(joints, "Root", CFrame.new(0, (0.55 + bob) * env, 0), 0.94 * env)
+		B(joints, "Neck", A(-0.12 * env, 0, 0), 0.86 * env)
+		B(joints, "LeftHip", A(1.30 * env, 0, -0.65 * env), 0.94 * env)
+		B(joints, "LeftKnee", A(-2.00 * env, 0, 0), 0.94 * env)
+		B(joints, "RightHip", A(1.30 * env, 0, 0.65 * env), 0.94 * env)
+		B(joints, "RightKnee", A(-2.00 * env, 0, 0), 0.94 * env)
+		B(joints, "LeftShoulder", A(0.30 * env, 0, -0.85 * env), 0.94 * env)
+		B(joints, "LeftElbow", A(0.35 * env, 0, 0), 0.90 * env)
+		B(joints, "RightShoulder", A(0.30 * env, 0, 0.85 * env), 0.94 * env)
+		B(joints, "RightElbow", A(0.35 * env, 0, 0), 0.90 * env)
+	elseif style == "Breakaway" then
+		-- Wrench free: shoulders twist hard, arms flung out and back.
+		local twist = math.sin(a * math.pi * 2) * env
+		B(joints, "Root", CFrame.new(0, 0.25 * env, 0) * A(0.15 * env, 0.45 * twist, 0), 0.94 * env)
+		B(joints, "Waist", A(0.20 * env, 0.65 * twist, 0), 0.94 * env)
+		B(joints, "LeftShoulder", A(-0.60 * env, 0, -1.30 * env), 0.96 * env)
+		B(joints, "RightShoulder", A(-0.60 * env, 0, 1.30 * env), 0.96 * env)
+		B(joints, "LeftHip", A(0.55 * env, 0, -0.20), 0.88 * env)
+		B(joints, "LeftKnee", A(-0.80 * env, 0, 0), 0.88 * env)
+	elseif style == "ShoulderCharge" then
+		-- Lead with the left shoulder, right fist cocked back.
+		B(joints, "Root", CFrame.new(0, -0.10 * env, 0) * A(-0.38 * env, 0.55 * env, 0), 0.96 * env)
+		B(joints, "Waist", A(-0.25 * env, 0.25 * env, 0), 0.94 * env)
+		B(joints, "Neck", A(0.30 * env, -0.55 * env, 0), 0.90 * env)
+		B(joints, "LeftShoulder", A(0.35 * env, 0, 0.30 * env), 0.96 * env)
+		B(joints, "LeftElbow", A(1.80 * env, 0, 0), 0.95 * env)
+		B(joints, "RightShoulder", A(-0.55 * env, 0, 0.25 * env), 0.94 * env)
+		B(joints, "RightElbow", A(1.60 * env, 0, 0), 0.92 * env)
+		B(joints, "LeftHip", A(0.70 * env, 0, 0), 0.88 * env)
+		B(joints, "LeftKnee", A(-0.85 * env, 0, 0), 0.88 * env)
+	elseif style == "EmeraldLink" then
+		-- Hands meet at the chest, then rise to the sky.
+		local join = windup(a, 0.4)
+		local rise = release(a, 0.4)
+		B(joints, "Root", CFrame.new(0, 0.18 * rise, 0), 0.90 * env)
+		B(joints, "Waist", A(0.20 * rise, 0, 0), 0.90 * env)
+		B(joints, "Neck", A(-0.15 * join + 0.45 * rise, 0, 0), 0.88 * env)
+		B(joints, "LeftShoulder", A(1.05 * join + 2.80 * rise, 0, 0.55 * join), 0.96 * env)
+		B(joints, "LeftElbow", A(1.55 * join + 0.15 * rise, 0, 0), 0.94 * env)
+		B(joints, "RightShoulder", A(1.05 * join + 2.80 * rise, 0, -0.55 * join), 0.96 * env)
+		B(joints, "RightElbow", A(1.55 * join + 0.15 * rise, 0, 0), 0.94 * env)
+	elseif style == "MockBow" then
+		-- Theatrical mocking bow: one arm sweeps across the body, the other flares behind.
+		B(joints, "Root", CFrame.new(0, -0.12 * env, 0), 0.90 * env)
+		B(joints, "Waist", A(-0.75 * env, 0, 0), 0.96 * env)
+		B(joints, "Neck", A(0.35 * env, 0.20 * env, 0), 0.90 * env)
+		B(joints, "RightShoulder", A(0.95 * env, 0, -0.65 * env), 0.96 * env)
+		B(joints, "RightElbow", A(1.25 * env, 0, 0), 0.94 * env)
+		B(joints, "LeftShoulder", A(-0.55 * env, 0, -0.95 * env), 0.94 * env)
+		B(joints, "LeftElbow", A(0.25 * env, 0, 0), 0.90 * env)
+		B(joints, "RightHip", A(-0.35 * env, 0, 0), 0.88 * env)
+		B(joints, "RightKnee", A(-0.25 * env, 0, 0), 0.88 * env)
+	elseif style == "GlitchTwitch" then
+		-- Stepped, jerky offsets like a corrupted video frame.
+		local step = math.floor(a * 16)
+		local n1, n2, n3 = noise(step + 1), noise(step + 7), noise(step + 13)
+		B(joints, "Root", CFrame.new(0.35 * n1, 0.10 * n2, 0.25 * n3) * A(0.15 * n2, 0.55 * n3, 0.25 * n1), 0.96 * env)
+		B(joints, "Neck", A(0.70 * n2, 0.80 * n3, 0.40 * n1), 0.94 * env)
+		B(joints, "LeftShoulder", A(1.4 * n1, 0, -0.9 + 0.6 * n3), 0.94 * env)
+		B(joints, "RightShoulder", A(1.4 * n3, 0, 0.9 + 0.6 * n2), 0.94 * env)
+		B(joints, "LeftElbow", A(1.0 + n2, 0, 0), 0.90 * env)
+		B(joints, "RightElbow", A(1.0 + n1, 0, 0), 0.90 * env)
+	elseif style == "VoidStomp" then
+		-- Knee raised with the arms high, then a stomp that throws the arms wide.
+		local lift = windup(a, 0.38)
+		local stomp = release(a, 0.38)
+		B(joints, "Root", CFrame.new(0, 0.20 * lift - 0.45 * stomp, 0) * A(0.10 * lift - 0.30 * stomp, 0, 0), 0.96 * env)
+		B(joints, "Waist", A(0.20 * lift - 0.35 * stomp, 0, 0), 0.94 * env)
+		B(joints, "RightHip", A(1.55 * lift + 0.40 * stomp, 0, 0.10), 0.96 * env)
+		B(joints, "RightKnee", A(-1.65 * lift - 0.50 * stomp, 0, 0), 0.94 * env)
+		B(joints, "LeftHip", A(0.60 * stomp, 0, -0.25 * stomp), 0.90 * env)
+		B(joints, "LeftKnee", A(-0.25 * lift - 0.80 * stomp, 0, 0), 0.90 * env)
+		B(joints, "LeftShoulder", A(2.30 * lift + 0.30 * stomp, 0, -0.55 * lift - 1.40 * stomp), 0.96 * env)
+		B(joints, "RightShoulder", A(2.30 * lift + 0.30 * stomp, 0, 0.55 * lift + 1.40 * stomp), 0.96 * env)
+	elseif style == "ShellBrace" then
+		-- Hunched juggernaut: forearms crossed in front, wide braced stance.
+		B(joints, "Root", CFrame.new(0, -0.20 * env, 0) * A(-0.25 * env, 0, 0), 0.94 * env)
+		B(joints, "Waist", A(-0.50 * env, 0, 0), 0.96 * env)
+		B(joints, "Neck", A(0.35 * env, 0, 0), 0.90 * env)
+		B(joints, "LeftShoulder", A(1.30 * env, 0, 0.70 * env), 0.96 * env)
+		B(joints, "LeftElbow", A(1.40 * env, 0, 0), 0.95 * env)
+		B(joints, "RightShoulder", A(1.30 * env, 0, -0.70 * env), 0.96 * env)
+		B(joints, "RightElbow", A(1.40 * env, 0, 0), 0.95 * env)
+		B(joints, "LeftHip", A(0.45 * env, 0, -0.35 * env), 0.90 * env)
+		B(joints, "LeftKnee", A(-0.70 * env, 0, 0), 0.90 * env)
+		B(joints, "RightHip", A(0.45 * env, 0, 0.35 * env), 0.90 * env)
+		B(joints, "RightKnee", A(-0.70 * env, 0, 0), 0.90 * env)
+	elseif style == "PredatorCrouch" then
+		-- Drop almost to all fours, claws ready, eyes up.
+		B(joints, "Root", CFrame.new(0, -0.75 * env, 0) * A(-0.55 * env, 0, 0), 0.96 * env)
+		B(joints, "Waist", A(-0.35 * env, 0, 0), 0.94 * env)
+		B(joints, "Neck", A(0.65 * env, 0, 0), 0.92 * env)
+		B(joints, "LeftShoulder", A(0.75 * env, 0, -0.50 * env), 0.96 * env)
+		B(joints, "LeftElbow", A(0.95 * env, 0, 0), 0.94 * env)
+		B(joints, "RightShoulder", A(0.75 * env, 0, 0.50 * env), 0.96 * env)
+		B(joints, "RightElbow", A(0.95 * env, 0, 0), 0.94 * env)
+		B(joints, "LeftHip", A(1.35 * env, 0, -0.25), 0.92 * env)
+		B(joints, "LeftKnee", A(-1.90 * env, 0, 0), 0.92 * env)
+		B(joints, "RightHip", A(1.35 * env, 0, 0.25), 0.92 * env)
+		B(joints, "RightKnee", A(-1.90 * env, 0, 0), 0.92 * env)
+	elseif style == "SnareKneel" then
+		-- Kneel on one knee and press the trap into the ground with both hands.
+		local press = windup(a, 0.55)
+		B(joints, "Root", CFrame.new(0, -0.95 * env, 0) * A(-0.20 * env, 0, 0), 0.96 * env)
+		B(joints, "Waist", A(-0.55 * env - 0.15 * press, 0, 0), 0.94 * env)
+		B(joints, "Neck", A(-0.20 * env, 0, 0), 0.88 * env)
+		B(joints, "RightHip", A(1.50 * env, 0, 0), 0.94 * env)
+		B(joints, "RightKnee", A(-1.50 * env, 0, 0), 0.94 * env)
+		B(joints, "LeftHip", A(0.15 * env, 0, 0), 0.94 * env)
+		B(joints, "LeftKnee", A(-1.85 * env, 0, 0), 0.94 * env)
+		B(joints, "LeftShoulder", A(0.55 * env + 0.35 * press, 0, -0.15), 0.96 * env)
+		B(joints, "LeftElbow", A(0.30 * env, 0, 0), 0.92 * env)
+		B(joints, "RightShoulder", A(0.55 * env + 0.35 * press, 0, 0.15), 0.96 * env)
+		B(joints, "RightElbow", A(0.30 * env, 0, 0), 0.92 * env)
+	elseif style == "FeintLunge" then
+		-- A fast fake lunge forward, then a taunting snap back upright.
+		local lunge = windup(a, 0.3)
+		local back = release(a, 0.3)
+		B(joints, "Root", CFrame.new(0, -0.25 * lunge, 0) * A(-0.55 * lunge + 0.22 * back, 0, 0), 0.96 * env)
+		B(joints, "Waist", A(-0.30 * lunge + 0.25 * back, 0, 0), 0.94 * env)
+		B(joints, "Neck", A(0.35 * lunge + 0.15 * back, 0, 0.25 * back), 0.90 * env)
+		B(joints, "RightShoulder", A(1.70 * lunge - 0.20 * back, 0, 0.15), 0.96 * env)
+		B(joints, "RightElbow", A(0.20 * lunge + 0.80 * back, 0, 0), 0.92 * env)
+		B(joints, "LeftShoulder", A(-0.40 * lunge, 0, -0.40 * back), 0.92 * env)
+		B(joints, "LeftHip", A(0.85 * lunge, 0, 0), 0.90 * env)
+		B(joints, "LeftKnee", A(-1.05 * lunge, 0, 0), 0.90 * env)
+		B(joints, "RightHip", A(-0.45 * lunge, 0, 0), 0.90 * env)
+	elseif style == "PounceLeap" then
+		-- Crouch, then a stretched-out leap with the claws reaching forward.
+		local crouch = windup(a, 0.25)
+		local leap = release(a, 0.25)
+		B(joints, "Root", CFrame.new(0, -0.55 * crouch + 0.20 * leap, 0) * A(-0.35 * crouch - 0.45 * leap, 0, 0), 0.96 * env)
+		B(joints, "Waist", A(-0.30 * crouch + 0.10 * leap, 0, 0), 0.94 * env)
+		B(joints, "Neck", A(0.40 * crouch + 0.45 * leap, 0, 0), 0.90 * env)
+		B(joints, "LeftShoulder", A(-0.80 * crouch + 2.55 * leap, 0, -0.30), 0.96 * env)
+		B(joints, "LeftElbow", A(0.35 * leap, 0, 0), 0.92 * env)
+		B(joints, "RightShoulder", A(-0.80 * crouch + 2.55 * leap, 0, 0.30), 0.96 * env)
+		B(joints, "RightElbow", A(0.35 * leap, 0, 0), 0.92 * env)
+		B(joints, "LeftHip", A(1.25 * crouch - 0.70 * leap, 0, -0.10), 0.92 * env)
+		B(joints, "LeftKnee", A(-1.75 * crouch - 0.40 * leap, 0, 0), 0.92 * env)
+		B(joints, "RightHip", A(1.25 * crouch - 0.70 * leap, 0, 0.10), 0.92 * env)
+		B(joints, "RightKnee", A(-1.75 * crouch - 0.40 * leap, 0, 0), 0.92 * env)
+	elseif style == "PounceLand" then
+		-- Heavy landing: deep crouch, claws slammed into the ground.
+		local hit = 1 - easeOutCubic(math.min(1, a * 1.4))
+		B(joints, "Root", CFrame.new(0, -0.85 * env, 0) * A(-0.50 * env, 0, 0), 0.96 * env)
+		B(joints, "Waist", A(-0.45 * env - 0.10 * hit, 0, 0), 0.96 * env)
+		B(joints, "Neck", A(0.55 * env, 0, 0), 0.90 * env)
+		B(joints, "LeftShoulder", A(0.95 * env, 0, -0.55 * env), 0.96 * env)
+		B(joints, "LeftElbow", A(0.25, 0, 0), 0.92 * env)
+		B(joints, "RightShoulder", A(0.95 * env, 0, 0.55 * env), 0.96 * env)
+		B(joints, "RightElbow", A(0.25, 0, 0), 0.92 * env)
+		B(joints, "LeftHip", A(1.40 * env, 0, -0.35), 0.94 * env)
+		B(joints, "LeftKnee", A(-2.00 * env, 0, 0), 0.94 * env)
+		B(joints, "RightHip", A(1.40 * env, 0, 0.35), 0.94 * env)
+		B(joints, "RightKnee", A(-2.00 * env, 0, 0), 0.94 * env)
+	elseif style == "ClawSlash" then
+		-- Wide cross-body claw swipe.
+		local cock = windup(a, 0.28)
+		local slash = release(a, 0.28)
+		B(joints, "Root", CFrame.new(0, -0.10 * env, 0) * A(-0.20 * env, -0.35 * cock + 0.45 * slash, 0), 0.96 * env)
+		B(joints, "Waist", A(-0.15 * env, -0.45 * cock + 0.65 * slash, 0), 0.96 * env)
+		B(joints, "RightShoulder", A(1.10 * cock + 1.20 * slash, 0, 1.10 * cock - 0.60 * slash), 0.98 * env)
+		B(joints, "RightElbow", A(0.90 * cock + 0.15 * slash, 0, 0), 0.94 * env)
+		B(joints, "LeftShoulder", A(0.50 * env, 0, -0.60 * env), 0.90 * env)
+		B(joints, "LeftElbow", A(0.80 * env, 0, 0), 0.90 * env)
+	elseif style == "EclipseRise" then
+		-- Arms spread up to a dark sun, head thrown back, lifting off the ground.
+		local rise = easeOutCubic(math.min(1, a * 1.8))
+		B(joints, "Root", CFrame.new(0, 0.50 * rise * env, 0) * A(0.18 * rise, 0, 0), 0.96 * env)
+		B(joints, "Waist", A(0.35 * rise, 0, 0), 0.94 * env)
+		B(joints, "Neck", A(0.60 * rise, 0, 0), 0.92 * env)
+		B(joints, "LeftShoulder", A(2.40 * rise, 0, -0.80 * rise), 0.96 * env)
+		B(joints, "RightShoulder", A(2.40 * rise, 0, 0.80 * rise), 0.96 * env)
+		B(joints, "LeftHip", A(0.15 * rise, 0, -0.15 * rise), 0.86 * env)
+		B(joints, "RightHip", A(0.15 * rise, 0, 0.15 * rise), 0.86 * env)
+	elseif style == "ChaosBurst" then
+		-- Curl in tight, then explode into a star.
+		local curl = windup(a, 0.35)
+		local burst = release(a, 0.35)
+		B(joints, "Root", CFrame.new(0, -0.25 * curl + 0.35 * burst, 0) * A(-0.45 * curl + 0.12 * burst, 0, 0), 0.96 * env)
+		B(joints, "Waist", A(-0.40 * curl + 0.35 * burst, 0, 0), 0.94 * env)
+		B(joints, "Neck", A(0.20 * curl + 0.40 * burst, 0, 0), 0.90 * env)
+		B(joints, "LeftShoulder", A(1.30 * curl + 0.60 * burst, 0, 0.40 * curl - 1.70 * burst), 0.98 * env)
+		B(joints, "LeftElbow", A(1.70 * curl, 0, 0), 0.94 * env)
+		B(joints, "RightShoulder", A(1.30 * curl + 0.60 * burst, 0, -0.40 * curl + 1.70 * burst), 0.98 * env)
+		B(joints, "RightElbow", A(1.70 * curl, 0, 0), 0.94 * env)
+		B(joints, "LeftHip", A(1.10 * curl, 0, -0.55 * burst), 0.92 * env)
+		B(joints, "LeftKnee", A(-1.50 * curl, 0, 0), 0.92 * env)
+		B(joints, "RightHip", A(1.10 * curl, 0, 0.55 * burst), 0.92 * env)
+		B(joints, "RightKnee", A(-1.50 * curl, 0, 0), 0.92 * env)
+	elseif style == "OverdriveScream" then
+		-- Power-up: fists clenched low, chest out, head back, then one fist thrown up.
+		local power = windup(a, 0.55)
+		local fist = release(a, 0.55)
+		local shake = math.sin(a * math.pi * 30) * 0.03 * power
+		B(joints, "Root", CFrame.new(shake, 0.20 * env, 0) * A(0.10 * power, 0, 0), 0.96 * env)
+		B(joints, "Waist", A(0.40 * power + 0.15 * fist, 0, 0), 0.96 * env)
+		B(joints, "Neck", A(0.55 * power + 0.20 * fist, 0, 0), 0.92 * env)
+		B(joints, "LeftShoulder", A(-0.25 * power, 0, -0.60 * power), 0.96 * env)
+		B(joints, "LeftElbow", A(0.65 * power, 0, 0), 0.94 * env)
+		B(joints, "RightShoulder", A(-0.25 * power + 3.00 * fist, 0, 0.60 * power - 0.30 * fist), 0.98 * env)
+		B(joints, "RightElbow", A(0.65 * power, 0, 0), 0.94 * env)
+		B(joints, "LeftHip", A(0.25 * env, 0, -0.30 * env), 0.88 * env)
+		B(joints, "RightHip", A(0.25 * env, 0, 0.30 * env), 0.88 * env)
+		B(joints, "LeftKnee", A(-0.45 * env, 0, 0), 0.88 * env)
+		B(joints, "RightKnee", A(-0.45 * env, 0, 0), 0.88 * env)
+	elseif style == "AuraDashCast" then
+		-- Superhero dash: body stretched forward, arms swept back.
+		B(joints, "Root", CFrame.new(0, 0.15 * env, 0) * A(-0.80 * env, 0, 0), 0.96 * env)
+		B(joints, "Neck", A(0.60 * env, 0, 0), 0.90 * env)
+		B(joints, "LeftShoulder", A(-1.05 * env, 0, -0.25 * env), 0.96 * env)
+		B(joints, "RightShoulder", A(-1.05 * env, 0, 0.25 * env), 0.96 * env)
+		B(joints, "LeftHip", A(-0.35 * env, 0, 0), 0.92 * env)
+		B(joints, "LeftKnee", A(-0.50 * env, 0, 0), 0.90 * env)
+		B(joints, "RightHip", A(-0.20 * env, 0, 0), 0.92 * env)
+		B(joints, "RightKnee", A(-0.85 * env, 0, 0), 0.90 * env)
+	elseif style == "HomingKick" then
+		-- Flying homing kick: one leg spear-straight, the other tucked.
+		B(joints, "Root", CFrame.new(0, 0.20 * env, 0) * A(-0.45 * env, 0, 0), 0.96 * env)
+		B(joints, "RightHip", A(1.30 * env, 0, 0), 0.96 * env)
+		B(joints, "RightKnee", A(-0.08 * env, 0, 0), 0.94 * env)
+		B(joints, "LeftHip", A(0.90 * env, 0, 0), 0.92 * env)
+		B(joints, "LeftKnee", A(-1.75 * env, 0, 0), 0.92 * env)
+		B(joints, "LeftShoulder", A(-0.70 * env, 0, -0.55 * env), 0.94 * env)
+		B(joints, "RightShoulder", A(-0.70 * env, 0, 0.55 * env), 0.94 * env)
+	elseif style == "SonicLaunch" then
+		-- Deep crouch, then a spring straight up into the barrage.
+		local load = windup(a, 0.4)
+		local go = release(a, 0.4)
+		B(joints, "Root", CFrame.new(0, -0.60 * load + 0.50 * go, 0) * A(-0.30 * load, 0, 0), 0.96 * env)
+		B(joints, "LeftShoulder", A(-0.90 * load + 2.80 * go, 0, -0.20), 0.96 * env)
+		B(joints, "RightShoulder", A(-0.90 * load + 2.80 * go, 0, 0.20), 0.96 * env)
+		B(joints, "LeftHip", A(1.35 * load - 0.15 * go, 0, 0), 0.94 * env)
+		B(joints, "LeftKnee", A(-1.90 * load, 0, 0), 0.94 * env)
+		B(joints, "RightHip", A(1.35 * load - 0.15 * go, 0, 0), 0.94 * env)
+		B(joints, "RightKnee", A(-1.90 * load, 0, 0), 0.94 * env)
+	elseif style == "HomingCurl" then
+		-- Jump, curl into a ball and flip forward twice.
+		local flip = easeInOutCubic(a) * math.pi * 4
+		B(joints, "Root", CFrame.new(0, 0.45 * env, 0) * A(-flip * env, 0, 0), 0.98 * env)
+		B(joints, "Waist", A(-0.45 * env, 0, 0), 0.94 * env)
+		B(joints, "Neck", A(-0.30 * env, 0, 0), 0.90 * env)
+		B(joints, "LeftShoulder", A(1.10 * env, 0, 0.30 * env), 0.96 * env)
+		B(joints, "LeftElbow", A(1.60 * env, 0, 0), 0.94 * env)
+		B(joints, "RightShoulder", A(1.10 * env, 0, -0.30 * env), 0.96 * env)
+		B(joints, "RightElbow", A(1.60 * env, 0, 0), 0.94 * env)
+		B(joints, "LeftHip", A(1.55 * env, 0, 0), 0.94 * env)
+		B(joints, "LeftKnee", A(-2.10 * env, 0, 0), 0.94 * env)
+		B(joints, "RightHip", A(1.55 * env, 0, 0), 0.94 * env)
+		B(joints, "RightKnee", A(-2.10 * env, 0, 0), 0.94 * env)
+	elseif style == "OverloadCharge" then
+		-- Hunched and shaking, arms rigid and spread low while the energy builds.
+		local shake = math.sin(a * math.pi * 36) * 0.05
+		B(joints, "Root", CFrame.new(shake, -0.25 * env, 0) * A(-0.20 * env, 0, shake), 0.96 * env)
+		B(joints, "Waist", A(-0.40 * env, 0, 0), 0.94 * env)
+		B(joints, "Neck", A(-0.20 * env, 0, 0), 0.90 * env)
+		B(joints, "LeftShoulder", A(-0.30 * env, 0, -0.55 * env), 0.96 * env)
+		B(joints, "LeftElbow", A(0.90 * env, 0, 0), 0.94 * env)
+		B(joints, "RightShoulder", A(-0.30 * env, 0, 0.55 * env), 0.96 * env)
+		B(joints, "RightElbow", A(0.90 * env, 0, 0), 0.94 * env)
+		B(joints, "LeftHip", A(0.60 * env, 0, -0.30), 0.90 * env)
+		B(joints, "LeftKnee", A(-0.95 * env, 0, 0), 0.90 * env)
+		B(joints, "RightHip", A(0.60 * env, 0, 0.30), 0.90 * env)
+		B(joints, "RightKnee", A(-0.95 * env, 0, 0), 0.90 * env)
+	elseif style == "OverloadRelease" then
+		-- The energy bursts out: arms and chest thrown open, rising off the ground.
+		local open = easeOutCubic(math.min(1, a * 2.5))
+		B(joints, "Root", CFrame.new(0, 0.40 * open * env, 0) * A(0.20 * open, 0, 0), 0.96 * env)
+		B(joints, "Waist", A(0.40 * open, 0, 0), 0.96 * env)
+		B(joints, "Neck", A(0.50 * open, 0, 0), 0.92 * env)
+		B(joints, "LeftShoulder", A(0.80 * open, 0, -1.60 * open), 0.98 * env)
+		B(joints, "RightShoulder", A(0.80 * open, 0, 1.60 * open), 0.98 * env)
+		B(joints, "LeftHip", A(0, 0, -0.40 * open), 0.90 * env)
+		B(joints, "RightHip", A(0, 0, 0.40 * open), 0.90 * env)
+	elseif style == "LiftHold" then
+		-- One hand raised high lifting the target, the other palm forward to steady it.
+		local lift = easeOutCubic(math.min(1, a * 2.2))
+		B(joints, "Root", CFrame.new(0, 0.30 * env, 0) * A(0.10 * env, 0, 0), 0.94 * env)
+		B(joints, "Waist", A(0.15 * lift, 0.15 * lift, 0), 0.92 * env)
+		B(joints, "Neck", A(0.35 * lift, 0, 0), 0.90 * env)
+		B(joints, "RightShoulder", A(1.40 + 1.55 * lift, 0, 0.15), 0.98 * env)
+		B(joints, "RightElbow", A(0.20, 0, 0), 0.94 * env)
+		B(joints, "LeftShoulder", A(1.50 * env, 0.20, -0.20), 0.96 * env)
+		B(joints, "LeftElbow", A(0.25, 0, 0), 0.92 * env)
+		B(joints, "LeftHip", A(0.35 * env, 0, -0.10), 0.86 * env)
+		B(joints, "LeftKnee", A(-0.60 * env, 0, 0), 0.86 * env)
+	end
 end
 
 -- 15 Expressive Comic-Snappy R15 Skill Cast Animations for ALL Survivor & Killer Abilities!
@@ -748,6 +1239,8 @@ local function applySkillCastPose(joints: JointMap, style: string, a: number)
 		blendJoint(joints, "Tail", CFrame.Angles(-0.22 * env, math.sin(a * math.pi * 4) * 0.45, 0), 1.0)
 		blendJoint(joints, "LeftShoulder", CFrame.Angles(-0.35 * env, 0, -1.24 * env), 0.94 * env)
 		blendJoint(joints, "RightShoulder", CFrame.Angles(-0.35 * env, 0, 1.24 * env), 0.94 * env)
+	else
+		applyExtraCastPose(joints, style, a, env)
 	end
 end
 
@@ -997,39 +1490,86 @@ local function applySecondaryBones(joints: JointMap, owner: Player, archetype: s
 	end
 end
 
+-- Cast pose per skill: { style, seconds }. Every survivor, killer and Super skill has its
+-- own entry; Overdrive's copies ("Copy_<id>") reuse the Killer skill's pose.
+local SKILL_CAST_POSES: { [string]: { any } } = {
+	-- Survivor kits
+	SpinCharge = { "SpinDash", 0.46 },
+	AdrenalineRush = { "AdrenalineRush", 0.70 },
+	QuickStep = { "QuickStep", 0.36 },
+	RingMagnet = { "RingMagnet", 0.60 },
+	PhaseWarp = { "WarpBlink", 0.38 },
+	ChaosSpear = { "ChaosSpearThrow", 0.44 },
+	Overclock = { "Overclock", 0.70 },
+	KineticBarrier = { "ShieldCast", 0.52 },
+	CounterGuard = { "GuardUp", 0.60 },
+	EarthquakeSlam = { "GroundPound", 0.62 },
+	PikoHammerSmash = { "PikoHammerSwing", 0.56 },
+	HammerVault = { "HammerVault", 0.60 },
+	BassDrop = { "CrocRoar", 0.56 },
+	ScaleGuard = { "TurtleGuard", 0.60 },
+	PropellerLift = { "PropellerLift", 0.80 },
+	RingDrop = { "RingToss", 0.50 },
+	HealPulse = { "HealPulseCast", 0.62 },
+	EarGlide = { "Glide", 0.80 },
+	FireTornado = { "FireTornadoSpin", 0.64 },
+	FlameDash = { "FlameKick", 0.50 },
+	Levitate = { "Levitate", 0.90 },
+	PsychicHold = { "PsychicHoldCast", 0.58 },
+	BreakawayBurst = { "Breakaway", 0.50 },
+	GuardBash = { "ShoulderCharge", 0.50 },
+	EmeraldLink = { "EmeraldLink", 0.70 },
+	TelekineticPush = { "WavePush", 0.48 },
+	-- Killer kits (Crimson Pursuit and Black Sun Awakening have their own continuous poses)
+	GodsTrickery = { "MockBow", 0.70 },
+	CrimsonSpin = { "SpinDash", 0.46 },
+	StaticMirage = { "GlitchTwitch", 0.60 },
+	VoidShockwave = { "VoidStomp", 0.60 },
+	UnstoppableShell = { "ShellBrace", 0.60 },
+	CrimsonLunge = { "PredatorCrouch", 0.60 },
+	StitchSnare = { "SnareKneel", 0.70 },
+	FalseLunge = { "FeintLunge", 0.50 },
+	BlackSunPounce = { "PounceLeap", 0.50 },
+	-- Super form
+	ChaosOverdrive = { "OverdriveScream", 0.80 },
+	SonicBarrage = { "SonicLaunch", 0.32 },
+	HomingChain = { "HomingCurl", 0.50 },
+	Overload = { "OverloadRelease", 0.60 },
+	TelekineticHold = { "LiftHold", 1.30 },
+	-- Overdrive copies without a Killer-side pose of their own
+	Copy_CrimsonPursuit = { "ClawSlash", 0.42 },
+	Copy_BlackSunAwakening = { "EclipseRise", 0.90 },
+}
+
+-- Effects that always mean a specific moment, whatever ability sent them.
+local EFFECT_CAST_POSES: { [string]: { any } } = {
+	CounterParry = { "CounterParryImpact", 0.46 },
+	ChaosBurst = { "ChaosBurst", 0.52 },
+	AuraDash = { "AuraDashCast", 0.42 },
+	BlackSunSlam = { "PounceLand", 0.50 },
+	BlackSunPounce = { "PounceLeap", 0.50 },
+	SuperOverload = { "OverloadCharge", 0.80 },
+	SuperHomingStrike = { "HomingKick", 0.40 },
+	StunnerBash = { "SlamBash", 0.54 },
+	TelekineticWave = { "WavePush", 0.48 },
+}
+local EFFECT_FIRST: { [string]: boolean } = { BlackSunSlam = true, SuperOverload = true, CounterParry = true }
+
 local function classifySkillAnim(effectType: string, abilityId: string): (string?, number)
-	if abilityId == "PikoHammerSmash" then
-		return "PikoHammerSwing", 0.56
-	elseif abilityId == "BassDrop" or abilityId == "ScaleGuard" then
-		return "CrocRoar", 0.56
-	elseif abilityId == "ChaosSpear" then
-		return "ChaosSpearThrow", 0.44
-	elseif abilityId == "FireTornado" then
-		return "FireTornadoSpin", 0.64
-	elseif abilityId == "PsychicHold" then
-		return "PsychicHoldCast", 0.58
-	elseif abilityId == "HealPulse" then
-		return "HealPulseCast", 0.62
-	elseif effectType == "CounterParry" then
-		return "CounterParryImpact", 0.46
-	elseif effectType == "ChaosBurst" or effectType == "VoidShockwave" or effectType == "StunnerBash" or effectType == "BlackSunSlam" or abilityId == "GuardBash" or abilityId == "EarthquakeSlam" or abilityId == "ChaosOverdrive" then
-		return "SlamBash", 0.54
-	elseif effectType == "TelekineticWave" or abilityId == "TelekineticPush" then
-		return "WavePush", 0.48
-	elseif effectType == "JuggernautShell" or abilityId == "CounterGuard" or abilityId == "KineticBarrier" or abilityId == "UnstoppableShell" then
-		return "ShieldCast", 0.52
-	elseif abilityId == "PhaseWarp" or abilityId == "QuickStep" then
-		return "WarpBlink", 0.38
-	elseif abilityId == "PropellerLift" or abilityId == "Levitate" or abilityId == "EarGlide" or abilityId == "HammerVault" then
-		return "HoverLift", 0.62
-	elseif abilityId == "RingDrop" or abilityId == "RingMagnet" or abilityId == "EmeraldLink" then
-		return "ScanPing", 0.54
-	elseif effectType == "StealthSmoke" or effectType == "SnarePlaced" or abilityId == "GodsTrickery" or abilityId == "StaticMirage" or abilityId == "CrimsonLunge" or abilityId == "StitchSnare" then
-		return "StealthTrap", 0.50
-	elseif effectType == "KillerSurge" or effectType == "AuraDash" or effectType == "BlackSunPounce" or abilityId == "SpinCharge" or abilityId == "CrimsonSpin" or abilityId == "FalseLunge" or abilityId == "Overclock" or abilityId == "FlameDash" or abilityId == "BreakawayBurst" or abilityId == "AdrenalineRush" then
-		return "SpinDash", 0.46
+	local entry = if EFFECT_FIRST[effectType] then EFFECT_CAST_POSES[effectType] else nil
+	if entry == nil and abilityId ~= "" then
+		entry = SKILL_CAST_POSES[abilityId]
+		if entry == nil and string.sub(abilityId, 1, 5) == "Copy_" then
+			entry = SKILL_CAST_POSES[string.sub(abilityId, 6)]
+		end
 	end
-	return nil, 0
+	if entry == nil then
+		entry = EFFECT_CAST_POSES[effectType]
+	end
+	if entry == nil then
+		return nil, 0
+	end
+	return entry[1] :: string, entry[2] :: number
 end
 
 --------------------------------------------------------------------------------
@@ -1126,20 +1666,23 @@ local function applyMorphStance(joints: JointMap, archetype: string, t: number, 
 		blendJoint(joints, "RightHip", CFrame.Angles(0.06, 0, 0.10), weight)
 		blendJoint(joints, "RightKnee", CFrame.Angles(-0.26, 0, 0), weight)
 	elseif archetype == "Overdrive" then
-		-- Super Neo Metal: cold mechanical hover, turbine arms swept menacingly out, scanning head!
-		local bob = 0.22 + math.sin(t * 3.4) * 0.09
-		local scan = math.sin(t * 1.3) * 0.18
-		blendJoint(joints, "Root", CFrame.new(0, bob, 0) * CFrame.Angles(0.04, 0, 0), weight)
-		blendJoint(joints, "Waist", CFrame.Angles(0.10, 0, 0), weight)
-		blendJoint(joints, "Neck", CFrame.Angles(-0.04, scan, 0), weight)
-		blendJoint(joints, "LeftShoulder", CFrame.Angles(-0.28, -0.12, -0.36), weight)
-		blendJoint(joints, "LeftElbow", CFrame.Angles(0.34, 0, 0), weight)
-		blendJoint(joints, "RightShoulder", CFrame.Angles(-0.28, 0.12, 0.36), weight)
-		blendJoint(joints, "RightElbow", CFrame.Angles(0.34, 0, 0), weight)
-		blendJoint(joints, "LeftHip", CFrame.Angles(0.08, 0, -0.06), weight)
-		blendJoint(joints, "LeftKnee", CFrame.Angles(-0.18, 0, 0), weight)
-		blendJoint(joints, "RightHip", CFrame.Angles(-0.08, 0, 0.06), weight)
-		blendJoint(joints, "RightKnee", CFrame.Angles(-0.14, 0, 0), weight)
+		-- Robot on back thrusters: held up by the jets, body rigid, engines humming
+		-- (a fast small shudder instead of a soft bob), arms angled back and down like
+		-- stabilisers, legs hanging straight and together, head scanning.
+		local hum = math.sin(t * 41) * 0.012 + math.sin(t * 27) * 0.008
+		local drift = math.sin(t * 1.6) * 0.06
+		local scan = math.sin(t * 0.9) * 0.22
+		blendJoint(joints, "Root", CFrame.new(0, 0.34 + drift + hum, 0) * CFrame.Angles(-0.10, 0, hum * 2), weight)
+		blendJoint(joints, "Waist", CFrame.Angles(0.04, 0, 0), weight)
+		blendJoint(joints, "Neck", CFrame.Angles(0.06, scan, 0), weight)
+		blendJoint(joints, "LeftShoulder", CFrame.Angles(-0.42, 0, -0.30), weight)
+		blendJoint(joints, "LeftElbow", CFrame.Angles(0.12, 0, 0), weight)
+		blendJoint(joints, "RightShoulder", CFrame.Angles(-0.42, 0, 0.30), weight)
+		blendJoint(joints, "RightElbow", CFrame.Angles(0.12, 0, 0), weight)
+		blendJoint(joints, "LeftHip", CFrame.Angles(-0.06, 0, 0.03), weight)
+		blendJoint(joints, "LeftKnee", CFrame.Angles(-0.10, 0, 0), weight)
+		blendJoint(joints, "RightHip", CFrame.Angles(-0.10, 0, -0.03), weight)
+		blendJoint(joints, "RightKnee", CFrame.Angles(-0.06, 0, 0), weight)
 	elseif archetype == "Guardian" then
 		-- Super Knuckles: bouncing boxing brawler guard! Fists raised ready to counter-punch!
 		local bounce = math.abs(math.sin(t * 5.2)) * 0.10
@@ -1241,6 +1784,16 @@ end
 -- Character-Distinct Locomotion (Air-Shoe Skate / Telekinetic Glide / Jet Sprint / Heavy Charge!)
 --------------------------------------------------------------------------------
 
+-- Bigger bodies take longer, slower strides: a killer drawn twice as tall
+-- (MorphScale 2) steps about 1.5x slower than a survivor at the same speed.
+local function strideScale(character: Model): number
+	local scale = character:GetAttribute("MorphScale")
+	if type(scale) ~= "number" or scale <= 1 then
+		return 1
+	end
+	return scale ^ 0.6
+end
+
 local function applyLocomotion(joints: JointMap, archetype: string, phase: number, weight: number, isSuper: boolean, ringBoostOn: boolean, hSpeed: number)
 	if weight <= 0.005 then
 		return
@@ -1266,25 +1819,40 @@ local function applyLocomotion(joints: JointMap, archetype: string, phase: numbe
 		blendJoint(joints, "RightHip", CFrame.Angles(0.35 - sk * 0.72, 0, 0.14 + math.max(0, sk) * 0.24), weight)
 		blendJoint(joints, "RightKnee", CFrame.Angles(-0.52 - math.max(0, -sk) * 0.42, 0, 0), weight)
 		return
-	elseif archetype == "Psychic" or archetype == "Overdrive" then
-		-- Smooth Telekinetic (Silver) / Mechanical Turbine (Overdrive) Hover-Glide!
+	elseif archetype == "Overdrive" then
+		-- Back-thruster run: no steps at all. The jets push the robot forward, so it leans
+		-- into the thrust harder the faster it goes, arms swept back along the body,
+		-- legs together and trailing, and the whole frame shudders with the engines.
+		local speedNorm = math.clamp(hSpeed / 60, 0, 1)
+		local shudder = math.sin(phase * 5.3) * 0.018 + math.sin(phase * 8.9) * 0.012
+		local bank = math.sin(phase * 0.21) * 0.05
+		local pitch = -0.50 - speedNorm * 0.45
+		blendJoint(joints, "Root", CFrame.new(0, 0.42 + shudder, 0) * CFrame.Angles(pitch + shudder, 0, bank), weight)
+		blendJoint(joints, "Waist", CFrame.Angles(0.06, 0, -bank * 0.4), weight)
+		blendJoint(joints, "Neck", CFrame.Angles(-pitch * 0.8, 0, 0), weight)
+		local sweep = -0.75 - speedNorm * 0.45
+		blendJoint(joints, "LeftShoulder", CFrame.Angles(sweep, 0, -0.24 + shudder), weight)
+		blendJoint(joints, "LeftElbow", CFrame.Angles(0.10, 0, 0), weight)
+		blendJoint(joints, "RightShoulder", CFrame.Angles(sweep, 0, 0.24 - shudder), weight)
+		blendJoint(joints, "RightElbow", CFrame.Angles(0.10, 0, 0), weight)
+		local trail = -0.20 - speedNorm * 0.30
+		blendJoint(joints, "LeftHip", CFrame.Angles(trail + shudder, 0, 0.04), weight)
+		blendJoint(joints, "LeftKnee", CFrame.Angles(-0.16, 0, 0), weight)
+		blendJoint(joints, "RightHip", CFrame.Angles(trail - 0.06 - shudder, 0, -0.04), weight)
+		blendJoint(joints, "RightKnee", CFrame.Angles(-0.10, 0, 0), weight)
+		return
+	elseif archetype == "Psychic" then
+		-- Smooth Telekinetic (Silver) Hover-Glide!
 		local bob = 0.26 + math.sin(phase * 0.4) * 0.10
 		local pitch = -0.34 - math.clamp(hSpeed / 70, 0, 0.24)
 		local roll = math.sin(phase * 0.35) * 0.08
 		blendJoint(joints, "Root", CFrame.new(0, bob, 0) * CFrame.Angles(pitch, 0, roll), weight)
 		blendJoint(joints, "Waist", CFrame.Angles(0.10, 0, -roll * 0.5), weight)
 		blendJoint(joints, "Neck", CFrame.Angles(-pitch * 0.75, 0, 0), weight)
-		if archetype == "Psychic" then
-			blendJoint(joints, "LeftShoulder", CFrame.Angles(0.45, 0.12, -0.38), weight)
-			blendJoint(joints, "LeftElbow", CFrame.Angles(0.52, 0, 0), weight)
-			blendJoint(joints, "RightShoulder", CFrame.Angles(0.45, -0.12, 0.38), weight)
-			blendJoint(joints, "RightElbow", CFrame.Angles(0.52, 0, 0), weight)
-		else
-			blendJoint(joints, "LeftShoulder", CFrame.Angles(-1.12, -0.14, -0.38), weight)
-			blendJoint(joints, "LeftElbow", CFrame.Angles(0.26, 0, 0), weight)
-			blendJoint(joints, "RightShoulder", CFrame.Angles(-1.12, 0.14, 0.38), weight)
-			blendJoint(joints, "RightElbow", CFrame.Angles(0.26, 0, 0), weight)
-		end
+		blendJoint(joints, "LeftShoulder", CFrame.Angles(0.45, 0.12, -0.38), weight)
+		blendJoint(joints, "LeftElbow", CFrame.Angles(0.52, 0, 0), weight)
+		blendJoint(joints, "RightShoulder", CFrame.Angles(0.45, -0.12, 0.38), weight)
+		blendJoint(joints, "RightElbow", CFrame.Angles(0.52, 0, 0), weight)
 		blendJoint(joints, "LeftHip", CFrame.Angles(0.36, 0, -0.10), weight)
 		blendJoint(joints, "LeftKnee", CFrame.Angles(-0.68, 0, 0), weight)
 		blendJoint(joints, "RightHip", CFrame.Angles(-0.22, 0, 0.10), weight)
@@ -1302,26 +1870,50 @@ local function applyLocomotion(joints: JointMap, archetype: string, phase: numbe
 		or archetype == "Speedster_Dark"
 		or archetype == "Mimic_Disguise"
 
-	local bounce = math.abs(c) * (if isHeavy then 0.18 else 0.24)
-	local fwdLean = if ringBoostOn then -0.44 elseif useJetArms then -0.28 elseif isPredator then -0.30 elseif isHeavy then -0.20 else -0.22
-	local waistLean = if ringBoostOn then -0.34 elseif isPredator then -0.30 else -0.22
+	-- Killers carry weight: the body drops hard onto each planted foot, the hips sway onto
+	-- the stance leg and the big ones (Ancient X, Black Sun) let their arms hang and swing
+	-- a beat behind the stride.
+	local killerWeight = archetype == "OriginalX" or archetype == "ClassicX" or archetype == "AncientX" or archetype == "Mimic_TrueForm"
+	local dangleArms = archetype == "Mimic_TrueForm" or archetype == "AncientX"
 
-	blendJoint(joints, "Root", CFrame.new(0, bounce - 0.10, 0) * CFrame.Angles(fwdLean, -s * (if isHeavy then 0.16 else 0.10), 0), weight)
-	blendJoint(joints, "Waist", CFrame.Angles(waistLean, s * (if isHeavy then 0.32 else 0.24), 0), weight)
+	local bounce = math.abs(c) * (if isHeavy then 0.18 else 0.24)
+	local rootY = bounce - 0.10
+	local sway = 0
+	if killerWeight then
+		-- Sharp landing: low at foot plant (c ~ 0), slow rise mid-stride.
+		local lift = math.abs(c) ^ 1.7
+		rootY = if dangleArms then -0.30 + lift * 0.36 else -0.20 + lift * 0.30
+		sway = s * (if dangleArms then 0.11 else 0.07)
+	end
+	local fwdLean = if ringBoostOn then -0.44
+		elseif useJetArms then -0.28
+		elseif archetype == "Mimic_TrueForm" then -0.46
+		elseif isPredator then -0.30
+		elseif isHeavy then -0.26
+		else -0.22
+	local waistLean = if ringBoostOn then -0.34 elseif archetype == "Mimic_TrueForm" then -0.40 elseif isPredator then -0.30 else -0.22
+
+	blendJoint(joints, "Root", CFrame.new(0, rootY, 0) * CFrame.Angles(fwdLean, -s * (if isHeavy then 0.16 else 0.10), sway), weight)
+	blendJoint(joints, "Waist", CFrame.Angles(waistLean, s * (if isHeavy then 0.32 else 0.24), -sway * 0.6), weight)
 	blendJoint(joints, "Neck", CFrame.Angles(-(fwdLean + waistLean) * 0.78, -s * 0.14, 0), weight)
 
-	if useJetArms then
+	if dangleArms and not useJetArms then
+		-- Hanging arms: nearly straight down, a pendulum that lags the stride and lands
+		-- with a small extra swing on each step.
+		local lag = phase - 0.85
+		local ls = math.sin(lag)
+		local amp = if archetype == "Mimic_TrueForm" then 0.42 else 0.34
+		local settle = math.abs(math.cos(lag)) * 0.08
+		blendJoint(joints, "LeftShoulder", CFrame.Angles(0.16 - ls * amp + settle, 0.06, -0.16 - math.max(0, ls) * 0.10), weight)
+		blendJoint(joints, "LeftElbow", CFrame.Angles(0.20 + math.max(0, -ls) * 0.26, 0, 0), weight)
+		blendJoint(joints, "RightShoulder", CFrame.Angles(0.16 + ls * amp + settle, -0.06, 0.16 + math.max(0, -ls) * 0.10), weight)
+		blendJoint(joints, "RightElbow", CFrame.Angles(0.20 + math.max(0, ls) * 0.26, 0, 0), weight)
+	elseif useJetArms then
 		local sweep = if ringBoostOn then -1.42 else -1.26
 		blendJoint(joints, "LeftShoulder", CFrame.Angles(sweep + s * 0.16, 0, -0.32), weight)
 		blendJoint(joints, "LeftElbow", CFrame.Angles(0.26, 0, 0), weight)
 		blendJoint(joints, "RightShoulder", CFrame.Angles(sweep - s * 0.16, 0, 0.32), weight)
 		blendJoint(joints, "RightElbow", CFrame.Angles(0.26, 0, 0), weight)
-	elseif archetype == "Mimic_TrueForm" then
-		-- Brutal loping feral beast charge with reaching claw swings!
-		blendJoint(joints, "LeftShoulder", CFrame.Angles(0.55 - s * 0.85, 0, -0.34), weight)
-		blendJoint(joints, "LeftElbow", CFrame.Angles(0.75 + math.max(0, -s) * 0.4, 0, 0), weight)
-		blendJoint(joints, "RightShoulder", CFrame.Angles(0.55 + s * 0.85, 0, 0.34), weight)
-		blendJoint(joints, "RightElbow", CFrame.Angles(0.75 + math.max(0, s) * 0.4, 0, 0), weight)
 	elseif archetype == "Sol" then
 		-- Sleek poised martial feline dash!
 		blendJoint(joints, "LeftShoulder", CFrame.Angles(-0.34 - s * 0.82, 0, -0.24), weight)
@@ -1339,8 +1931,10 @@ local function applyLocomotion(joints: JointMap, archetype: string, phase: numbe
 	local strideAmp = if ringBoostOn then 1.32 elseif isHeavy then 0.98 else 1.16
 	local lHip = s * strideAmp
 	local rHip = -s * strideAmp
-	local lKnee = -0.20 - math.max(0, c) * 1.24
-	local rKnee = -0.20 - math.max(0, -c) * 1.24
+	-- Killers keep their knees bent under the load.
+	local kneeBase = if killerWeight then (if dangleArms then -0.38 else -0.30) else -0.20
+	local lKnee = kneeBase - math.max(0, c) * 1.24
+	local rKnee = kneeBase - math.max(0, -c) * 1.24
 	blendJoint(joints, "LeftHip", CFrame.Angles(lHip, 0, 0), weight)
 	blendJoint(joints, "LeftKnee", CFrame.Angles(lKnee, 0, 0), weight)
 	blendJoint(joints, "RightHip", CFrame.Angles(rHip, 0, 0), weight)
@@ -1487,6 +2081,20 @@ function AnimationController.Start()
 
 	resolveAnimationIds()
 
+	-- Per-player animation state is dropped when a player leaves.
+	Players.PlayerRemoving:Connect(function(leaving: Player)
+		playerSkillCasts[leaving] = nil
+		playerMeleeSwings[leaving] = nil
+		superCurlStart[leaving] = nil
+		superCurlAngle[leaving] = nil
+		remoteRunPhase[leaving] = nil
+		remotePrevPos[leaving] = nil
+		remoteSmoothSpeed[leaving] = nil
+		remoteCrawlW[leaving] = nil
+		remotePrevState[leaving] = nil
+		remoteFallAt[leaving] = nil
+	end)
+
 	if player.Character ~= nil then
 		task.spawn(loadTracksForCharacter, player.Character)
 	end
@@ -1527,11 +2135,13 @@ function AnimationController.Start()
 			local killerPlr = if casterUid ~= 0 then Players:GetPlayerByUserId(casterUid) else findNearestPlayer(position, 18, "Killer")
 			if killerPlr ~= nil then
 				if killerPlr == player then
-					AnimationController.PlayAction(effectType, 1.05)
+					if effectType == "AltarKick" or os.clock() - swingStartedAt > SWING_ECHO_DEDUPE then
+						AnimationController.PlayAction(effectType, 1.05)
+					end
 				else
 					playerMeleeSwings[killerPlr] = {
 						Style = effectType,
-						StartedAt = os.clock(),
+						StartedAt = os.clock() - (if effectType == "KillerSwing" then SWING_DURATION * REMOTE_SWING_SKIP else 0),
 						Duration = if effectType == "KillerSwing" then SWING_DURATION else KICK_DURATION,
 					}
 				end
@@ -1573,6 +2183,14 @@ function AnimationController.Start()
 		end
 		prevHealthState = stateStr
 
+		local attackAt = InteractionController.GetLastAttackAt()
+		if attackAt ~= seenAttackAt then
+			seenAttackAt = attackAt
+			if os.clock() - attackAt < SWING_PREDICT_WINDOW and player:GetAttribute("MatchRole") == "Killer" then
+				AnimationController.PlayAction("KillerSwing")
+			end
+		end
+
 		local isSuper = player:GetAttribute("IsSuper") == true
 		local moving = humanoid.MoveDirection.Magnitude > 0.1
 
@@ -1590,8 +2208,9 @@ function AnimationController.Start()
 
 		setLoopingTrack("AltarCharge", charging, 1)
 		setLoopingTrack("DownedCrawl", downed, if moving then 1.05 else 0.15)
-		local strideRate = math.clamp(MovementController.GetHorizontalSpeed() / 17.5, 0.8, 2)
-		setLoopingTrack("InjuredRun", injured and moving, strideRate)
+		local strideRate = math.clamp(MovementController.GetHorizontalSpeed() / 17.5, 0.8, 2.8)
+		local grounded = humanoid.FloorMaterial ~= Enum.Material.Air
+		setLoopingTrack("InjuredRun", injured and moving and not vaulting and grounded, strideRate)
 		setLoopingTrack("SuperHover", hovering, 1)
 	end)
 
@@ -1611,6 +2230,9 @@ function AnimationController.Start()
 				remoteRunPhase[other] = nil
 				remotePrevPos[other] = nil
 				remoteSmoothSpeed[other] = nil
+				remoteCrawlW[other] = nil
+				remotePrevState[other] = nil
+				remoteFallAt[other] = nil
 				continue
 			end
 			local oEntry = getJointEntry(otherChar)
@@ -1657,6 +2279,17 @@ function AnimationController.Start()
 			local oGrounded = oHum == nil or oHum.FloorMaterial ~= Enum.Material.Air
 			local oState = other:GetAttribute("HealthState")
 			local oSuper = other:GetAttribute("IsSuper") == true
+			-- Knockdown one-shot and a crawl weight that blends in and out (no snap on rescue).
+			local oStateStr = if type(oState) == "string" then oState else nil
+			if oStateStr == "Downed" and remotePrevState[other] ~= "Downed" then
+				remoteFallAt[other] = now
+			end
+			remotePrevState[other] = oStateStr
+			local crawlW = remoteCrawlW[other] or 0
+			crawlW += ((if oStateStr == "Downed" then 1 else 0) - crawlW) * expAlpha(10, safeDt)
+			remoteCrawlW[other] = crawlW
+			local fallAt = remoteFallAt[other]
+			local fallAlpha = if fallAt ~= nil then (now - fallAt) / REMOTE_FALL_SECONDS else 1
 			local oRingBoost = other:GetAttribute("RingBoostActive") == true
 
 			local pursuitState = other:GetAttribute("CrimsonPursuitState")
@@ -1677,10 +2310,13 @@ function AnimationController.Start()
 			elseif type(stunnedUntil) == "number" and sNow < stunnedUntil then
 				applyStunnedPose(oJoints, elapsedTime)
 			elseif oState == "Downed" then
-				applyDownedCrawlPose(oJoints, elapsedTime, oSpeed, 1)
+				applyDownedCrawlPose(oJoints, elapsedTime, oSpeed, math.max(crawlW, 0.02))
+				if fallAlpha < 1 then
+					applySurvivorFall(oJoints, fallAlpha, true)
+				end
 			else
 				if not oGrounded and arch ~= "CursedPlush" then
-					if oSuper and oVel.Y > 2 then
+					if oSuper and (oVel.Y > 2 or arch == "Overdrive") then
 						applySuperFlightPose(oJoints, arch, elapsedTime, oVel.Y, oSpeed, 0.98)
 					else
 						applyJumpAir(oJoints, oVel.Y, 0.96)
@@ -1694,14 +2330,21 @@ function AnimationController.Start()
 						end
 					end
 					if oEntry.HasBones and oSpeed > 2.2 and arch ~= "CursedPlush" then
-						local cadence = math.clamp(oSpeed * (if oRingBoost then 0.56 else 0.44), 8.5, 28.0)
+						local cadence = math.clamp(oSpeed * (if oRingBoost then 0.56 else 0.44), 8.5, 28.0) / strideScale(otherChar)
 						local rp = (remoteRunPhase[other] or 0) + cadence * safeDt
 						remoteRunPhase[other] = rp
 						applyLocomotion(oJoints, arch, rp, math.clamp((oSpeed - 1.4) / 10, 0, 1), oSuper, oRingBoost, oSpeed)
 						if oState == "Injured" and not oSuper then
 							applyInjuredLimpOverlay(oJoints, elapsedTime, oSpeed)
 						end
+					elseif oState == "Injured" and not oSuper and oSpeed > 2.2 then
+						-- Plain avatars: limp on top of Animate's run (the InjuredRun track is local only).
+						applyInjuredLimpOverlay(oJoints, elapsedTime, oSpeed)
 					end
+				end
+				-- Getting up after a rescue: the crawl fades out over the normal pose.
+				if crawlW > 0.01 then
+					applyDownedCrawlPose(oJoints, elapsedTime, oSpeed, crawlW)
 				end
 
 				if type(counterGuard) == "number" and sNow < counterGuard then
@@ -1800,23 +2443,27 @@ function AnimationController.Start()
 
 		-- Procedural Vault for Skinned R15
 		if isVaulting then
-			local va = math.clamp((now - vaultStartedAt) / VAULT_DURATION, 0, 1)
+			local va = math.clamp((now - vaultStartedAt) / math.max(0.05, MovementController.GetVaultDuration()), 0, 1)
 			applyVaultPose(joints, va)
 			applySecondaryBones(joints, player, archetype, elapsedTime, hSpeed)
 			return
 		end
 
 		-- Downed Crawl (procedural on Skinned R15 Bones so Downed never freezes in A-pose!)
-		local wantCrawl = state == "Downed" and myEntry.HasBones
+		-- Same procedural crawl as observers see (the DownedCrawl track does not replicate).
+		local wantCrawl = state == "Downed"
 		crawlWeight += ((if wantCrawl then 1 else 0) - crawlWeight) * expAlpha(12, safeDt)
 		if crawlWeight > 0.01 then
 			applyDownedCrawlPose(joints, elapsedTime, hSpeed, crawlWeight)
+			if now < fallUntil then
+				applySurvivorFall(joints, math.clamp((now - fallStartedAt) / math.max(0.05, fallDuration), 0, 1), fallIsKnockdown)
+			end
 			applySecondaryBones(joints, player, archetype, elapsedTime, hSpeed)
 			return
 		end
 
 		-- Altar Charge / Cocoon Rescue channeling (procedural on Skinned R15!)
-		local wantChannel = isChanneling and myEntry.HasBones and state ~= "Downed"
+		local wantChannel = isChanneling and state ~= "Downed"
 		channelWeight += ((if wantChannel then 1 else 0) - channelWeight) * expAlpha(12, safeDt)
 		if channelWeight > 0.01 then
 			applyChannelPose(joints, elapsedTime, channelWeight)
@@ -1853,20 +2500,24 @@ function AnimationController.Start()
 				or (myEntry.HasBones and hSpeed > 2.2)
 				or (isSuper and hSpeed > 14)
 				or (isKiller and hSpeed > 18)
-				or hSpeed > 26
+				or hSpeed > GameConfigs.Movement.SurvivorWalkSpeed * (if sprintWeight > 0.5 then 1.04 else 1.12)
 			)
 		sprintWeight += ((if wantMove then 1 else 0) - sprintWeight) * expAlpha(14, safeDt)
 		if sprintWeight > 0.01 then
-			local cadence = math.clamp(hSpeed * (if ringBoostOn then 0.56 else 0.44), 8.5, 28.0)
+			local cadence = math.clamp(hSpeed * (if ringBoostOn then 0.56 else 0.44), 8.5, 28.0) / strideScale(char)
 			runPhase += cadence * safeDt
 			applyLocomotion(joints, archetype, runPhase, sprintWeight, isSuper, ringBoostOn, hSpeed)
-			if state == "Injured" and not isSuper and myEntry.HasBones then
-				applyInjuredLimpOverlay(joints, elapsedTime, hSpeed)
-			end
+		end
+		if state == "Injured" and not isSuper and hSpeed > 2 and grounded and not locked then
+			applyInjuredLimpOverlay(joints, elapsedTime, hSpeed)
 		end
 
 		-- Super Flight
-		local wantFlight = not locked and isSuper and not grounded and not isLooping and (isHovering or root.AssemblyLinearVelocity.Y > 6)
+		local wantFlight = not locked
+			and isSuper
+			and not grounded
+			and not isLooping
+			and (isHovering or root.AssemblyLinearVelocity.Y > 6 or archetype == "Overdrive")
 		superFlightWeight += ((if wantFlight then 1 else 0) - superFlightWeight) * expAlpha(12, safeDt)
 		if superFlightWeight > 0.01 then
 			applySuperFlightPose(joints, archetype, elapsedTime, root.AssemblyLinearVelocity.Y, hSpeed, superFlightWeight)

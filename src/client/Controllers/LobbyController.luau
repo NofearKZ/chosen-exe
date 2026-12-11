@@ -23,6 +23,7 @@ local SettingsController = require(script.Parent.SettingsController)
 local UserInputService = game:GetService("UserInputService")
 local ProximityPromptService = game:GetService("ProximityPromptService")
 local TeleportService = game:GetService("TeleportService")
+local MarketplaceService = game:GetService("MarketplaceService")
 
 type Role = GameConfigs.Role
 type LobbyTab = GameConfigs.LobbyTab
@@ -52,12 +53,14 @@ local ERROR_TEXT: { [string]: string } = {
 	NotLoaded = "Profile still loading...",
 	NotOwned = "You do not own this style.",
 	InvalidSlot = "Invalid style slot.",
+	UnknownKiller = "That killer is not available.",
 	RoleFilledKiller = "Nobody picked Killer: you are the KILLER this round!",
 	RoleFilledSurvivor = "Too many Killers: you play SURVIVOR this round.",
 	ReserveFailed = "Could not open a match server. Press PLAY again.",
 	MatchStoreFailed = "Could not open a match server. Press PLAY again.",
 	TeleportFailed = "Teleport failed. Press PLAY again.",
 	PlayerLeft = "A player left. Back in the queue.",
+	Restricted = "Spins can't be bought with Coins here. Earn them from matches, quests and daily bonuses.",
 }
 
 local SocialService = game:GetService("SocialService")
@@ -108,6 +111,15 @@ local previewMetaLabel: TextLabel
 local previewDescLabel: TextLabel
 local previewEquipBtn: TextButton
 local previewAngle = 0
+local previewCam: Camera? = nil
+-- Rotation pivot of the preview model (survivor mannequin: root at y 3; killer: feet at y 0)
+local previewPivotY = 3
+local previewYawOffset = 0
+-- The wardrobe dresses survivors (style slots) or picks the killer you play.
+local wardrobeMode: "Survivor" | "Killer" = "Survivor"
+local selectedPreviewKiller = "Random"
+local killerModeBtn: TextButton? = nil
+local DEFAULT_PREVIEW_CAM = CFrame.lookAt(Vector3.new(0, 3.6, -6.5), Vector3.new(0, 3.2, 0))
 
 -- Mastery page
 local masteryScroll: ScrollingFrame
@@ -176,6 +188,28 @@ local function refreshPlayPage()
 	}, "\n")
 end
 
+-- "Common 60% • Rare 25% • ..." from GameConfigs.Gacha (lucky spins drop the excluded rarities).
+local function oddsLine(lucky: boolean): string
+	local gacha = GameConfigs.Gacha
+	local function included(rarity: string): boolean
+		return not (lucky and table.find(gacha.LuckySpinExcludedRarities, rarity :: any) ~= nil)
+	end
+	local total = 0
+	for _, rarity in gacha.RarityOrder do
+		if included(rarity) then
+			total += gacha.Weights[rarity] or 0
+		end
+	end
+	local parts: { string } = {}
+	for _, rarity in gacha.RarityOrder do
+		if included(rarity) and total > 0 then
+			local percent = string.gsub(string.format("%.2f", (gacha.Weights[rarity] or 0) / total * 100), "%.?0+$", "")
+			table.insert(parts, `{rarity} {percent}%`)
+		end
+	end
+	return table.concat(parts, " • ")
+end
+
 local function refreshGachaPage()
 	local coins = tonumber(player:GetAttribute("Coins")) or 0
 	local nSpins = tonumber(player:GetAttribute("NormalSpins")) or 0
@@ -230,6 +264,8 @@ local STATION_NAMES: { [string]: string } = {
 local osdScales: { UIScale } = {}
 local compactOSD = false -- phone-sized screen: DAILY folds into channel 05
 local channelRows: { [string]: { Button: any, Holder: Frame, Bar: Frame } } = {}
+-- OSD blocks the first-join tutorial points at (TutorialController).
+local tutorialTargets: { [string]: GuiObject } = {}
 local osdTimeLabel: any
 local osdIdLabel: any
 local currencyLabels: { [string]: any } = {}
@@ -664,9 +700,12 @@ local PREVIEW_TIER_DESC: { [string]: string } = {
 	Epic = "Tier 3: Pulsing rune halo + plasma spark trail",
 	Legendary = "Tier 4: Radiant 3D rings + solar ribbon trail",
 	Mythic = "Tier 5 SPECIAL: Orbiting 3D shards + Double-Helix rift wake",
+	Hyper = "Tier 6 HYPER: everything Mythic has, in the hero's own Hyper colours",
 }
 
-local function attachPreviewRarityAura(rig: Model, rarity: string, col: Color3)
+local function attachPreviewRarityAura(rig: Model, styleRarity: string, col: Color3)
+	-- Hyper builds the full Mythic set (its colours come from the style).
+	local rarity = if styleRarity == "Hyper" then "Mythic" else styleRarity
 	local secondary = Color3.new(
 		math.min(1, col.R * 0.5 + 0.5),
 		math.min(1, col.G * 0.5 + 0.5),
@@ -818,14 +857,203 @@ end
 
 local function refreshSlotButtons()
 	local activeSlot = tonumber(player:GetAttribute("ActiveStyleSlot")) or 1
+	local survivorMode = wardrobeMode == "Survivor"
 	for index, button in slotButtons do
 		local slotStyle = tostring(player:GetAttribute(`StyleSlot{index}`) or "")
-		button.BackgroundColor3 = if index == activeSlot then Colors.Survivor else Colors.PanelLight
+		button.BackgroundColor3 = if survivorMode and index == activeSlot then Colors.Survivor else Colors.PanelLight
 		button.Text = `SLOT {index}: {styleName(slotStyle)}`
+	end
+	local killerBtn = killerModeBtn
+	if killerBtn ~= nil then
+		killerBtn.BackgroundColor3 = if survivorMode then Colors.PanelLight else Colors.Killer
+		local picked = tostring(player:GetAttribute("EquippedKiller") or "Random")
+		local cfg = GameConfigs.Killers[picked]
+		killerBtn.Text = `KILLER: {if cfg then string.upper(cfg.DisplayName) else "RANDOM"}`
 	end
 end
 
+--------------------------------------------------------------------------------
+-- Wardrobe: killer mode (pick the killer you play in Casual matches)
+--------------------------------------------------------------------------------
+
+local function sortedKillerIds(): { string }
+	local ids: { string } = {}
+	for id in GameConfigs.Killers do
+		table.insert(ids, id)
+	end
+	table.sort(ids, function(a: string, b: string): boolean
+		return GameConfigs.Killers[a].DisplayName < GameConfigs.Killers[b].DisplayName
+	end)
+	return ids
+end
+
+local function setPreviewCamera(cf: CFrame)
+	local cam = previewCam
+	if cam ~= nil then
+		cam.CFrame = cf
+	end
+end
+
+-- Real killer model from ReplicatedStorage.KillerPreviews (lobby server copies them),
+-- shown at its in-match height; nil if the copy is not there.
+local function buildKillerPreviewModel(killerId: string): (Model?, number)
+	local cfg = GameConfigs.Killers[killerId]
+	local folder = ReplicatedStorage:FindFirstChild("KillerPreviews")
+	local template = if cfg and folder then folder:FindFirstChild(cfg.Morph) else nil
+	local height = GameConfigs.KillerSizing.SurvivorHeight * (if cfg then cfg.HeightScale else 1)
+	if template == nil or not template:IsA("Model") then
+		return nil, height
+	end
+	local model = template:Clone()
+	local _, size = model:GetBoundingBox()
+	if size.Y > 0.5 then
+		model:ScaleTo(model:GetScale() * height / size.Y)
+	end
+	local bboxCF, bboxSize = model:GetBoundingBox()
+	-- Feet = the lowest visible point (the invisible RootPart hangs below the feet).
+	local feetY = math.huge
+	for _, d in model:GetDescendants() do
+		if d:IsA("BasePart") and d.Transparency < 1 and d.Name ~= "RootPart" and d.Name ~= "HumanoidRootPart" then
+			local cf, s = d.CFrame, d.Size
+			local half = math.abs(cf.RightVector.Y) * s.X * 0.5 + math.abs(cf.UpVector.Y) * s.Y * 0.5 + math.abs(cf.LookVector.Y) * s.Z * 0.5
+			feetY = math.min(feetY, cf.Position.Y - half)
+		end
+	end
+	if feetY == math.huge then
+		feetY = bboxCF.Position.Y - bboxSize.Y * 0.5
+	end
+	-- Pivot at the feet, upright, so the turntable spins it in place.
+	model.WorldPivot = CFrame.new(bboxCF.Position.X, feetY, bboxCF.Position.Z)
+	return model, height
+end
+
+local function updateKillerPreview(killerId: string)
+	selectedPreviewKiller = killerId
+	local cfg = GameConfigs.Killers[killerId]
+	local picked = tostring(player:GetAttribute("EquippedKiller") or "Random")
+	if previewEmblem ~= nil then
+		previewEmblem.Visible = false
+	end
+	if cfg ~= nil then
+		local rCol = RarityColors[cfg.Rarity] or Colors.Text
+		previewNameLabel.Text = cfg.DisplayName
+		previewNameLabel.TextColor3 = rCol
+		previewMetaLabel.Text = `{string.upper(cfg.Rarity)} • {cfg.PrimaryClass} • {string.format("%.2g", cfg.HeightScale)}x size`
+		local kit = GameConfigs.KillerAbilities[killerId]
+		local kitLine = if kit then `[Q] {kit.Primary.DisplayName} • [R] {kit.Secondary.DisplayName}` else ""
+		previewDescLabel.Text = `{cfg.Title}\n{kitLine}`
+	else
+		previewNameLabel.Text = "Random Killer"
+		previewNameLabel.TextColor3 = Colors.Killer
+		previewMetaLabel.Text = "A different killer every match"
+		previewDescLabel.Text = "Pick a killer on the left to always play as them in Casual matches. Ranked keeps its draft."
+	end
+	if picked == killerId then
+		previewEquipBtn.Text = "YOUR KILLER"
+		previewEquipBtn.BackgroundColor3 = Color3.fromRGB(36, 120, 72)
+	else
+		previewEquipBtn.Text = if cfg then `PLAY AS {string.upper(cfg.DisplayName)}` else "PLAY A RANDOM KILLER"
+		previewEquipBtn.BackgroundColor3 = Colors.Killer
+	end
+
+	if previewRig ~= nil then
+		previewRig:Destroy()
+		previewRig = nil
+	end
+	local model, height = buildKillerPreviewModel(killerId)
+	if model == nil then
+		-- No model copy (or Random): a dark crimson mannequin of the right height.
+		local rig = buildPreviewRig()
+		for _, d in rig:GetDescendants() do
+			if d:IsA("BasePart") and d.Transparency < 1 then
+				d.Color = Color3.fromRGB(70, 16, 24)
+			end
+		end
+		rig:ScaleTo(height / GameConfigs.KillerSizing.SurvivorHeight)
+		rig.WorldPivot = CFrame.new(0, 0, 0)
+		model = rig
+		previewYawOffset = 0
+	else
+		previewYawOffset = math.pi -- imported killer models face +Z
+	end
+	previewPivotY = 0
+	local finalModel = model :: Model
+	finalModel:PivotTo(CFrame.Angles(0, previewAngle + previewYawOffset, 0))
+	finalModel.Parent = previewWorld
+	previewRig = finalModel
+	local dist = height * 1.6 + 1
+	setPreviewCamera(CFrame.lookAt(Vector3.new(0, height * 0.6, -dist), Vector3.new(0, height * 0.48, 0)))
+end
+
+local function rebuildKillerList()
+	for _, child in styleScroll:GetChildren() do
+		if child:IsA("Frame") or child:IsA("TextLabel") or child:IsA("TextButton") then
+			child:Destroy()
+		end
+	end
+	local picked = tostring(player:GetAttribute("EquippedKiller") or "Random")
+	local ids = sortedKillerIds()
+	table.insert(ids, 1, "Random")
+	for order, killerId in ids do
+		local cfg = GameConfigs.Killers[killerId]
+		local rCol = if cfg then (RarityColors[cfg.Rarity] or Colors.Text) else Colors.Killer
+		local isPicked = killerId == picked
+		local isSelected = killerId == selectedPreviewKiller
+		local card = UI.button({
+			LayoutOrder = order,
+			Size = UDim2.new(1, -8, 0, 52),
+			BackgroundColor3 = if isSelected then Color3.fromRGB(56, 22, 30) else Colors.PanelLight,
+			Text = "",
+			Parent = styleScroll,
+		})
+		UI.stroke(card, if isPicked then Colors.Good elseif isSelected then Colors.Killer else rCol, if isSelected or isPicked then 2 else 1)
+		UI.label({
+			Position = UDim2.fromOffset(12, 5),
+			Size = UDim2.new(1, -90, 0, 20),
+			Text = if cfg then cfg.DisplayName else "Random",
+			TextSize = 14,
+			TextColor3 = rCol,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			Parent = card,
+		})
+		UI.label({
+			Position = UDim2.fromOffset(12, 27),
+			Size = UDim2.new(1, -90, 0, 18),
+			Text = if cfg then `{cfg.Rarity}  •  {cfg.Title}` else "Surprise every match",
+			TextSize = 12,
+			TextColor3 = Colors.TextDim,
+			Font = UI.FontRegular,
+			TextTruncate = Enum.TextTruncate.AtEnd,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			Parent = card,
+		})
+		if isPicked then
+			UI.badge({
+				AnchorPoint = Vector2.new(1, 0.5),
+				Position = UDim2.new(1, -8, 0.5, 0),
+				Size = UDim2.fromOffset(60, 22),
+				Text = "PICKED",
+				TextColor3 = Colors.Background,
+				Parent = card,
+			}, Colors.Good)
+		end
+		card.Activated:Connect(function()
+			Sfx.play("UI_Click")
+			selectedPreviewKiller = killerId
+			rebuildKillerList()
+		end)
+	end
+	updateKillerPreview(selectedPreviewKiller)
+end
+
 local function rebuildWardrobeList()
+	if wardrobeMode == "Killer" then
+		rebuildKillerList()
+		return
+	end
+	previewPivotY = 3
+	previewYawOffset = 0
+	setPreviewCamera(DEFAULT_PREVIEW_CAM)
 	for _, child in styleScroll:GetChildren() do
 		if child:IsA("Frame") or child:IsA("TextLabel") or child:IsA("TextButton") then
 			child:Destroy()
@@ -847,7 +1075,7 @@ local function rebuildWardrobeList()
 		end
 	end
 
-	local rarityRank: { [string]: number } = { Mythic = 5, Legendary = 4, Epic = 3, Rare = 2, Common = 1 }
+	local rarityRank: { [string]: number } = { Hyper = 6, Mythic = 5, Legendary = 4, Epic = 3, Rare = 2, Common = 1 }
 	table.sort(ownedIds, function(a: string, b: string): boolean
 		local sa, sb = GameConfigs.Styles[a], GameConfigs.Styles[b]
 		local ra, rb = rarityRank[sa.Rarity] or 0, rarityRank[sb.Rarity] or 0
@@ -1767,7 +1995,7 @@ local function doSpin(lucky: boolean)
 		rouletteTitle.Text = `{string.upper(rarity)}{pityTag}: {styleName(styleId)}`
 		rouletteTitle.TextColor3 = color
 		rouletteStroke.Color = color
-		rouletteStroke.Thickness = if rarity == "Mythic" or rarity == "Legendary" then 3 else 2
+		rouletteStroke.Thickness = if rarity == "Hyper" then 4 elseif rarity == "Mythic" or rarity == "Legendary" then 3 else 2
 		rouletteSub.Text = if spinResult.IsNew
 			then "NEW STYLE UNLOCKED! Open Wardrobe to preview in 3D & equip."
 			else `Duplicate — refunded +{tostring(spinResult.RefundCoins)} Coins`
@@ -1812,6 +2040,35 @@ end
 -- Build UI & Lifecycle
 --------------------------------------------------------------------------------
 
+-- The OSD block a tutorial step points at: "PlayBlock", "Wallet", "LapBlock", "Daily",
+-- "Channel<Id>" (e.g. "ChannelGacha"). Nil before Start or when it is hidden.
+function LobbyController.GetTutorialTarget(name: string): GuiObject?
+	local target = tutorialTargets[name]
+	if target == nil or target.Parent == nil or not target.Visible or not topStrip.Visible then
+		return nil
+	end
+	return target
+end
+
+-- Opens a lobby channel by id ("Play", "Gacha", ...), or closes the open one with nil.
+function LobbyController.OpenChannel(id: string?)
+	if id == nil then
+		openTab(nil)
+	elseif activeTab ~= id then
+		openChannel(id)
+	end
+end
+
+-- True while the lobby OSD is on screen (not in the menu, a match or the arena place).
+function LobbyController.IsOSDVisible(): boolean
+	return topStrip ~= nil and topStrip.Visible
+end
+
+-- The open channel (modal) id, or nil.
+function LobbyController.GetActiveChannel(): string?
+	return activeTab
+end
+
 function LobbyController.Start()
 	if started then
 		return
@@ -1838,6 +2095,7 @@ function LobbyController.Start()
 
 	-- Top-centre: race-track lap clock, driven by the server TimeTrial attributes.
 	local lapBlock = osdBlock("Lap", Vector2.new(0.5, 0), UDim2.new(0.5, 0, 0, 64), Vector2.new(420, 70))
+	tutorialTargets.LapBlock = lapBlock
 	lapBlock.Visible = false
 	local lapTime = osdText(lapBlock, { Size = UDim2.fromOffset(420, 40), TextSize = 40, TextXAlignment = Enum.TextXAlignment.Center, Text = "" })
 	local lapInfo = osdText(lapBlock, { Position = UDim2.fromOffset(0, 46), Size = UDim2.fromOffset(420, 20), TextSize = 16, TextXAlignment = Enum.TextXAlignment.Center, Text = "" })
@@ -1888,6 +2146,7 @@ function LobbyController.Start()
 
 	-- Top-right: currency as screen digits, [+] opens the gacha channel.
 	local wallet = osdBlock("Wallet", Vector2.new(1, 0), UDim2.new(1, -28, 0, 64), Vector2.new(440, 60))
+	tutorialTargets.Wallet = wallet
 	for index, spec in { { "Coins", "COINS [+]" }, { "NormalSpins", "SPINS [+]" }, { "LuckySpins", "LUCKY [+]" } } do
 		local x = 440 - (4 - index) * 146
 		currencyLabels[spec[1]] = osdText(wallet, { Position = UDim2.fromOffset(x, 0), Size = UDim2.fromOffset(140, 32), TextSize = 30, TextXAlignment = Enum.TextXAlignment.Right })
@@ -1920,10 +2179,12 @@ function LobbyController.Start()
 			openChannel(spec.Id)
 		end)
 		channelRows[spec.Id] = { Button = button, Holder = holder, Bar = bar }
+		tutorialTargets[`Channel{spec.Id}`] = holder
 	end
 
 	-- Right: daily quests as volume bars.
 	dailyPanel = osdBlock("Daily", Vector2.new(1, 0), UDim2.new(1, -28, 0, 150), Vector2.new(400, 176), 0.6)
+	tutorialTargets.Daily = dailyPanel
 	osdText(dailyPanel, { Position = UDim2.fromOffset(18, 14), Size = UDim2.fromOffset(200, 20), Text = "DAILY", TextSize = 18 })
 	dailyClock = osdText(dailyPanel, { Position = UDim2.fromOffset(182, 14), Size = UDim2.fromOffset(200, 20), Text = "", TextSize = 18, TextXAlignment = Enum.TextXAlignment.Right })
 	for i = 1, GameConfigs.DailyQuests.ActiveCount do
@@ -1946,6 +2207,7 @@ function LobbyController.Start()
 
 	-- Bottom-right: the VCR play block.
 	local play = osdBlock("Play", Vector2.new(1, 1), UDim2.new(1, -28, 1, -30), Vector2.new(440, 158))
+	tutorialTargets.PlayBlock = play
 	local invite = osdText(play, { Size = UDim2.fromOffset(440, 18), Text = "[+] INVITE FRIENDS", TextSize = 14, TextXAlignment = Enum.TextXAlignment.Right }, "TextButton")
 	invite.Activated:Connect(function()
 		task.spawn(function()
@@ -2292,7 +2554,7 @@ function LobbyController.Start()
 	UI.label({
 		LayoutOrder = 6,
 		Size = UDim2.new(1, 0, 0, 52),
-		Text = "SURVIVOR: [Shift] Sprint • [Space] Vault/QTE • [E] Altar/Rescue • [F] Class Skill • [G] Ping\nKILLER: [LMB] Attack • [E] Kick Altar • [Q] / [R] Archetype Abilities",
+		Text = "SURVIVOR: [Shift] Sprint • [Space] Vault/QTE • [T] Altar/Rescue • [Q]/[E]/[F] Skills • [G] Ping\nKILLER: [LMB] Attack • [Space] Heavy Vault • [T] Kick Altar • [Q] / [R] Archetype Abilities • [Alt] Free Cursor",
 		TextSize = 12,
 		TextWrapped = true,
 		TextColor3 = Colors.TextDim,
@@ -2351,7 +2613,7 @@ function LobbyController.Start()
 	rouletteSub = UI.label({
 		Position = UDim2.fromOffset(0, 48),
 		Size = UDim2.new(1, 0, 0, 44),
-		Text = "Common 60% • Rare 25% • Epic 11% • Legendary 3.5% • Mythic 0.5%",
+		Text = "Ready to roll!",
 		TextSize = 13,
 		TextWrapped = true,
 		TextColor3 = Colors.TextDim,
@@ -2417,6 +2679,79 @@ function LobbyController.Start()
 		doBuySpin(true)
 	end)
 
+	-- Once Coins can be bought with Robux, spins bought with Coins are paid random items:
+	-- hide the buy row where they are restricted (the server refuses them there too).
+	local coinsForSale = false
+	for _, product in GameConfigs.DevProducts do
+		if product.Id > 0 and (product.Reward.Coins or 0) > 0 then
+			coinsForSale = true
+		end
+	end
+	if coinsForSale then
+		task.spawn(function()
+			local ok, policy = pcall(function()
+				return game:GetService("PolicyService"):GetPolicyInfoForPlayerAsync(player)
+			end)
+			local restricted = not ok or type(policy) ~= "table" or (policy :: any).ArePaidRandomItemsRestricted == true
+			buyRow.Visible = not restricted
+		end)
+	end
+
+	-- Odds are always on screen before any spin (Roblox paid random item policy).
+	UI.label({
+		LayoutOrder = 6,
+		Size = UDim2.new(1, 0, 0, 46),
+		Text = `ODDS  NORMAL: {oddsLine(false)}\nLUCKY: {oddsLine(true)}  ·  Mythic guaranteed by spin {GameConfigs.Gacha.MythicPity}`,
+		TextSize = 12,
+		TextWrapped = true,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextColor3 = Colors.TextDim,
+		Font = UI.FontMono,
+		Parent = gachaPage,
+	})
+
+	-- Coin packs (developer products). Only products with a real id are shown.
+	local packs: { { Key: string, Config: GameConfigs.DevProductConfig } } = {}
+	for key, product in GameConfigs.DevProducts do
+		if product.Id > 0 then
+			table.insert(packs, { Key = key, Config = product })
+		end
+	end
+	table.sort(packs, function(a, b)
+		return a.Config.Order < b.Config.Order
+	end)
+	if #packs > 0 then
+		local packRow = UI.apply(Instance.new("Frame"), {
+			LayoutOrder = 7,
+			Size = UDim2.new(1, 0, 0, 36),
+			BackgroundTransparency = 1,
+			Parent = gachaPage,
+		})
+		UI.list(packRow, 10, Enum.FillDirection.Horizontal)
+		for index, pack in packs do
+			local packButton = UI.button({
+				LayoutOrder = index,
+				Size = UDim2.new(1 / #packs, -7, 1, 0),
+				Text = string.upper(pack.Config.Name),
+				TextSize = 13,
+				BackgroundColor3 = Color3.fromRGB(150, 110, 20),
+				Parent = packRow,
+			})
+			task.spawn(function()
+				local ok, info = pcall(function()
+					return MarketplaceService:GetProductInfoAsync(pack.Config.Id, Enum.InfoType.Product)
+				end)
+				if ok and type(info) == "table" and type((info :: any).PriceInRobux) == "number" then
+					packButton.Text = `{string.upper(pack.Config.Name)}  ·  R$ {(info :: any).PriceInRobux}`
+				end
+			end)
+			packButton.Activated:Connect(function()
+				Sfx.play("UI_Click")
+				MarketplaceService:PromptProductPurchase(player, pack.Config.Id)
+			end)
+		end
+	end
+
 	----------------------------------------------------------------------------
 	-- WARDROBE PAGE (Left: slots + owned styles | Right: live 3D ViewportFrame)
 	----------------------------------------------------------------------------
@@ -2428,16 +2763,19 @@ function LobbyController.Start()
 		Parent = wardrobePage,
 	})
 	UI.list(slotRow, 6, Enum.FillDirection.Horizontal)
+	-- One column per style slot plus one for the killer picker.
+	local slotColumns = GameConfigs.Data.StyleSlotCount + 1
 	for slot = 1, GameConfigs.Data.StyleSlotCount do
 		local slotBtn = UI.button({
 			LayoutOrder = slot,
-			Size = UDim2.new(1 / GameConfigs.Data.StyleSlotCount, -4, 1, 0),
+			Size = UDim2.new(1 / slotColumns, -4, 1, 0),
 			Text = `SLOT {slot}`,
 			TextSize = 12,
 			TextTruncate = Enum.TextTruncate.AtEnd,
 			Parent = slotRow,
 		})
 		slotBtn.Activated:Connect(function()
+			wardrobeMode = "Survivor"
 			local ok, err = Remotes.Functions.SetActiveStyleSlot:InvokeServer(slot)
 			if ok == true then
 				Sfx.play("UI_Click")
@@ -2453,6 +2791,24 @@ function LobbyController.Start()
 		end)
 		table.insert(slotButtons, slotBtn)
 	end
+	local killerBtn = UI.button({
+		LayoutOrder = GameConfigs.Data.StyleSlotCount + 1,
+		Size = UDim2.new(1 / slotColumns, -4, 1, 0),
+		Text = "KILLER: RANDOM",
+		TextSize = 12,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		Parent = slotRow,
+	})
+	killerModeBtn = killerBtn
+	killerBtn.Activated:Connect(function()
+		Sfx.play("UI_Click")
+		wardrobeMode = "Killer"
+		selectedPreviewKiller = tostring(player:GetAttribute("EquippedKiller") or "Random")
+		wardrobeInfoLabel.Text = "Pick the killer you play in Casual matches."
+		wardrobeInfoLabel.TextColor3 = Colors.TextDim
+		refreshSlotButtons()
+		rebuildWardrobeList()
+	end)
 
 	wardrobeInfoLabel = UI.label({
 		Position = UDim2.fromOffset(0, 36),
@@ -2509,8 +2865,9 @@ function LobbyController.Start()
 	previewWorld.Parent = previewViewport
 	local vpCam = Instance.new("Camera")
 	vpCam.FieldOfView = 42
-	vpCam.CFrame = CFrame.lookAt(Vector3.new(0, 3.6, -6.5), Vector3.new(0, 3.2, 0))
+	vpCam.CFrame = DEFAULT_PREVIEW_CAM
 	vpCam.Parent = previewViewport
+	previewCam = vpCam
 	previewViewport.CurrentCamera = vpCam
 
 	previewNameLabel = UI.label({
@@ -2549,6 +2906,21 @@ function LobbyController.Start()
 		Parent = previewCol,
 	})
 	previewEquipBtn.Activated:Connect(function()
+		if wardrobeMode == "Killer" then
+			local killerId = selectedPreviewKiller
+			local ok, err = Remotes.Functions.EquipKiller:InvokeServer(killerId)
+			if ok == true then
+				Sfx.play("UI_Purchase")
+				local cfg = GameConfigs.Killers[killerId]
+				wardrobeInfoLabel.Text = if cfg then `You play {cfg.DisplayName} in Casual matches.` else "You play a random killer."
+				wardrobeInfoLabel.TextColor3 = Colors.Good
+			else
+				Sfx.play("UI_Error")
+				wardrobeInfoLabel.Text = ERROR_TEXT[tostring(err)] or tostring(err or "Failed")
+				wardrobeInfoLabel.TextColor3 = Colors.Bad
+			end
+			return -- the EquippedKiller attribute change refreshes the list
+		end
 		local slot = tonumber(player:GetAttribute("ActiveStyleSlot")) or 1
 		local ok, err = Remotes.Functions.EquipStyle:InvokeServer(slot, selectedPreviewStyle)
 		if ok == true then
@@ -2705,7 +3077,13 @@ function LobbyController.Start()
 		refreshGachaPage()
 		if activeTab == "Wardrobe" then
 			refreshSlotButtons()
-			updateWardrobePreview(selectedPreviewStyle)
+			if wardrobeMode == "Killer" then
+				if name == "EquippedKiller" then
+					rebuildKillerList()
+				end
+			else
+				updateWardrobePreview(selectedPreviewStyle)
+			end
 		elseif activeTab == "Mastery" then
 			refreshMasteryPage()
 		elseif activeTab == "Quests" then
@@ -2716,7 +3094,7 @@ function LobbyController.Start()
 	RunService.RenderStepped:Connect(function(dt: number)
 		if activeTab == "Wardrobe" and modalFrame.Visible and previewRig ~= nil then
 			previewAngle += dt * 0.9
-			previewRig:PivotTo(CFrame.new(0, 3, 0) * CFrame.Angles(0, previewAngle, 0))
+			previewRig:PivotTo(CFrame.new(0, previewPivotY, 0) * CFrame.Angles(0, previewAngle + previewYawOffset, 0))
 		end
 	end)
 

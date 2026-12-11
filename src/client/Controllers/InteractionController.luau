@@ -35,8 +35,11 @@ local player = Players.LocalPlayer
 local InteractionController = {}
 
 local started = false
-local holdingE = false
-local touchHoldingE = false
+local holdingInteract = false
+-- Altar / cocoon key (not E: E is a hero skill). Shown by key name, not by keyboard layout.
+local INTERACT_KEY: Enum.KeyCode = GameConfigs.Controls.InteractKey
+local INTERACT_LABEL = INTERACT_KEY.Name
+local touchHoldingInteract = false
 local activeHold: Target? = nil -- what the server currently thinks we are holding
 local lastTarget: Target? = nil
 local lastAttackAt = 0
@@ -67,6 +70,17 @@ end
 
 local function isKiller(): boolean
 	return player:GetAttribute("MatchRole") == "Killer"
+end
+
+-- The server rejects swings while stunned or hauling over a barrier: don't spend the
+-- cooldown (or flash the ATTACK button) on them.
+local function canSwing(): boolean
+	local now = workspace:GetServerTimeNow()
+	local stunnedUntil = player:GetAttribute("StunnedUntil")
+	if type(stunnedUntil) == "number" and now < stunnedUntil then
+		return false
+	end
+	return true
 end
 
 local function survivorCanInteract(): boolean
@@ -156,11 +170,11 @@ end
 
 local function promptText(target: Target): string
 	if target.Kind == "Kick" then
-		return "[E] Kick altar"
+		return `[{INTERACT_LABEL}] Kick altar`
 	elseif target.Kind == "Cocoon" then
 		local owner = Players:GetPlayerByUserId(tonumber(target.Id) or 0)
 		local name = if owner then owner.DisplayName else "teammate"
-		return if activeHold ~= nil then `Breaking {name}'s cocoon...` else `Hold [E] to break {name}'s cocoon`
+		return if activeHold ~= nil then `Breaking {name}'s cocoon...` else `Hold [{INTERACT_LABEL}] to break {name}'s cocoon`
 	end
 	local progress = target.Instance:GetAttribute("Progress")
 	local percent = if type(progress) == "number" then math.floor(progress) else 0
@@ -168,18 +182,20 @@ local function promptText(target: Target): string
 	if type(blockedUntil) == "number" and blockedUntil > workspace:GetServerTimeNow() then
 		return `Altar blocked ({math.ceil(blockedUntil - workspace:GetServerTimeNow())}s) - {percent}%`
 	end
-	return if activeHold ~= nil then `Charging altar... {percent}%` else `Hold [E] to charge altar - {percent}%`
+	return if activeHold ~= nil then `Charging altar... {percent}%` else `Hold [{INTERACT_LABEL}] to charge altar - {percent}%`
 end
 
-local function triggerAttack()
-	if not inMatch() or not isKiller() then
-		return
+local function triggerAttack(): boolean
+	if not inMatch() or not isKiller() or not canSwing() then
+		return false
 	end
 	local now = os.clock()
 	if now - lastAttackAt >= HealthConfig.KillerAttackCooldownSeconds then
 		lastAttackAt = now
 		Remotes.Events.KillerAttack:FireServer()
+		return true
 	end
+	return false
 end
 
 local function triggerKickIfReady()
@@ -193,10 +209,10 @@ local function triggerKickIfReady()
 end
 
 function InteractionController.SetTouchInteract(held: boolean)
-	touchHoldingE = held
+	touchHoldingInteract = held
 	if held then
 		triggerKickIfReady()
-	elseif not holdingE then
+	elseif not holdingInteract then
 		releaseHold()
 	end
 end
@@ -228,20 +244,17 @@ local function isPointerOverInteractiveUI(screenPos: Vector3): boolean
 end
 
 function InteractionController.TriggerKillerAttack(): boolean
-	if not inMatch() or not isKiller() then
-		return false
-	end
-	local now = os.clock()
-	if now - lastAttackAt >= HealthConfig.KillerAttackCooldownSeconds then
-		lastAttackAt = now
-		Remotes.Events.KillerAttack:FireServer()
-		return true
-	end
-	return false
+	return triggerAttack()
 end
 
 function InteractionController.GetAttackCooldownRemaining(): number
 	return math.max(0, (lastAttackAt + HealthConfig.KillerAttackCooldownSeconds) - os.clock())
+end
+
+-- os.clock() of the last swing this client sent (0 before the first). AnimationController uses it
+-- to start the swing pose on the click frame instead of waiting for the server echo.
+function InteractionController.GetLastAttackAt(): number
+	return lastAttackAt
 end
 
 function InteractionController.GetActiveHoldKind(): TargetKind?
@@ -286,16 +299,16 @@ function InteractionController.Start()
 		if gameProcessed then
 			return
 		end
-		if input.KeyCode == Enum.KeyCode.E then
-			holdingE = true
+		if input.KeyCode == INTERACT_KEY then
+			holdingInteract = true
 			triggerKickIfReady()
 		end
 	end)
 
 	UserInputService.InputEnded:Connect(function(input: InputObject)
-		if input.KeyCode == Enum.KeyCode.E then
-			holdingE = false
-			if not touchHoldingE then
+		if input.KeyCode == INTERACT_KEY then
+			holdingInteract = false
+			if not touchHoldingInteract then
 				releaseHold()
 			end
 		end
@@ -306,7 +319,7 @@ function InteractionController.Start()
 		lastTarget = target
 
 		-- Keep the server's view of our hold in sync with what we are looking at.
-		local wanted: Target? = if (holdingE or touchHoldingE) and target ~= nil and target.Kind ~= "Kick" then target else nil
+		local wanted: Target? = if (holdingInteract or touchHoldingInteract) and target ~= nil and target.Kind ~= "Kick" then target else nil
 		if not sameTarget(wanted, activeHold) then
 			releaseHold()
 			if wanted ~= nil then

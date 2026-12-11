@@ -23,6 +23,8 @@ local RunService = game:GetService("RunService")
 local GameConfigs = require(ReplicatedStorage.Shared.Configs.GameConfigs)
 local Remotes = require(ReplicatedStorage.Shared.Remotes)
 local PlayerDataManager = require(script.Parent.Parent.Core.PlayerDataManager)
+local Analytics = require(script.Parent.Analytics)
+local BadgeAwarder = require(script.Parent.BadgeAwarder)
 
 local TimeTrial = {}
 
@@ -303,6 +305,14 @@ local function onGate(player: Player, index: number, rows: Instance?)
 				local isNewBest: boolean
 				if reward ~= nil then
 					isNewBest = reward.IsNewBest
+					Analytics.Wallet(player, {
+						Coins = reward.CoinsEarned,
+						NormalSpins = reward.NormalSpinsEarned,
+						LuckySpins = reward.LuckySpinsEarned,
+					}, "Gameplay", "TimeTrial")
+					if table.find(reward.NewMedals, "Gold") ~= nil then
+						BadgeAwarder.Award(player, "TimeTrialGold")
+					end
 					local msg = buildRewardMessage(lap, reward)
 					if msg ~= nil then
 						Remotes.Events.Notify:FireClient(player, msg)

@@ -2,26 +2,36 @@
 --[[
 	MovementController (client)
 	Characters are client-owned, so movement runs here, driven by server attributes:
-	  BaseWalkSpeed, SpeedBoostUntil, StunnedUntil (server time), HealthState, IsSuper,
-	  MatchRole, SurvivorClass, SuperRings.
+	  BaseWalkSpeed, SpeedBoostUntil, SpeedBuffUntil, SlowedUntil, StunnedUntil (server
+	  time), HealthState, IsSuper, MatchRole, SurvivorClass, SuperFlightEnergy,
+	  SuperFlightLockedUntil.
 
 	  Sprint       Left Shift, stamina 100, drain 12/s, regen after a short delay
 	               (Runner regenerates faster), 2 s exhaustion at 0. Survivors only.
-	  Pace         Survivor 22 / sprint 33, Super 52; runs build up from 60% (Super 45%).
-	               Jump height per role (7.5 / Killer 6 / Super 13); releasing Space while
+	  Pace         BaseWalkSpeed from the server (the Super gets Super.SuperWalkSpeed);
+	               runs build up from RunStartFraction (Super: SuperRunStartFraction).
+	               Jump height per role from GameConfigs.Movement; releasing Space while
 	               rising trims the jump (short hop). Downed, stunned, cocooned: no jump.
 	  Physics Feel Exponential speed smoothing, downhill slope momentum (+12-18%),
 	               smooth boost/loop exit velocity taper, Coyote Time (0.13s),
 	               Jump Buffer (0.12s), procedural torso lean & turn banking,
 	               and event hooks (OnMovementEvent) for Camera / Audio / VFX.
-	  Vault        Space next to a part in Workspace.Barriers (facing it) vaults over it.
-	  Springs      parts in Workspace.Springs launch along their UpVector.
-	  BoostPads    parts in Workspace.BoostPads launch along LookVector with smooth taper.
+	  Vault        Space next to a part in Workspace.Barriers (facing it) vaults a Survivor
+	               over it. Killers have no vault: they simply jump the low walls.
+	  Springs      parts in Workspace.Springs launch along their UpVector (or their
+	               LaunchDirection attribute, for upright springs that launch at an angle).
+	  BoostPads    parts in Workspace.BoostPads launch along the player's run (velocity, else
+	               MoveDirection, else the pad's LookVector) on the pad slope, with smooth taper.
 	  Loops        360° stone loops in Workspace.Loops with exit momentum carry-through.
 	  Knockback    ApplyKnockback from the server (Killer hit by the Super).
-	  Super form   LMB Homing Strike, Q Chaos Burst, E Aura Dash (3 rings), hold Space to hover.
+	  Super form   LMB Homing Strike, Q Chaos Burst, E Aura Dash (ground only), hold Space
+	               to fly. Flight runs on an energy meter (SuperFlightEnergySeconds) that
+	               drains while thrusting in the air and refills on the ground, and climbs
+	               to at most SuperFlightMaxAltitude above the surface below.
 
-	The server re-checks every Super ability (range, cooldown, ring cost).
+	The server re-checks every Super ability (range, cooldown, ground) and tracks the same
+	flight meter: its SuperFlightEnergy only lowers the local one, and
+	SuperFlightLockedUntil blocks flight.
 ]]
 
 local ContextActionService = game:GetService("ContextActionService")
@@ -31,6 +41,7 @@ local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 
 local GameConfigs = require(ReplicatedStorage.Shared.Configs.GameConfigs)
+local SuperMoves = require(ReplicatedStorage.Shared.Util.SuperMoves)
 local Remotes = require(ReplicatedStorage.Shared.Remotes)
 
 type SuperAbility = GameConfigs.SuperAbility
@@ -68,6 +79,9 @@ local BOOST_COOLDOWN_SECONDS = 0.45
 local BOOST_TAPER_SECONDS = 0.3
 local LOOP_COOLDOWN_SECONDS = 0.55
 local LOOP_ENTER_MIN_SPEED = 28
+local LOOP_ENTRY_WINDOW = 0.9 -- radians from the loop's foot where a ride may start (never on top of the arch)
+local SPRING_FORWARD_MIN_SPEED = 12 -- tilted springs with more forward speed than this hold it briefly
+local SPRING_FORWARD_HOLD_SECONDS = 0.25
 local LOOP_STALL_MIN_SPEED = 22
 local LOOP_JUMP_OFF_IMPULSE = 48
 
@@ -81,6 +95,12 @@ local COYOTE_TIME_SECONDS = 0.13
 local JUMP_BUFFER_SECONDS = 0.12
 local HARD_LAND_MIN_SPEED = 36
 
+-- Super flight prediction (gameplay limits live in GameConfigs.Movement.SuperFlight*)
+local FLIGHT_SERVER_ENERGY_SLACK = 0.3 -- local energy may lead the server's SuperFlightEnergy by this much
+local FLIGHT_GROUND_PROBE_EXTRA = 24 -- ground ray reaches this far past SuperFlightMaxAltitude
+local FLIGHT_CAP_SETTLE_STUDS = 2 -- above the cap by more than this, lift turns off and the Super drops
+local FLIGHT_RAY_MAX_SKIPS = 3 -- characters the ground ray may pass through per probe
+
 local player = Players.LocalPlayer
 
 local MovementController = {}
@@ -93,8 +113,11 @@ local sprintHeld = false
 local touchSprintHeld = false
 local sprinting = false
 local vaulting = false
+local vaultDuration = MovementConfig.VaultSeconds
 local hoverHeld = false
 local touchHoverHeld = false
+local flightEnergy = MovementConfig.SuperFlightEnergySeconds -- predicted Super flight meter (seconds)
+local flightRefillAt = 0 -- os.clock(); ground refill starts at this time
 local lastSpringAt = 0
 local lastBoostAt = 0
 local lastLoopAt = 0
@@ -704,7 +727,7 @@ end
 -- Vaulting
 --------------------------------------------------------------------------------
 
-local function findVaultTarget(root: BasePart): (BasePart?, Vector3?)
+local function findVaultTarget(root: BasePart, range: number?): (BasePart?, Vector3?)
 	local look = flat(root.CFrame.LookVector)
 	if look.Magnitude < 0.01 then
 		return nil, nil
@@ -712,7 +735,7 @@ local function findVaultTarget(root: BasePart): (BasePart?, Vector3?)
 	look = look.Unit
 	local best: BasePart? = nil
 	local bestPoint: Vector3? = nil
-	local bestDistance = MovementConfig.VaultRange
+	local bestDistance = range or MovementConfig.VaultRange
 	for _, part in partsIn(GameConfigs.World.Barriers) do
 		local point = closestPointOnPart(part, root.Position)
 		local offset = flat(point - root.Position)
@@ -730,20 +753,22 @@ end
 
 local function vault(root: BasePart, barrier: BasePart, closest: Vector3)
 	vaulting = true
-	emitMovementEvent("Vault", { Position = root.Position })
+	jumpBufferUntil = 0
+	emitMovementEvent("Vault", { Position = root.Position, Heavy = false })
 
-	local direction = flat(root.CFrame.LookVector).Unit
 	local cf = barrier.CFrame
 	local size = barrier.Size
+	local startPosition = root.Position
+	local direction = flat(root.CFrame.LookVector).Unit
 	local depth = math.abs(direction:Dot(cf.RightVector)) * size.X
 		+ math.abs(direction:Dot(cf.UpVector)) * size.Y
 		+ math.abs(direction:Dot(cf.LookVector)) * size.Z
-	local startPosition = root.Position
 	local endPosition = Vector3.new(closest.X, startPosition.Y, closest.Z) + direction * (depth + 2.5)
-	local peakY = math.max(startPosition.Y, barrier.Position.Y + size.Y / 2 + 3.5)
+	local peakY = math.max(startPosition.Y, endPosition.Y, barrier.Position.Y + size.Y / 2 + 3.5)
 	local duration = if player:GetAttribute("SurvivorClass") == "Runner"
 		then MovementConfig.RunnerVaultSeconds
 		else MovementConfig.VaultSeconds
+	vaultDuration = duration
 	local facing = CFrame.lookAt(Vector3.zero, direction)
 
 	local vaultStartedAt = os.clock()
@@ -849,6 +874,16 @@ end
 -- Springs, BoostPads, 360 Loops, Knockback, Dashes, Hover
 --------------------------------------------------------------------------------
 
+-- Launch direction of a spring: its LaunchDirection attribute (set on springs that stand
+-- upright on the ground but launch at an angle), else its UpVector.
+local function springDirection(spring: BasePart): Vector3
+	local dir = spring:GetAttribute("LaunchDirection")
+	if typeof(dir) == "Vector3" and dir.Magnitude > 0.1 then
+		return dir.Unit
+	end
+	return spring.CFrame.UpVector
+end
+
 local function updateSprings(humanoid: Humanoid, root: BasePart)
 	local clock = os.clock()
 	if clock - lastSpringAt < SPRING_COOLDOWN_SECONDS then
@@ -866,12 +901,22 @@ local function updateSprings(humanoid: Humanoid, root: BasePart)
 				jumpCutUntil = 0
 				jumpedSinceGrounded = true
 				local speed = numberAttribute(spring, "LaunchSpeed", MovementConfig.SpringLaunchSpeed)
+					* MovementConfig.SpringLaunchMultiplier
 				humanoid:ChangeState(Enum.HumanoidStateType.Freefall)
-				root.AssemblyLinearVelocity = spring.CFrame.UpVector * speed
+				local launchDir = springDirection(spring)
+				root.AssemblyLinearVelocity = launchDir * speed
+				-- Tilted spring: hold the forward part of the launch briefly, or Humanoid air
+				-- control eats it at once and the spring feels weak.
+				local launchFlat = flat(launchDir * speed)
+				if launchFlat.Magnitude > SPRING_FORWARD_MIN_SPEED then
+					boostVelocity = launchFlat
+					boostHoldUntil = clock + SPRING_FORWARD_HOLD_SECONDS
+					boostTaperUntil = boostHoldUntil + BOOST_TAPER_SECONDS
+				end
 				emitMovementEvent("SpringLaunch", {
 					Position = spring.Position,
 					Speed = speed,
-					Direction = spring.CFrame.UpVector,
+					Direction = launchDir,
 				})
 				return
 			end
@@ -1129,6 +1174,13 @@ local function updatePhysicsLoop(humanoid: Humanoid, root: BasePart, dt: number)
 			rawTheta -= 2 * math.pi
 		elseif dir == -1 and rawTheta < math.pi * 0.5 then
 			rawTheta += 2 * math.pi
+		end
+		-- Only start the ride at the loop's foot, never on the outside or the top of the arch.
+		if
+			(dir == 1 and math.abs(rawTheta) > LOOP_ENTRY_WINDOW)
+			or (dir == -1 and math.abs(rawTheta - 2 * math.pi) > LOOP_ENTRY_WINDOW)
+		then
+			return
 		end
 
 		local worldHelixTan = baseCF:VectorToWorldSpace(computeLocalHelixTangent(math.clamp(rawTheta, 0, 2 * math.pi), R, S, dir))
@@ -1453,6 +1505,39 @@ end
 
 local flightRayParams = RaycastParams.new()
 flightRayParams.FilterType = Enum.RaycastFilterType.Exclude
+local flightRayCharacter: Instance? = nil -- the own character flightRayParams was set up for
+
+-- Root height above the first surface below that is not part of a player character (the
+-- server measures it the same way), or nil when nothing is found within `range` studs.
+-- Characters the ray hits are added to the filter, which resets when the own character changes.
+local function flightAltitude(root: BasePart, range: number): number?
+	local character = root.Parent
+	if character ~= flightRayCharacter then
+		flightRayCharacter = character
+		flightRayParams.FilterDescendantsInstances = if character ~= nil then { character } else {}
+	end
+	local origin = root.Position
+	local direction = Vector3.new(0, -range, 0)
+	for _ = 0, FLIGHT_RAY_MAX_SKIPS do
+		local hit = workspace:Raycast(origin, direction, flightRayParams)
+		if hit == nil then
+			return nil
+		end
+		-- Characters are direct children of Workspace.
+		local top: Instance = hit.Instance
+		local parent = top.Parent
+		while parent ~= nil and parent ~= workspace do
+			top = parent
+			parent = top.Parent
+		end
+		if top:IsA("Model") and Players:GetPlayerFromCharacter(top) ~= nil then
+			flightRayParams:AddToFilter(top)
+		else
+			return origin.Y - hit.Position.Y
+		end
+	end
+	return nil
+end
 
 local function isSuperFlightInputHeld(): boolean
 	return hoverHeld
@@ -1462,11 +1547,28 @@ local function isSuperFlightInputHeld(): boolean
 end
 
 local function updateHover(humanoid: Humanoid, root: BasePart, dt: number)
-	local levitating = numberAttribute(player, "LevitateUntil", 0) > serverNow()
+	local now = serverNow()
+	local levitating = numberAttribute(player, "LevitateUntil", 0) > now
 	local superForm = isSuper()
 	local homingActive = dashTarget ~= nil and dashVelocity ~= nil
-	local holdingFlight = superForm and isSuperFlightInputHeld() and canAct() and not homingActive
-	local wantForce = homingActive or holdingFlight or (levitating and humanoid.FloorMaterial == Enum.Material.Air)
+	local grounded = humanoid.FloorMaterial ~= Enum.Material.Air
+
+	-- Super flight energy: the server's SuperFlightEnergy can only lower the local value,
+	-- and SuperFlightLockedUntil (killer hit, server snap-down) blocks flight. Taking off
+	-- from the ground needs SuperFlightMinStartEnergy.
+	local holdingFlight = false
+	if superForm then
+		local serverEnergy = numberAttribute(player, "SuperFlightEnergy", MovementConfig.SuperFlightEnergySeconds)
+		flightEnergy = math.min(flightEnergy, serverEnergy + FLIGHT_SERVER_ENERGY_SLACK)
+		local lockedOut = numberAttribute(player, "SuperFlightLockedUntil", 0) > now
+		local hasEnergy = flightEnergy > 0 and not (grounded and flightEnergy < MovementConfig.SuperFlightMinStartEnergy)
+		holdingFlight = isSuperFlightInputHeld() and canAct() and not homingActive and hasEnergy and not lockedOut
+	else
+		flightEnergy = MovementConfig.SuperFlightEnergySeconds
+		flightRefillAt = 0
+	end
+	local thrusting = false -- flight lift applied in the air this frame (drains energy)
+	local wantForce = homingActive or holdingFlight or (levitating and not grounded)
 
 	if wantForce then
 		local attachment = hoverAttachment
@@ -1494,30 +1596,34 @@ local function updateHover(humanoid: Humanoid, root: BasePart, dt: number)
 				force.Force = Vector3.new(0, root.AssemblyMass * workspace.Gravity, 0)
 				force.Enabled = true
 			elseif holdingFlight then
-				-- Full gravity cancellation + active upward climb thrust (reverses ANY downward fall cleanly!)
-				force.Force = Vector3.new(0, root.AssemblyMass * workspace.Gravity, 0)
-				force.Enabled = true
-
-				local maxAlt = (MovementConfig :: any).SuperFlightMaxAltitude or 42
-				local climbSpeed = (MovementConfig :: any).SuperFlightClimbSpeed or 32
-				local accel = (MovementConfig :: any).SuperFlightAccelRate or 10.5
-
-				local char = player.Character
-				flightRayParams.FilterDescendantsInstances = if char then { char } else {}
-				local hit = workspace:Raycast(root.Position, Vector3.new(0, -(maxAlt + 24), 0), flightRayParams)
-				local altitude = if hit ~= nil then (root.Position.Y - hit.Position.Y) else 18
-
 				local vel = root.AssemblyLinearVelocity
-				if humanoid.FloorMaterial ~= Enum.Material.Air then
-					-- Smooth liftoff directly off the ground when holding Jump!
+				if grounded then
+					-- Liftoff: cancel gravity and leave the ground with a small upward push.
+					force.Force = Vector3.new(0, root.AssemblyMass * workspace.Gravity, 0)
+					force.Enabled = true
 					humanoid:ChangeState(Enum.HumanoidStateType.Freefall)
 					root.AssemblyLinearVelocity = Vector3.new(vel.X, math.max(vel.Y, 18), vel.Z)
 				else
-					local targetVY = if altitude < maxAlt
-						then climbSpeed * math.clamp((maxAlt - altitude) / 8, 0.25, 1)
-						else 0
-					local newY = vel.Y + (targetVY - vel.Y) * expAlpha(accel, dt)
-					root.AssemblyLinearVelocity = Vector3.new(vel.X, newY, vel.Z)
+					local maxAlt = MovementConfig.SuperFlightMaxAltitude
+					-- No ground in reach counts as being at the cap: hold height, never climb.
+					local altitude = flightAltitude(root, maxAlt + FLIGHT_GROUND_PROBE_EXTRA) or maxAlt
+					local gap = maxAlt - altitude
+					if gap < -FLIGHT_CAP_SETTLE_STUDS then
+						-- Well above the cap (e.g. after leaving a high deck): no lift, drop back to it.
+						force.Enabled = false
+					else
+						-- Cancel gravity and ease the vertical speed toward a climb below the cap,
+						-- or toward a slow settle just above it.
+						force.Force = Vector3.new(0, root.AssemblyMass * workspace.Gravity, 0)
+						force.Enabled = true
+						thrusting = true
+						local climbSpeed = MovementConfig.SuperFlightClimbSpeed
+						local targetVY = if gap > 0
+							then climbSpeed * math.clamp(gap / 8, 0.25, 1)
+							else climbSpeed * gap / 8
+						local newY = vel.Y + (targetVY - vel.Y) * expAlpha(MovementConfig.SuperFlightAccelRate, dt)
+						root.AssemblyLinearVelocity = Vector3.new(vel.X, newY, vel.Z)
+					end
 				end
 				jumpCutUntil = 0
 			else
@@ -1530,6 +1636,23 @@ local function updateHover(humanoid: Humanoid, root: BasePart, dt: number)
 		local force = hoverForce
 		if force ~= nil then
 			force.Enabled = false
+		end
+	end
+
+	-- Energy drains only while lift is applied in the air. It refills on the ground once
+	-- the Super has stood there for SuperFlightRefillDelaySeconds.
+	if superForm then
+		local clock = os.clock()
+		if not grounded then
+			flightRefillAt = clock + MovementConfig.SuperFlightRefillDelaySeconds
+			if thrusting then
+				flightEnergy = math.max(0, flightEnergy - dt)
+			end
+		elseif clock >= flightRefillAt then
+			flightEnergy = math.min(
+				MovementConfig.SuperFlightEnergySeconds,
+				flightEnergy + MovementConfig.SuperFlightRefillPerSecond * dt
+			)
 		end
 	end
 end
@@ -1546,7 +1669,7 @@ local function tryAbility(ability: SuperAbility)
 	if clock < (superCooldowns[ability] or 0) then
 		return
 	end
-	local _, _, root = getCharacterParts()
+	local _, humanoid, root = getCharacterParts()
 	if root == nil then
 		return
 	end
@@ -1575,9 +1698,22 @@ local function tryAbility(ability: SuperAbility)
 		dashUntil = clock + HOMING_DASH_MAX_SECONDS
 		emitMovementEvent("HomingStrike", { Position = root.Position })
 	elseif ability == "ChaosBurst" then
-		superCooldowns[ability] = clock + SuperConfig.ChaosBurstCooldownSeconds
-		Remotes.Events.SuperAbility:FireServer("ChaosBurst")
+		-- [Q] slot: the form's signature / copied move if it has one (the server answers
+		-- with the cooldown), otherwise Chaos Burst. The server makes the final call.
+		if SuperMoves.ForPlayer(player, "Q") ~= nil then
+			if clock < (abilityCooldowns["Super_Q"] or 0) then
+				return
+			end
+			abilityCooldowns["Super_Q"] = clock + 0.4 -- until the server's answer arrives
+		else
+			superCooldowns[ability] = clock + SuperConfig.ChaosBurstCooldownSeconds
+		end
+		Remotes.Events.SuperAbility:FireServer("SuperQ")
 	elseif ability == "AuraDash" then
+		-- Ground only (the server checks it too); no cooldown is spent in the air.
+		if humanoid == nil or humanoid.FloorMaterial == Enum.Material.Air then
+			return
+		end
 		superCooldowns[ability] = clock + SuperConfig.AuraDashCooldownSeconds
 		local direction = flat(root.CFrame.LookVector)
 		direction = if direction.Magnitude > 0.01 then direction.Unit else Vector3.new(0, 0, -1)
@@ -1644,6 +1780,30 @@ function MovementController.IsHomingDashing(): boolean
 	return dashTarget ~= nil and dashVelocity ~= nil
 end
 
+-- True on touch devices (PreferredInput), where the passives get on-screen buttons.
+function MovementController.UsesTouch(): boolean
+	local ok, preferred = pcall(function()
+		return (UserInputService :: any).PreferredInput
+	end)
+	if ok and preferred ~= nil then
+		return preferred == (Enum :: any).PreferredInput.Touch
+	end
+	return UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
+end
+
+-- Touch "BOOST" button: Ring Boost while held (Modern Speedster).
+function MovementController.SetTouchRingBoost(held: boolean)
+	if held then
+		if player:GetAttribute("HeroId") == "ModernSpeedster" and not ringBoostKeyHeld then
+			ringBoostKeyHeld = true
+			Remotes.Events.PassiveAction:FireServer("RingBoostStart")
+		end
+	elseif ringBoostKeyHeld then
+		ringBoostKeyHeld = false
+		Remotes.Events.PassiveAction:FireServer("RingBoostStop")
+	end
+end
+
 function MovementController.TriggerPassiveSpinJump(): boolean
 	local _, humanoid, root = getCharacterParts()
 	if humanoid == nil or root == nil or not canAct() then
@@ -1667,12 +1827,21 @@ function MovementController.GetSlopeBonus(): number
 	return smoothedSlopeBonus
 end
 
+-- True while the Super holds flight in the air with energy left and flight not locked.
 function MovementController.IsHovering(): boolean
-	if not isSuper() or not isSuperFlightInputHeld() then
+	if not isSuper() or not isSuperFlightInputHeld() or flightEnergy <= 0 then
+		return false
+	end
+	if numberAttribute(player, "SuperFlightLockedUntil", 0) > serverNow() then
 		return false
 	end
 	local _, humanoid = getCharacterParts()
 	return humanoid ~= nil and humanoid.FloorMaterial == Enum.Material.Air
+end
+
+-- Predicted Super flight energy and the full meter, both in seconds of thrust.
+function MovementController.GetSuperFlightEnergy(): (number, number)
+	return flightEnergy, MovementConfig.SuperFlightEnergySeconds
 end
 
 function MovementController.SetTouchSprint(held: boolean)
@@ -1684,11 +1853,14 @@ function MovementController.SetTouchHover(held: boolean)
 end
 
 function MovementController.TriggerVault(): boolean
-	if vaulting or isSuper() or not isSurvivorRole() or not canAct() then
+	local _, humanoid, root = getCharacterParts()
+	if humanoid == nil or root == nil then
 		return false
 	end
-	local _, humanoid, root = getCharacterParts()
-	if humanoid == nil or root == nil or humanoid.FloorMaterial == Enum.Material.Air then
+	if not isSurvivorRole() then
+		return false -- Killers jump the walls; there is no Killer vault
+	end
+	if vaulting or isSuper() or not canAct() or humanoid.FloorMaterial == Enum.Material.Air then
 		return false
 	end
 	local barrier, closest = findVaultTarget(root)
@@ -1697,6 +1869,11 @@ function MovementController.TriggerVault(): boolean
 	end
 	vault(root, barrier, closest)
 	return true
+end
+
+
+function MovementController.GetVaultDuration(): number
+	return vaultDuration
 end
 
 function MovementController.TriggerHeroAbility(slot: GameConfigs.HeroAbilitySlot)

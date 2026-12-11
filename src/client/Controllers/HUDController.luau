@@ -19,14 +19,17 @@ local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 local StarterGui = game:GetService("StarterGui")
+local TeleportService = game:GetService("TeleportService")
 local UserInputService = game:GetService("UserInputService")
 
 local GameConfigs = require(ReplicatedStorage.Shared.Configs.GameConfigs)
+local SuperMoves = require(ReplicatedStorage.Shared.Util.SuperMoves)
 local Remotes = require(ReplicatedStorage.Shared.Remotes)
 local UI = require(script.Parent.Parent.Util.UI)
 local Sfx = require(script.Parent.Parent.Util.Sfx)
 local MovementController = require(script.Parent.MovementController)
 local SettingsController = require(script.Parent.SettingsController)
+local CursorLock = require(script.Parent.Parent.Util.CursorLock)
 
 type PingType = GameConfigs.PingType
 
@@ -114,7 +117,28 @@ local NOTIFY_TEXT: { [string]: string } = {
 	MatchBusy = "This server is already running a match.",
 	AdminBusy = "Admin: the arena is busy, try again in a moment.",
 	MatchCrashed = "The match failed to start. Back to the lobby.",
+	MatchDataMissing = "That match could not be found. You are back in the lobby: press PLAY again.",
+	NotInMatch = "That match server belongs to another group. Back to the lobby.",
+	AdminNoMatch = "Admin: no queued match on this server. Start a test match from the admin panel.",
 }
+
+-- "+500 COINS · +1 SPIN" for a reward payload ({Coins?, NormalSpins?, LuckySpins?}).
+local function rewardLine(info: { [string]: any }): string
+	local parts: { string } = {}
+	local coins = tonumber(info.Coins) or 0
+	local spins = tonumber(info.NormalSpins) or 0
+	local lucky = tonumber(info.LuckySpins) or 0
+	if coins > 0 then
+		table.insert(parts, `+{coins} COINS`)
+	end
+	if spins > 0 then
+		table.insert(parts, `+{spins} SPIN{if spins > 1 then "S" else ""}`)
+	end
+	if lucky > 0 then
+		table.insert(parts, `+{lucky} LUCKY SPIN{if lucky > 1 then "S" else ""}`)
+	end
+	return table.concat(parts, "  ·  ")
+end
 
 local HUDController = {}
 
@@ -132,6 +156,16 @@ local superMaxRings = 0
 local duelHP = 0
 local duelMaxHP = 0
 local scenario: string? = nil
+local superFormActive = false -- last SuperActive from MatchStateChanged
+local superUserId = 0 -- last SuperUserId from MatchStateChanged (0 = unknown)
+local superFormEnded = false -- the Super form ended this match (fade flash shown or the Super escaped)
+
+-- Super strip clock/flight line: codes for "not shown", and the values last written to it
+local CLOCK_HIDDEN = -1
+local FLIGHT_HIDDEN = -1
+local FLIGHT_LOCKED = -2
+local shownClockLeft = CLOCK_HIDDEN
+local shownFlightCode = FLIGHT_HIDDEN
 
 -- Fade state for minimalist HUD
 local stmAlpha = 0
@@ -181,6 +215,7 @@ local ringBoostHint: TextLabel
 local superStrip: Frame
 local superLabel: TextLabel
 local superFill: Frame
+local superClockLabel: TextLabel -- finale countdown (everyone) and flight meter (the Super)
 local duelStrip: Frame
 local duelLabel: TextLabel
 local duelFill: Frame
@@ -720,6 +755,19 @@ local function buildHUD()
 		Parent = superTrack,
 	})
 	UI.corner(superFill, 2)
+	-- Line above the HP label: finale countdown for everyone, flight meter for the Super.
+	superClockLabel = UI.label({
+		Position = UDim2.fromOffset(0, -18),
+		Size = UDim2.new(1, 0, 0, 16),
+		Text = "",
+		TextSize = 13,
+		Font = UI.FontMono,
+		TextColor3 = GOLD_SUPER,
+		TextStrokeColor3 = Color3.fromRGB(8, 4, 2),
+		TextStrokeTransparency = 0.2,
+		Visible = false,
+		Parent = superStrip,
+	})
 
 	-- 7. Minimalist 1v1 Duel Boss HP Line (top-center, ultra-thin crimson, zero heavy box)
 	duelStrip = UI.apply(Instance.new("Frame"), {
@@ -802,6 +850,7 @@ local function buildHUD()
 		ZIndex = 30,
 		Parent = gui,
 	})
+	CursorLock.Watch(pingWheel) -- the wheel is aimed with a free cursor
 	local types = GameConfigs.Pings.Types
 	for index, pingType in types do
 		local angle = math.rad((index - 1) * (360 / #types) - 90)
@@ -1404,6 +1453,7 @@ local function showResults(results: { [string]: unknown })
 	}, accent)
 	UI.tween(panel, 0.22, { Position = UDim2.fromScale(0.5, 0.5) })
 	resultsPanel = panel
+	CursorLock.Watch(panel)
 	UI.padding(panel, 18)
 	UI.list(panel, 8)
 
@@ -1499,6 +1549,13 @@ local function resetMatchView()
 	matchState = "None"
 	scenario = nil
 	superMaxRings = 0
+	superFormActive = false
+	superUserId = 0
+	superFormEnded = false
+	shownClockLeft = CLOCK_HIDDEN
+	shownFlightCode = FLIGHT_HIDDEN
+	superClockLabel.Text = ""
+	superClockLabel.Visible = false
 	duelMaxHP = 0
 	stmAlpha = 0
 	objAlpha = 0
@@ -1508,6 +1565,20 @@ local function resetMatchView()
 	clearClassAuras()
 	survivorUserIds = {}
 	rebuildTeam()
+end
+
+-- Shown once per Super form when it ends while the finale goes on (time out or HP 0).
+local function flashSuperFaded()
+	if superFormEnded then
+		return
+	end
+	superFormEnded = true
+	UI.flash(gui, "SUPER FORM FADED — PORTALS OPEN", Colors.Chosen, 3.5)
+end
+
+local function superEscaped(): boolean
+	local superPlayer = if superUserId > 0 then Players:GetPlayerByUserId(superUserId) else nil
+	return superPlayer ~= nil and superPlayer:GetAttribute("HealthState") == "Escaped"
 end
 
 local function onMatchState(payload: { [string]: any })
@@ -1541,9 +1612,13 @@ local function onMatchState(payload: { [string]: any })
 	local newScenario = payload.Scenario
 	local scenarioChanged = false
 	if type(newScenario) == "string" and newScenario ~= scenario then
+		local previousScenario = scenario
 		scenario = newScenario
 		scenarioChanged = true
-		if newScenario == "Evacuation" then
+		if newScenario == "Evacuation" and previousScenario == "Duel" then
+			-- A duel only goes back to evacuation when the Super form times out.
+			flashSuperFaded()
+		elseif newScenario == "Evacuation" then
 			UI.flash(
 				gui,
 				if isKiller() then "SUPER TRANSFORMED — STOP ESCAPE!" else "PORTALS OPEN — ESCAPE!",
@@ -1553,6 +1628,25 @@ local function onMatchState(payload: { [string]: any })
 		elseif newScenario == "Duel" then
 			UI.flash(gui, "FINAL DUEL — PORTALS LOCKED", CRIMSON, 3.5)
 		end
+	end
+
+	-- SuperActive true -> false while the finale goes on: the form faded (unless the Super
+	-- escaped through a portal).
+	local superUserIdValue = payload.SuperUserId
+	if type(superUserIdValue) == "number" and superUserIdValue > 0 then
+		superUserId = superUserIdValue
+	end
+	local superActiveValue = payload.SuperActive
+	if type(superActiveValue) == "boolean" then
+		if superActiveValue and not superFormActive then
+			superFormEnded = false
+		elseif not superActiveValue and superFormActive then
+			if newState == "Showdown" and not superEscaped() then
+				flashSuperFaded()
+			end
+			superFormEnded = true
+		end
+		superFormActive = superActiveValue
 	end
 
 	refreshObjectiveText()
@@ -1610,7 +1704,8 @@ local function updateFrame(dt: number)
 	end
 
 	-- 3. Bottom-Left Rings & Bottom-Center Auto-Fading STM Bar
-	local showSuperStrip = superMaxRings > 0 and matchState == "Showdown"
+	-- Only while the form lasts: it ends on HP 0, on time out, or when the Super escapes.
+	local showSuperStrip = superMaxRings > 0 and matchState == "Showdown" and superFormActive
 	local showSurvivorVitals = (not killerRole) and (not isSuper)
 	ringsHolder.Visible = showSurvivorVitals
 	ringBoostHint.Visible = false
@@ -1621,17 +1716,19 @@ local function updateFrame(dt: number)
 		local heroId = tostring(player:GetAttribute("HeroId") or "")
 		if heroId == "ModernSpeedster" then
 			local boosting = player:GetAttribute("RingBoostActive") == true
+			local minRings = GameConfigs.Passives.RingBoost.MinRingsToStart
+			local shieldRings = GameConfigs.Health.RingsLostPerHit
 			ringBoostHint.Visible = true
 			if boosting then
-				ringBoostHint.Text = if ringCount < 10 then "⚡ RING BOOST [NO SHIELD!]" else "⚡ RING BOOST ACTIVE"
-				ringBoostHint.TextColor3 = if ringCount < 10 then Color3.fromRGB(255, 86, 68) else Color3.fromRGB(56, 224, 255)
+				ringBoostHint.Text = if ringCount < shieldRings then "⚡ RING BOOST [NO SHIELD!]" else "⚡ RING BOOST ACTIVE"
+				ringBoostHint.TextColor3 = if ringCount < shieldRings then Color3.fromRGB(255, 86, 68) else Color3.fromRGB(56, 224, 255)
 				ringsLabel.TextColor3 = Color3.fromRGB(56, 224, 255)
-			elseif ringCount >= 10 then
-				ringBoostHint.Text = "⚡ HOLD [V] RING BOOST (READY)"
+			elseif ringCount >= minRings then
+				ringBoostHint.Text = if MovementController.UsesTouch() then "⚡ HOLD [BOOST] RING BOOST" else "⚡ HOLD [V] RING BOOST (READY)"
 				ringBoostHint.TextColor3 = Color3.fromRGB(255, 218, 56)
 				ringsLabel.TextColor3 = Color3.fromRGB(255, 218, 56)
 			else
-				ringBoostHint.Text = `RING BOOST: {ringCount}/10 RINGS`
+				ringBoostHint.Text = `RING BOOST: {ringCount}/{minRings} RINGS`
 				ringBoostHint.TextColor3 = Color3.fromRGB(175, 92, 98)
 				ringsLabel.TextColor3 = CRIMSON_TEXT
 			end
@@ -1751,14 +1848,28 @@ local function updateFrame(dt: number)
 			ICON.Speedo[1], ICON.Speedo[2],
 			GOLD_SUPER
 		)
-		abilitySlot2.SetState(
-			MovementController.GetSuperCooldownRemaining("ChaosBurst"),
-			GameConfigs.Super.ChaosBurstCooldownSeconds,
-			"BURST",
-			"Q",
-			ICON.Burst[1], ICON.Burst[2],
-			GOLD_SUPER
-		)
+		-- [Q] / [C]: the form's signature move or Overdrive's copy of the Killer kit.
+		local moveQ = SuperMoves.ForPlayer(player, "Q")
+		local moveC = SuperMoves.ForPlayer(player, "C")
+		if moveQ ~= nil then
+			abilitySlot2.SetState(
+				MovementController.GetAbilityCooldownRemaining("Super_Q"),
+				moveQ.CooldownSeconds,
+				moveQ.ShortLabel,
+				"Q",
+				ICON.Burst[1], ICON.Burst[2],
+				moveQ.Color
+			)
+		else
+			abilitySlot2.SetState(
+				MovementController.GetSuperCooldownRemaining("ChaosBurst"),
+				GameConfigs.Super.ChaosBurstCooldownSeconds,
+				"BURST",
+				"Q",
+				ICON.Burst[1], ICON.Burst[2],
+				GOLD_SUPER
+			)
+		end
 		abilitySlot3.SetState(
 			MovementController.GetSuperCooldownRemaining("AuraDash"),
 			GameConfigs.Super.AuraDashCooldownSeconds,
@@ -1769,11 +1880,11 @@ local function updateFrame(dt: number)
 		)
 		abilitySlot4.SetState(
 			MovementController.GetAbilityCooldownRemaining("Hero_C"),
-			18,
-			"AWAKEN",
+			if moveC ~= nil then moveC.CooldownSeconds else GameConfigs.Super.OverdriveCooldownSeconds,
+			if moveC ~= nil then moveC.ShortLabel else "AWAKEN",
 			"C",
 			ICON.Flame[1], ICON.Flame[2],
-			GOLD_SUPER
+			if moveC ~= nil then moveC.Color else GOLD_SUPER
 		)
 	else
 		local heroId = tostring(player:GetAttribute("HeroId") or "Speedster")
@@ -1831,6 +1942,53 @@ local function updateFrame(dt: number)
 		superFill.BackgroundColor3 = col
 		superLabel.TextColor3 = col
 		superLabel.Text = `★ SUPER HP  {math.ceil(superRings)} / {math.ceil(superMaxRings)}`
+
+		-- Finale clock from workspace SuperEndsAt (server time) for everyone; when it passes,
+		-- the form has faded. The Super also sees its predicted flight energy.
+		local endsAtValue = workspace:GetAttribute("SuperEndsAt")
+		local endsAt = if type(endsAtValue) == "number" then endsAtValue else 0
+		local now = serverNow()
+		local clockLeft = CLOCK_HIDDEN
+		if endsAt > 0 and not superFormEnded then
+			if now >= endsAt then
+				-- Only a clock that was counting down fades the form (not a stale deadline).
+				if shownClockLeft ~= CLOCK_HIDDEN then
+					flashSuperFaded()
+				end
+			else
+				clockLeft = math.ceil(endsAt - now)
+			end
+		end
+		local flightCode = FLIGHT_HIDDEN
+		if isSuper then
+			local lockedUntil = player:GetAttribute("SuperFlightLockedUntil")
+			if type(lockedUntil) == "number" and lockedUntil > now then
+				flightCode = FLIGHT_LOCKED
+			else
+				local energy, maxEnergy = MovementController.GetSuperFlightEnergy()
+				flightCode = math.floor(math.clamp(energy / maxEnergy, 0, 1) * 100 + 0.5)
+			end
+		end
+		-- Rebuild the text only when the shown second or percent changes.
+		if clockLeft ~= shownClockLeft or flightCode ~= shownFlightCode then
+			shownClockLeft = clockLeft
+			shownFlightCode = flightCode
+			local clockText = if clockLeft ~= CLOCK_HIDDEN
+				then string.format("FINALE %d:%02d", clockLeft // 60, clockLeft % 60)
+				else ""
+			local flightText = if flightCode == FLIGHT_LOCKED
+				then "FLIGHT LOCKED"
+				elseif flightCode ~= FLIGHT_HIDDEN then `FLIGHT {flightCode}%`
+				else ""
+			superClockLabel.Text = if clockText ~= "" and flightText ~= ""
+				then `{clockText}  ·  {flightText}`
+				else clockText .. flightText
+			superClockLabel.Visible = clockText ~= "" or flightText ~= ""
+			superClockLabel.TextColor3 = if clockLeft ~= CLOCK_HIDDEN
+					and clockLeft <= GameConfigs.Super.ExpireWarningSeconds
+				then CRIMSON
+				else GOLD_SUPER
+		end
 	else
 		superStrip.Visible = false
 	end
@@ -1976,6 +2134,43 @@ function HUDController.Start()
 		end
 	end)
 
+	-- Login streak, tutorial and purchase rewards. Held back while the TV-room menu is up.
+	local localPlayer = Players.LocalPlayer
+	events.RewardToast.OnClientEvent:Connect(function(kind: unknown, info: unknown)
+		if type(kind) ~= "string" or type(info) ~= "table" then
+			return
+		end
+		local data = info :: { [string]: any }
+		local title = if type(data.Title) == "string" then data.Title else "REWARD"
+		local line = rewardLine(data)
+		local color = if kind == "Purchase" then Color3.fromRGB(255, 206, 84) else Color3.fromRGB(125, 255, 138)
+		task.spawn(function()
+			while localPlayer:GetAttribute("InMainMenu") == true do
+				task.wait(0.5)
+			end
+			UI.flash(gui, title, color, 3.4, 0.22)
+			if line ~= "" then
+				toast(line, color)
+			end
+			Sfx.play(if kind == "Purchase" then "UI_Purchase" else "UI_QuestComplete")
+		end)
+	end)
+
+	-- A notice carried over from the arena (display only: known keys only).
+	task.spawn(function()
+		local ok, data = pcall(function()
+			return TeleportService:GetLocalPlayerTeleportData()
+		end)
+		local notice = if ok and type(data) == "table" then (data :: any).Notice else nil
+		if type(notice) == "string" and NOTIFY_TEXT[notice] ~= nil then
+			task.wait(2)
+			while localPlayer:GetAttribute("InMainMenu") == true do
+				task.wait(0.5)
+			end
+			toast(NOTIFY_TEXT[notice])
+		end
+	end)
+
 	events.AbilityFeedback.OnClientEvent:Connect(function(payload: unknown)
 		if type(payload) ~= "table" then
 			return
@@ -1987,8 +2182,11 @@ function HUDController.Start()
 		elseif err == "NoTargetLoS" then
 			toast("NO SURVIVOR IN LINE OF SIGHT (15-65 STUDS)", Color3.fromRGB(255, 168, 72))
 			Sfx.play("UI_Error")
-		elseif err == "Need10Rings" then
-			toast("NEED AT LEAST 10 RINGS TO IGNITE RING BOOST!", Color3.fromRGB(255, 210, 64))
+		elseif err == "SuperNoTarget" then
+			toast("KILLER OUT OF RANGE OR BEHIND COVER", Color3.fromRGB(255, 168, 72))
+			Sfx.play("UI_Error")
+		elseif err == "NeedRings" then
+			toast(`NEED AT LEAST {GameConfigs.Passives.RingBoost.MinRingsToStart} RINGS FOR RING BOOST!`, Color3.fromRGB(255, 210, 64))
 			Sfx.play("UI_Error")
 		end
 	end)
@@ -2037,6 +2235,23 @@ function HUDController.Start()
 	-- Dev/test tools live in AdminPanelController (right side, arena only).
 
 	RunService.RenderStepped:Connect(updateFrame)
+
+	-- No name tags over anyone while we are in a match (horror: you read bodies, not names).
+	-- Checked twice a second, so swapped morphs and new characters are covered too.
+	task.spawn(function()
+		while true do
+			local hide = inMatch()
+			local wanted = if hide then Enum.HumanoidDisplayDistanceType.None else Enum.HumanoidDisplayDistanceType.Viewer
+			for _, other in Players:GetPlayers() do
+				local character = other.Character
+				local humanoid = if character then character:FindFirstChildOfClass("Humanoid") else nil
+				if humanoid ~= nil and humanoid.DisplayDistanceType ~= wanted then
+					humanoid.DisplayDistanceType = wanted
+				end
+			end
+			task.wait(0.5)
+		end
+	end)
 end
 
 return HUDController

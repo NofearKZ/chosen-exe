@@ -14,3 +14,6 @@ sourcemap.json
 *.zip
 __pycache__/
 *.pyc
+
+# Local Claude Code settings
+.claude/settings.local.json
