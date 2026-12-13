@@ -25,6 +25,7 @@
 	    Sol (Fire Tornado + Flame Dash), Psychic (Levitate + Psychic Hold).
 ]]
 
+local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 
@@ -35,6 +36,7 @@ local AltarSystem = require(script.Parent.AltarSystem)
 local HealthSystem = require(script.Parent.HealthSystem)
 local RingField = require(script.Parent.RingField)
 local StyleApplier = require(script.Parent.StyleApplier)
+local FlightReferee = require(script.Parent.FlightReferee)
 
 type SurvivorClass = GameConfigs.SurvivorClass
 type KillerAbilitySlot = GameConfigs.KillerAbilitySlot
@@ -59,7 +61,7 @@ export type AbilityContext = {
 }
 
 type Snare = {
-	Part: BasePart,
+	Part: Instance, -- the snare Model
 	Position: Vector3,
 	ExpiresAt: number,
 	Radius: number,
@@ -98,6 +100,9 @@ local PLAYER_ABILITY_ATTRIBUTES = {
 	"MimicBeastEndsAt",
 	"MimicTransformingUntil",
 	"TerrorRadiusMultiplier",
+	"FlightUntil",
+	"FlightWindow",
+	"FlightLockedUntil",
 }
 
 local AbilityManager = {}
@@ -124,6 +129,8 @@ type AbilityFields = {
 	_ringDrainAccum: { [Player]: number },
 	-- ClassicX stomp / Crimson Spin contact watch (one at a time)
 	_classicContact: RBXScriptConnection?,
+	-- Non-Super flight (Cursed Plush passive, Propeller Lift / Ear Glide windows)
+	_flightReferee: FlightReferee.FlightReferee,
 	_running: boolean,
 	_destroyed: boolean,
 }
@@ -186,6 +193,7 @@ function AbilityManager.new(context: AbilityContext): AbilityManager
 		_ringBoostActive = {},
 		_ringDrainAccum = {},
 		_classicContact = nil,
+		_flightReferee = FlightReferee.new(),
 		_running = false,
 		_destroyed = false,
 	} :: AbilityFields, AbilityManager)
@@ -776,6 +784,50 @@ function AbilityManager._watchClassicContact(self: AbilityManager, killer: Playe
 	local cfg = GameConfigs.Passives.ClassicXContact
 	local endsAt = os.clock() + seconds
 	local leftGround = false
+	local lastKillerPos: Vector3? = nil
+
+	-- Closest horizontal distance between point p and the segment a-b.
+	local function segmentDistance(p: Vector3, a: Vector3, b: Vector3): number
+		local ab = horizontal(b - a)
+		local ap = horizontal(p - a)
+		local len2 = ab:Dot(ab)
+		local t = if len2 > 1e-4 then math.clamp(ap:Dot(ab) / len2, 0, 1) else 0
+		return (ap - ab * t).Magnitude
+	end
+
+	-- Is a target (root position + velocity) under / against Classic X this frame? Positions
+	-- on the server lag behind both players' screens, so the test sweeps Classic X from its
+	-- last position to where its own screen shows it (ping lead) and also tries where the
+	-- target was a moment ago.
+	local function touches(kRoot: BasePart, sPos: Vector3, sVel: Vector3, from: Vector3, to: Vector3): boolean
+		local rewind = math.min(killer:GetNetworkPing() * 2 + 0.1, cfg.MaxRewindSeconds)
+		for _, point in { sPos, sPos - horizontal(sVel) * rewind } do
+			local dy = kRoot.Position.Y - point.Y
+			local flat = segmentDistance(point, from, to)
+			local ok = if mode == "Stomp"
+				then flat <= cfg.StompRadius and dy >= cfg.StompMinAbove and dy <= cfg.StompMaxAbove
+				else flat <= cfg.SpinRadius and math.abs(dy) <= cfg.SpinMaxDY
+			if ok then
+				return true
+			end
+		end
+		return false
+	end
+
+	local function bounceOff(kRoot: BasePart, targetPos: Vector3)
+		self:_stopClassicContact()
+		local flat = horizontal(kRoot.Position - targetPos)
+		local away = if flat.Magnitude > 0.1 then flat.Unit else -horizontal(kRoot.CFrame.LookVector).Unit
+		local bounce = if mode == "Stomp"
+			then away * cfg.StompBounceBack + Vector3.new(0, cfg.StompBounceUp, 0)
+			else away * cfg.SpinBounceBack + Vector3.new(0, cfg.SpinBounceUp, 0)
+		if mode == "Spin" then
+			killer:SetAttribute("SpinDashUntil", nil)
+			killer:SetAttribute("SpeedBuffUntil", nil)
+		end
+		Remotes.Events.ApplyKnockback:FireClient(killer, bounce)
+	end
+
 	self._classicContact = RunService.Heartbeat:Connect(function()
 		if self._destroyed or not self._running or killer.Parent == nil or os.clock() > endsAt then
 			self:_stopClassicContact()
@@ -787,18 +839,22 @@ function AbilityManager._watchClassicContact(self: AbilityManager, killer: Playe
 			return
 		end
 		local kVel = kRoot.AssemblyLinearVelocity
+		local from = lastKillerPos or kRoot.Position
+		lastKillerPos = kRoot.Position
+		local to = kRoot.Position + horizontal(kVel) * math.min(killer:GetNetworkPing(), cfg.MaxLeadSeconds)
+		local landed = false
 		if mode == "Stomp" then
-			-- The stomp is over once Classic X is back on the ground.
+			-- The stomp is over once Classic X is back on the ground, but the landing frame
+			-- itself still counts (landing on a survivor's head stops the fall at once).
 			local character = killer.Character
 			local humanoid = if character then character:FindFirstChildOfClass("Humanoid") else nil
 			local airborne = humanoid ~= nil and humanoid.FloorMaterial == Enum.Material.Air
 			if airborne then
 				leftGround = true
 			elseif leftGround then
-				self:_stopClassicContact()
-				return
+				landed = true
 			end
-			if kVel.Y > -2 then
+			if not landed and kVel.Y > -2 then
 				return -- only while coming down
 			end
 		end
@@ -808,33 +864,31 @@ function AbilityManager._watchClassicContact(self: AbilityManager, killer: Playe
 				continue
 			end
 			local sRoot = getRoot(survivor)
-			if sRoot == nil then
+			if sRoot == nil or not touches(kRoot, sRoot.Position, sRoot.AssemblyLinearVelocity, from, to) then
 				continue
 			end
-			local offset = kRoot.Position - sRoot.Position
-			local flat = horizontal(offset)
-			local hit = if mode == "Stomp"
-				then flat.Magnitude <= cfg.StompRadius and offset.Y >= cfg.StompMinAbove and offset.Y <= cfg.StompMaxAbove
-				else flat.Magnitude <= cfg.SpinRadius and math.abs(offset.Y) <= cfg.SpinMaxDY
-			if not hit then
-				continue
-			end
-			self:_stopClassicContact()
-			local away = if flat.Magnitude > 0.1 then flat.Unit else -horizontal(kRoot.CFrame.LookVector).Unit
-			local bounce = if mode == "Stomp"
-				then away * cfg.StompBounceBack + Vector3.new(0, cfg.StompBounceUp, 0)
-				else away * cfg.SpinBounceBack + Vector3.new(0, cfg.SpinBounceUp, 0)
-			if mode == "Spin" then
-				killer:SetAttribute("SpinDashUntil", nil)
-				killer:SetAttribute("SpeedBuffUntil", nil)
-			end
-			Remotes.Events.ApplyKnockback:FireClient(killer, bounce)
+			bounceOff(kRoot, sRoot.Position)
 			local result = self._context.Health:ApplyHit(survivor, killer)
 			if result ~= nil then
 				self:OnKillerHitLanded()
 			end
 			self:_broadcastVFX("RingHit", sRoot.Position, { UserId = killer.UserId, AbilityId = `ClassicX{mode}` })
 			return
+		end
+		-- Studio / admin solo tests: the StudioTestDummy bot (only exists in test matches).
+		local dummy = workspace:FindFirstChild("StudioTestDummy")
+		local dRoot = if dummy then dummy:FindFirstChild("HumanoidRootPart") else nil
+		local dHum = if dummy then dummy:FindFirstChildOfClass("Humanoid") else nil
+		if dRoot ~= nil and dRoot:IsA("BasePart") and dHum ~= nil and dHum.Health > 0
+			and touches(kRoot, dRoot.Position, dRoot.AssemblyLinearVelocity, from, to)
+		then
+			bounceOff(kRoot, dRoot.Position)
+			dHum.Health = math.max(0, dHum.Health - 30)
+			self:_broadcastVFX(if dHum.Health > 0 then "RingHit" else "Down", dRoot.Position, { UserId = killer.UserId, AbilityId = `ClassicX{mode}` })
+			return
+		end
+		if landed then
+			self:_stopClassicContact()
 		end
 	end)
 end
@@ -1088,8 +1142,11 @@ function AbilityManager.UseHeroAbility(self: AbilityManager, player: Player, slo
 		local dur = spec.DurationSeconds or 3.2
 		local hits = spec.ShieldHits or 1
 		local range = spec.Range or 20
-		local glideDur = if id == "EarGlide" then 2.2 else 1.2
+		local glideDur = if id == "EarGlide" then (spec.FlightSeconds or 2.2) else 1.2
 		player:SetAttribute("LevitateUntil", serverNow() + glideDur)
+		if id == "EarGlide" then
+			self:_grantFlight(player, glideDur)
+		end
 		self:_applySpeedBuff(player, glideDur, spec.SpeedMultiplier or 1.26)
 		Remotes.Events.ApplyKnockback:FireClient(player, fwdDir * (if id == "HammerVault" then 42 else 26) + Vector3.new(0, spec.LiftSpeed or 54, 0))
 		local nearestAlly: Player? = nil
@@ -1113,6 +1170,11 @@ function AbilityManager.UseHeroAbility(self: AbilityManager, player: Player, slo
 		end
 	elseif id == "PropellerLift" or id == "Levitate" then
 		local dur = spec.DurationSeconds or 2.4
+		if id == "PropellerLift" and spec.FlightSeconds ~= nil then
+			-- Twin Tail flies like a Super for the window (hold Jump to climb, glide otherwise).
+			dur = spec.FlightSeconds
+			self:_grantFlight(player, dur)
+		end
 		player:SetAttribute("LevitateUntil", serverNow() + dur)
 		self:_applySpeedBuff(player, dur, spec.SpeedMultiplier or 1.24)
 		Remotes.Events.ApplyKnockback:FireClient(player, fwdDir * 24 + Vector3.new(0, spec.LiftSpeed or 66, 0))
@@ -1216,6 +1278,11 @@ end
 -- Killer Hybrid Abilities ([Q] Primary / [R] Secondary)
 --------------------------------------------------------------------------------
 
+--[[
+	Stitch Snare: a dark stitched patch on the ground, not a glowing disc. Survivors only
+	make it out up close (SnareController fades it in by distance); the Killer always sees
+	its own snares. Never collides or blocks raycasts.
+]]
 function AbilityManager._spawnSnare(self: AbilityManager, position: Vector3, spec: GameConfigs.KillerAbilitySpec)
 	while #self._snares >= MAX_SNARES do
 		local oldest = table.remove(self._snares, 1)
@@ -1224,26 +1291,85 @@ function AbilityManager._spawnSnare(self: AbilityManager, position: Vector3, spe
 		end
 	end
 
-	local part = Instance.new("Part")
-	part.Name = "StitchSnare"
-	part.Shape = Enum.PartType.Cylinder
-	part.Size = Vector3.new(0.25, (spec.Range or 6.5) * 2, (spec.Range or 6.5) * 2)
-	part.CFrame = CFrame.new(position.X, position.Y - 2.6, position.Z) * CFrame.Angles(0, 0, math.rad(90))
-	part.Color = Color3.fromRGB(235, 65, 25)
-	part.Material = Enum.Material.Neon
-	part.Transparency = 0.52
-	part.Anchored = true
-	part.CanCollide = false
-	part.CanQuery = false
-	part.CanTouch = false
-	part.CastShadow = false
-	part.Parent = self._snareFolder
+	local radius = spec.Range or 6.5
+	-- Lie on whatever is under the Killer (terrain, a deck, a ramp).
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	local ignore: { Instance } = { self._snareFolder }
+	for _, p in Players:GetPlayers() do
+		if p.Character ~= nil then
+			table.insert(ignore, p.Character)
+		end
+	end
+	params.FilterDescendantsInstances = ignore
+	local hit = workspace:Raycast(position, Vector3.new(0, -14, 0), params)
+	local ground = if hit then hit.Position else position - Vector3.new(0, 3, 0)
+	local up = if hit then hit.Normal else Vector3.yAxis
+	local right = up:Cross(Vector3.zAxis)
+	if right.Magnitude < 0.1 then
+		right = up:Cross(Vector3.xAxis)
+	end
+	right = right.Unit
+	local base = CFrame.fromMatrix(ground + up * 0.06, right, up)
+
+	local model = Instance.new("Model")
+	model.Name = "StitchSnare"
+	model:SetAttribute("Radius", radius)
+	local killer = self._context.Killer
+	model:SetAttribute("OwnerUserId", if killer then killer.UserId else 0)
+
+	local function piece(name: string, size: Vector3, cf: CFrame, color: Color3, transparency: number, shape: Enum.PartType?): Part
+		local part = Instance.new("Part")
+		part.Name = name
+		if shape ~= nil then
+			part.Shape = shape
+		end
+		part.Size = size
+		part.CFrame = cf
+		part.Color = color
+		part.Material = Enum.Material.Fabric
+		part.Transparency = transparency
+		part.Anchored = true
+		part.CanCollide = false
+		part.CanQuery = false
+		part.CanTouch = false
+		part.CastShadow = false
+		part:SetAttribute("BaseTransparency", transparency)
+		part.Parent = model
+		return part
+	end
+
+	-- Faint dark patch of cloth over the whole trigger area.
+	local patch = piece(
+		"Patch",
+		Vector3.new(0.06, radius * 2, radius * 2),
+		base * CFrame.Angles(0, 0, math.rad(90)),
+		Color3.fromRGB(30, 10, 12),
+		0.86,
+		Enum.PartType.Cylinder
+	)
+	model.PrimaryPart = patch
+	-- A ring of cross-stitches along the edge and two long stitches across it.
+	local stitchColor = Color3.fromRGB(96, 18, 22)
+	local count = 10
+	for k = 1, count do
+		local angle = (k / count) * math.pi * 2
+		local at = base * CFrame.new(math.cos(angle) * radius * 0.82, 0.04, math.sin(angle) * radius * 0.82)
+			* CFrame.Angles(0, -angle, 0)
+		piece(`Stitch{k}a`, Vector3.new(0.14, 0.05, 1.5), at * CFrame.Angles(0, math.rad(45), 0), stitchColor, 0.3)
+		piece(`Stitch{k}b`, Vector3.new(0.14, 0.05, 1.5), at * CFrame.Angles(0, math.rad(-45), 0), stitchColor, 0.3)
+	end
+	piece("SeamA", Vector3.new(0.12, 0.05, radius * 1.3), base * CFrame.new(0, 0.04, 0) * CFrame.Angles(0, math.rad(30), 0), stitchColor, 0.45)
+	piece("SeamB", Vector3.new(0.12, 0.05, radius * 1.3), base * CFrame.new(0, 0.04, 0) * CFrame.Angles(0, math.rad(-60), 0), stitchColor, 0.45)
+	-- The button eye in the middle.
+	piece("Button", Vector3.new(0.12, 1.3, 1.3), base * CFrame.new(0, 0.06, 0) * CFrame.Angles(0, 0, math.rad(90)), Color3.fromRGB(16, 6, 8), 0.15, Enum.PartType.Cylinder)
+	model.Parent = self._snareFolder
 
 	table.insert(self._snares, {
-		Part = part,
+		Part = model,
 		Position = position,
 		ExpiresAt = os.clock() + (spec.DurationSeconds or 48),
-		Radius = spec.Range or 6.5,
+		Radius = radius,
 		SlowMultiplier = spec.SpeedMultiplier or 0.52,
 	})
 end
@@ -1426,9 +1552,25 @@ end
 -- Update loop (Bloodlust chase gain, Mimic Beast timer, Ring Boost drain, Snares)
 --------------------------------------------------------------------------------
 
+-- Opens a Super-style flight window for a survivor (FlightRules "Ability" profile).
+function AbilityManager._grantFlight(self: AbilityManager, player: Player, seconds: number)
+	if seconds <= 0 or self._context.IsSuper(player) then
+		return
+	end
+	player:SetAttribute("FlightWindow", seconds)
+	player:SetAttribute("FlightUntil", serverNow() + seconds)
+end
+
 function AbilityManager._update(self: AbilityManager, dt: number)
 	local now = os.clock()
 	local sNow = serverNow()
+
+	-- Flight referee for killers and survivors who may fly (the Super has its own).
+	local flyers: { Player } = table.clone(self._context.Survivors)
+	if self._context.Killer ~= nil then
+		table.insert(flyers, self._context.Killer)
+	end
+	self._flightReferee:Update(flyers, dt)
 
 	if self._stealthEndsAt > 0 and now >= self._stealthEndsAt then
 		self:_setKillerStealth(false)
@@ -1535,7 +1677,11 @@ function AbilityManager._update(self: AbilityManager, dt: number)
 			table.remove(self._snares, i)
 			if triggeredBy ~= nil then
 				self:_applySlow(triggeredBy, SNARE_SLOW_SECONDS, snare.SlowMultiplier)
-				self:_broadcastVFX("SnareTriggered", snare.Position)
+				local victimRoot = getRoot(triggeredBy)
+				self:_broadcastVFX("SnareTriggered", if victimRoot then victimRoot.Position else snare.Position, {
+					VictimUserId = triggeredBy.UserId,
+					Duration = SNARE_SLOW_SECONDS,
+				})
 				if killer ~= nil and killer.Parent ~= nil then
 					Remotes.Events.LoudNoise:FireClient(killer, snare.Position, "StitchSnare")
 					if self._context.AurasEnabled() then
@@ -1570,6 +1716,7 @@ function AbilityManager.Destroy(self: AbilityManager)
 	self._destroyed = true
 	self._running = false
 	self:_stopClassicContact()
+	self._flightReferee:Clear()
 	self:_endPursuit(false, "Destroy")
 	self:_setKillerStealth(false)
 	for _, snare in self._snares do

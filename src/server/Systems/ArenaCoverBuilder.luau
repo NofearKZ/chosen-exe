@@ -392,9 +392,11 @@ local function addMistPocket(parent: Instance, idx: number, pos: Vector3)
 
 	local emitter = Instance.new("ParticleEmitter")
 	emitter.Name = "GroundMist"
-	emitter.Color = ColorSequence.new(Color3.fromRGB(145, 160, 180), Color3.fromRGB(100, 114, 134))
-	emitter.LightEmission = 0.08
-	emitter.LightInfluence = 0.85
+	emitter.Texture = "rbxasset://textures/particles/smoke_main.dds" -- soft fog, not the default sparkle
+	emitter.Color = ColorSequence.new(Color3.fromRGB(150, 165, 196), Color3.fromRGB(118, 132, 160))
+	emitter.LightEmission = 0.05
+	emitter.LightInfluence = 0.35 -- moon shadows would turn fully lit-dependent mist into dark smudges
+	emitter.Rotation = NumberRange.new(0, 360)
 	emitter.Size = NumberSequence.new({
 		NumberSequenceKeypoint.new(0, 14),
 		NumberSequenceKeypoint.new(0.5, 24),

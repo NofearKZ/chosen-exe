@@ -709,13 +709,31 @@ local function onSessionLost(session: Session)
 	if sessions[session.Player] == session then
 		sessions[session.Player] = nil
 	end
-	if session.Player.Parent ~= nil then
-		session.Player:Kick("Your data was opened on another server. Please rejoin.")
+	-- After a teleport hand-off the destination server is meant to own the profile: the
+	-- player is on the way there, so never kick them out of the teleport.
+	if session.Player.Parent ~= nil and not session.HandedOff then
+		-- The hand-off save can fail (e.g. DataStore throttling) while the teleport goes
+		-- ahead anyway: the destination server then takes over the profile while this
+		-- player is still mid-teleport. Kicking here would throw them out of a match
+		-- they are loading into, so only kick when they are truly stationary.
+		local midTeleport = session.Player:GetAttribute("DataTeleportPending") == true
+			or session.Player:GetAttribute("QueueState") == "Teleporting"
+		if midTeleport then
+			warn(`[PlayerDataManager] {session.Key}: lock lost during a teleport; not kicking {session.Player.Name}`)
+		else
+			session.Player:Kick("Your data was opened on another server. Please rejoin.")
+		end
 	end
 end
 
 -- Writes the cached data. release = true also frees the session lock (final save).
 local function saveSession(session: Session, release: boolean): boolean
+	-- A handed-off profile was saved and unlocked for a teleport: a normal save now
+	-- (autosave, a queued SaveNow / receipt) would find the lock gone or taken by the
+	-- destination server and kick the player mid-teleport. Only the release may write.
+	if session.Lost or (session.HandedOff and not release) then
+		return false
+	end
 	local store = getBackend()
 	session.Saving = true
 
@@ -865,7 +883,7 @@ local function runAutosave()
 	while true do
 		task.wait(DataConfig.AutosaveIntervalSeconds)
 		for _, session in sessions do
-			if not session.Saving and not session.Releasing then
+			if not session.Saving and not session.Releasing and not session.HandedOff and not session.Lost then
 				task.spawn(saveSession, session, false)
 			end
 		end
@@ -951,6 +969,7 @@ function PlayerDataManager.ReleaseForTeleport(player: Player): boolean
 	if session == nil then
 		return false
 	end
+	player:SetAttribute("DataTeleportPending", true)
 	session.HandedOff = true -- refuses changes from now on
 	activeReleases += 1
 	while session.Saving do
@@ -961,6 +980,7 @@ function PlayerDataManager.ReleaseForTeleport(player: Player): boolean
 	if not ok and not session.Lost then
 		-- Not written, so the lock is still ours: keep it live (a pending final release saves it).
 		session.HandedOff = false
+		player:SetAttribute("DataTeleportPending", nil)
 	end
 	return ok
 end
@@ -982,6 +1002,7 @@ function PlayerDataManager.ReclaimAfterTeleport(player: Player): boolean
 	if data ~= nil then
 		session.Data = data
 		session.HandedOff = false
+		player:SetAttribute("DataTeleportPending", nil)
 	end
 	if sessions[player] ~= session or session.Releasing or player.Parent == nil then
 		-- The player left while we reloaded: free the lock we may have just taken.

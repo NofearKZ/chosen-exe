@@ -49,6 +49,10 @@ local AudioConfig = GameConfigs.Audio
 
 -- Approved VFX screen overlays
 local RADIAL_VIGNETTE_IMAGE = "rbxassetid://84294205992304"
+-- tools/images/make_grounding.py: smooth superelliptic falloff, darkest in the corners.
+local CINEMATIC_VIGNETTE_IMAGE = "rbxassetid://132145297106047"
+local CINEMATIC_VIGNETTE_MATCH = 0.3 -- ImageTransparency: the always-on lens darkening
+local CINEMATIC_VIGNETTE_LOBBY = 0.42
 local SPEED_LINES_IMAGE = "rbxassetid://135368271958656"
 
 -- Custom CHOSEN.EXE SFX pack (HD Xbox 360 ear-verified + Genesis iconic chimes + synthesized storm/shrine)
@@ -124,6 +128,7 @@ local wasBloodlustFull = false
 
 -- Screen-space overlays (soft radial vignette + speed lines)
 local vignetteImage: ImageLabel? = nil
+local cinematicVignette: ImageLabel? = nil
 local speedLinesImage: ImageLabel? = nil
 local speedLinesAlpha = 0
 
@@ -2191,6 +2196,7 @@ local ANIME_LAYERS: { [string]: { AnimeLayer } } = {
 	AltarCompleted = { { Name = "Crush", Color = ANIME_CRIMSON, Scale = 1.4 }, { Name = "Shockwave", Color = ANIME_GOLD } },
 	SuperTransform = { { Name = "Crush", Scale = 1.8 }, { Name = "Shockwave", Color = ANIME_GOLD, Scale = 1.4 } },
 	SuperHit = { { Name = "Punch", Color = ANIME_GOLD }, { Name = "SmallHit" } },
+	SuperDamaged = { { Name = "HeavyImpact", Color = ANIME_CRIMSON }, { Name = "SlashHit", Color = ANIME_GOLD, Scale = 0.9 } },
 	ChaosBurst = { { Name = "Crush", Scale = 1.2 } },
 	AuraDash = { { Name = "Pull", Color = ANIME_GOLD, Scale = 0.8 } },
 	StunnerBash = { { Name = "GuardBreak" } },
@@ -2203,7 +2209,6 @@ local ANIME_LAYERS: { [string]: { AnimeLayer } } = {
 	ShieldBlock = { { Name = "BlockBreak", Color = ANIME_CYAN } },
 	CrimsonPursuitImpact = { { Name = "HeavyImpact", Scale = 1.5 }, { Name = "Pull", Color = ANIME_CRIMSON } },
 	BlackSunSlam = { { Name = "Crush", Color = ANIME_VIOLET, Scale = 1.3 } },
-	MimicTransform = { { Name = "Pull", Color = ANIME_CRIMSON } },
 	-- No "Flare" (a huge glowing ball) or "Wind1" (stacked discs): the owner removed those, 2026-12-11.
 	AwakenReady = { { Name = "Charge", Scale = 1.5, Amount = 3, Skip = { "Flare", "Wind1" } } },
 }
@@ -2403,6 +2408,12 @@ local function updateTerrorAndAmbient(dt: number)
 
 	-- Soft radial cinematic vignette (subtle dark horror edge in match -> pulsing crimson in Terror Radius / Injured)
 	local inMenu = player:GetAttribute("InMainMenu") == true
+	local cinematic = cinematicVignette
+	if cinematic ~= nil then
+		-- the TV-room menu has its own CRT vignette
+		cinematic.Visible = not inMenu
+		cinematic.ImageTransparency = if inMatch then CINEMATIC_VIGNETTE_MATCH else CINEMATIC_VIGNETTE_LOBBY
+	end
 	if inMenu then
 		vig.Visible = false
 	else
@@ -2416,7 +2427,7 @@ local function updateTerrorAndAmbient(dt: number)
 		local dreadRed = Color3.fromRGB(178, 14, 28)
 		vig.ImageColor3 = baseDark:Lerp(dreadRed, redBlend)
 
-		local ambientEdge = if inMatch then 0.24 else 0.14
+		local ambientEdge = 0 -- the cinematic vignette below carries the resting edge
 		local terrorAlpha = currentTerrorCloseness * (if reduceGlitch then 0.36 else (0.42 + 0.24 * pulse))
 		local totalAlpha = math.clamp(math.max(ambientEdge, terrorAlpha + injuredBoost * 0.45), 0, 0.78)
 		vig.ImageTransparency = 1 - totalAlpha
@@ -2621,6 +2632,93 @@ local function playSuperEmeraldOrbitVFX(startPos: Vector3, data: { [string]: any
 	end)
 end
 
+-- A short coloured flash over a player's whole character (hit confirmation).
+local function flashCharacter(userId: unknown, color: Color3, seconds: number)
+	if type(userId) ~= "number" then
+		return
+	end
+	local target = Players:GetPlayerByUserId(userId)
+	local character = if target then target.Character else nil
+	if character == nil then
+		return
+	end
+	local old = character:FindFirstChild("HitFlash")
+	if old ~= nil then
+		old:Destroy()
+	end
+	local flash = Instance.new("Highlight")
+	flash.Name = "HitFlash"
+	flash.FillColor = color
+	flash.OutlineColor = Color3.new(1, 1, 1)
+	flash.FillTransparency = 0.15
+	flash.OutlineTransparency = 0
+	flash.DepthMode = Enum.HighlightDepthMode.Occluded
+	flash.Parent = character
+	TweenService:Create(flash, TweenInfo.new(seconds, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+		FillTransparency = 1,
+		OutlineTransparency = 1,
+	}):Play()
+	Debris:AddItem(flash, seconds + 0.05)
+end
+
+-- Text that pops up at a world position and floats away (damage numbers).
+local function floatText(position: Vector3, text: string, color: Color3, size: number, subText: string?)
+	local anchor = Instance.new("Part")
+	anchor.Name = "FloatTextVFX"
+	anchor.Anchored = true
+	anchor.CanCollide = false
+	anchor.CanQuery = false
+	anchor.CanTouch = false
+	anchor.Transparency = 1
+	anchor.Size = Vector3.new(0.2, 0.2, 0.2)
+	anchor.CFrame = CFrame.new(position + Vector3.new((math.random() - 0.5) * 2, 4.5, 0))
+	anchor.Parent = workspace
+	local bb = Instance.new("BillboardGui")
+	bb.Size = UDim2.fromOffset(220, 80)
+	bb.AlwaysOnTop = true
+	bb.LightInfluence = 0
+	bb.MaxDistance = 160
+	bb.Parent = anchor
+	local label = Instance.new("TextLabel")
+	label.BackgroundTransparency = 1
+	label.Size = UDim2.new(1, 0, 0.62, 0)
+	label.Font = Enum.Font.Arcade
+	label.Text = text
+	label.TextColor3 = color
+	label.TextSize = size
+	label.TextStrokeTransparency = 0
+	label.TextStrokeColor3 = Color3.fromRGB(20, 0, 4)
+	label.Parent = bb
+	local sub: TextLabel? = nil
+	if subText ~= nil then
+		local s2 = Instance.new("TextLabel")
+		s2.BackgroundTransparency = 1
+		s2.Position = UDim2.fromScale(0, 0.62)
+		s2.Size = UDim2.new(1, 0, 0.38, 0)
+		s2.Font = Enum.Font.Arcade
+		s2.Text = subText
+		s2.TextColor3 = Color3.fromRGB(255, 240, 200)
+		s2.TextSize = math.floor(size * 0.5)
+		s2.TextStrokeTransparency = 0.2
+		s2.Parent = bb
+		sub = s2
+	end
+	local scale = Instance.new("UIScale")
+	scale.Scale = 1.7
+	scale.Parent = bb
+	TweenService:Create(scale, TweenInfo.new(0.18, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = 1 }):Play()
+	TweenService:Create(anchor, TweenInfo.new(1.1, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+		CFrame = anchor.CFrame + Vector3.new(0, 3.5, 0),
+	}):Play()
+	task.delay(0.55, function()
+		TweenService:Create(label, TweenInfo.new(0.5), { TextTransparency = 1, TextStrokeTransparency = 1 }):Play()
+		if sub ~= nil then
+			TweenService:Create(sub, TweenInfo.new(0.5), { TextTransparency = 1, TextStrokeTransparency = 1 }):Play()
+		end
+	end)
+	Debris:AddItem(anchor, 1.2)
+end
+
 local function handleVFX(effectType: string, position: Vector3, extra: any)
 	local data = if type(extra) == "table" then extra :: { [string]: any } else nil
 	playAnimeFor(effectType, position, data)
@@ -2761,12 +2859,38 @@ local function handleVFX(effectType: string, position: Vector3, extra: any)
 		playPhase2Sfx("ABL_CursedPlushGiggle", {
 			{ Id = SOUNDS.GlitchStatic, Vol = 0.50, Pitch = 1.28 },
 		}, position, isCaster, 85, 0.72)
-		spawnBurst(position, Color3.fromRGB(240, 105, 30), 12, 8, 0.4)
+		-- Quiet: a puff of dark thread dust where it was sewn in, nothing that glows.
+		spawnBurst(position - Vector3.new(0, 2.5, 0), Color3.fromRGB(70, 16, 20), 10, 5, 0.45)
 	elseif effectType == "SnareTriggered" then
 		playPhase2Sfx("ABL_CursedPlushGiggle", {
 			{ Id = SOUNDS.GlitchStatic, Vol = 0.74, Pitch = 1.18 },
 		}, position, false, 110, 0.86)
-		spawnShockwave(position, Color3.fromRGB(245, 95, 25), 8, 0.3)
+		-- The stitches snap up around the victim's legs and hold on while the slow lasts.
+		spawnShockwave(position - Vector3.new(0, 2.6, 0), Color3.fromRGB(150, 18, 32), 8, 0.32)
+		spawnBurst(position - Vector3.new(0, 1.5, 0), Color3.fromRGB(190, 26, 40), 18, 14, 0.5)
+		flashCharacter(data and data.VictimUserId, Color3.fromRGB(150, 18, 32), 0.5)
+		local victim = if data and type(data.VictimUserId) == "number" then Players:GetPlayerByUserId(data.VictimUserId) else nil
+		local vRoot = if victim and victim.Character then victim.Character:FindFirstChild("HumanoidRootPart") else nil
+		if vRoot ~= nil then
+			local holdSeconds = if data and type(data.Duration) == "number" then math.clamp(data.Duration, 0.5, 8) else 3.5
+			local att = Instance.new("Attachment")
+			att.Name = "SnareBindVFX"
+			att.Position = Vector3.new(0, -2.4, 0)
+			att.Parent = vRoot
+			local threads = Instance.new("ParticleEmitter")
+			threads.Texture = "rbxasset://textures/particles/sparkles_main.dds"
+			threads.Color = ColorSequence.new(Color3.fromRGB(200, 30, 44), Color3.fromRGB(60, 8, 12))
+			threads.LightEmission = 0.2
+			threads.Rate = 26
+			threads.Lifetime = NumberRange.new(0.35, 0.6)
+			threads.Speed = NumberRange.new(2, 4)
+			threads.SpreadAngle = Vector2.new(180, 10)
+			threads.Shape = Enum.ParticleEmitterShape.Cylinder
+			threads.ShapeStyle = Enum.ParticleEmitterShapeStyle.Surface
+			threads.Size = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0.35), NumberSequenceKeypoint.new(1, 0) })
+			threads.Parent = att
+			Debris:AddItem(att, holdSeconds)
+		end
 	elseif effectType == "HeroAbility" then
 		local sfxName = if data and type(data.Sfx) == "string" then data.Sfx else ""
 		local abilityId = if data and type(data.AbilityId) == "string" then data.AbilityId else ""
@@ -2914,6 +3038,17 @@ local function handleVFX(effectType: string, position: Vector3, extra: any)
 				{ Id = SOUNDS.GlitchStatic, Vol = 0.55, Pitch = 1.05 },
 			}, position, false, 140, 0.82)
 		end
+		-- The cocoon breaks when the morph swaps (42% of the lock): a deep slam for the beast,
+		-- a short glassy pop for the way back.
+		local lock = if data and type(data.Duration) == "number" then math.clamp(data.Duration, 0.3, 3) else 1.2
+		task.delay(lock * 0.42, function()
+			if toTrueForm then
+				play3D(SOUNDS.KillerSmash, position, 1, 0.55, 190, busSFX)
+				play3D(SOUNDS.Shockwave, position, 0.8, 0.7, 190, busSFX)
+			else
+				play3D(SOUNDS.Shockwave, position, 0.6, 1.55, 130, busSFX)
+			end
+		end)
 		AbilityVFX.Handle(effectType, position, data)
 	elseif effectType == "BlackSunPounce" or effectType == "BlackSunSlam" then
 		if effectType == "BlackSunSlam" then
@@ -2958,6 +3093,34 @@ local function handleVFX(effectType: string, position: Vector3, extra: any)
 		play3D(SOUNDS.Shockwave, position, 0.65, 1.25, 120, busSFX)
 		spawnShockwave(position, Color3.fromRGB(110, 245, 255), 11, 0.30)
 		spawnBurst(position, Color3.fromRGB(255, 245, 165), 24, 20, 0.45)
+	elseif effectType == "SuperDamaged" then
+		-- The Killer landed a hit on the Super form: crimson impact, golden energy shards
+		-- breaking off, a red flash over the Super and a floating damage number.
+		play3D(SOUNDS.KillerSmash, position, 0.95, 0.82, 140, busSFX)
+		play3D(SOUNDS.Shockwave, position, 0.7, 1.3, 140, busSFX)
+		spawnShockwave(position, Color3.fromRGB(235, 30, 50), 13, 0.32)
+		spawnShockwave(position, Color3.fromRGB(255, 205, 60), 8, 0.22)
+		spawnBurst(position, Color3.fromRGB(255, 220, 90), 30, 26, 0.6)
+		spawnBurst(position, Color3.fromRGB(235, 30, 50), 16, 18, 0.45)
+		flashCharacter(data and data.VictimUserId, Color3.fromRGB(255, 40, 60), 0.45)
+		local damage = if data and type(data.Damage) == "number" then data.Damage else 0
+		local hp = if data and type(data.HP) == "number" then data.HP else nil
+		local maxHp = if data and type(data.MaxHP) == "number" then data.MaxHP else nil
+		floatText(
+			position,
+			`-{math.floor(damage)}`,
+			Color3.fromRGB(255, 60, 72),
+			46,
+			if hp ~= nil and maxHp ~= nil then `{math.floor(hp)} / {math.floor(maxHp)} HP` else nil
+		)
+		triggerMusicDuck(0.4, 0.5)
+	elseif effectType == "SuperHitBlocked" then
+		-- A swing landed inside the Super's i-frames: sparks and "IMMUNE", no damage.
+		play3D(SOUNDS.KillerSmash, position, 0.55, 1.45, 100, busSFX)
+		spawnShockwave(position, Color3.fromRGB(255, 240, 170), 6, 0.2)
+		spawnBurst(position, Color3.fromRGB(255, 245, 200), 12, 16, 0.3)
+		flashCharacter(data and data.VictimUserId, Color3.fromRGB(255, 240, 170), 0.25)
+		floatText(position, "IMMUNE", Color3.fromRGB(255, 236, 150), 28)
 	elseif effectType == "AwakenReady" then
 		spawnRing(CFrame.new(position), Color3.fromRGB(255, 218, 62), 10, 0.5, 0.55)
 		spawnBurst(position, Color3.fromRGB(255, 232, 96), 24, 16, 0.65)
@@ -3031,6 +3194,19 @@ function AudioVFXController.Start()
 
 	-- Screen-space atmosphere overlays: soft radial horror/Terror vignette + high-speed radial lines
 	local gui = UI.screen("AtmosphereGui", 2)
+	cinematicVignette = UI.apply(Instance.new("ImageLabel"), {
+		Name = "CinematicVignette",
+		Size = UDim2.fromScale(1, 1),
+		BackgroundTransparency = 1,
+		Image = CINEMATIC_VIGNETTE_IMAGE,
+		ImageColor3 = Color3.fromRGB(0, 0, 0),
+		ImageTransparency = CINEMATIC_VIGNETTE_LOBBY,
+		ScaleType = Enum.ScaleType.Stretch,
+		ZIndex = 0,
+		Visible = false,
+		Active = false,
+		Parent = gui,
+	})
 	vignetteImage = UI.apply(Instance.new("ImageLabel"), {
 		Name = "TerrorRadialVignette",
 		Size = UDim2.fromScale(1, 1),

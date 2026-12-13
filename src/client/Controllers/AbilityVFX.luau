@@ -15,6 +15,7 @@ local TweenService = game:GetService("TweenService")
 
 local SettingsController = require(script.Parent.SettingsController)
 local AnimeVFX = require(script.Parent.Parent.Util.AnimeVFX)
+local CameraFeelController = require(script.Parent.CameraFeelController)
 
 local AbilityVFX = {}
 
@@ -183,59 +184,446 @@ local function vfxCrimsonPursuitFlight(data: { [string]: any }?)
 	end)
 end
 
--- 3. Mimic: Black Sun Awakening (eclipse burst + radiating neon ground cracks!)
-local function vfxMimicTransform(pos: Vector3, data: { [string]: any }?)
-	local toForm = if data and type(data.ToForm) == "string" then data.ToForm else "TrueForm"
-	local dur = if data and type(data.Duration) == "number" then data.Duration else 1.2
-	local coreCol = if toForm == "TrueForm" then Color3.fromRGB(28, 6, 36) else Color3.fromRGB(48, 120, 255)
-	local rimCol = if toForm == "TrueForm" then Color3.fromRGB(238, 22, 54) else Color3.fromRGB(165, 225, 255)
+-- 3. Mimic Metamorphosis. The body sinks into a shadow cocoon that grows to the beast's size
+-- (or condenses back to the disguise), crackles while it holds, and shatters on the frame the
+-- server swaps the morph (42% of the lock, see AbilityManager._toggleMimicForm), so the size
+-- jump happens out of sight. The new body steps out of a dark silhouette that fades.
+local MIMIC_CRIMSON = Color3.fromRGB(238, 22, 54)
+local MIMIC_VOID = Color3.fromRGB(14, 3, 18)
+local MIMIC_BLUE = Color3.fromRGB(70, 150, 255)
+local MIMIC_ICE = Color3.fromRGB(175, 228, 255)
+local MIMIC_SWAP_SHARE = 0.42
 
-	spawnSpherePulse(pos + Vector3.new(0, 1.5, 0), coreCol, 1.5, 16.0, dur * 0.85, 0.15)
-	spawnRing(CFrame.new(pos - Vector3.new(0, 2.0, 0)), rimCol, 1.5, 18.0, 0.45, dur * 0.9)
-
-	if not isLowVFX() and toForm == "TrueForm" then
-		-- Radiating Black Sun crimson ground fissures!
-		for i = 1, 6 do
-			local ang = (i / 6) * math.pi * 2 + math.random() * 0.3
-			local dir = Vector3.new(math.cos(ang), 0, math.sin(ang))
-			local crack = makePart("BlackSunCrack", Enum.PartType.Block, Vector3.new(0.45, 0.18, 2.0), CFrame.lookAt(pos + Vector3.new(0, -2.2, 0) + dir * 2, pos + Vector3.new(0, -2.2, 0) + dir * 10), rimCol, 0.15)
-			tweenDestroy(crack, TweenInfo.new(dur * 1.1, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
-				Size = Vector3.new(0.18, 0.12, 16.0),
-				CFrame = CFrame.lookAt(pos + Vector3.new(0, -2.2, 0) + dir * 8.5, pos + Vector3.new(0, -2.2, 0) + dir * 18),
-				Transparency = 1,
-			})
+local function groundBelow(pos: Vector3): Vector3
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	local ignore: { Instance } = { getFolder() }
+	for _, p in Players:GetPlayers() do
+		if p.Character ~= nil then
+			table.insert(ignore, p.Character)
 		end
+	end
+	params.FilterDescendantsInstances = ignore
+	local hit = workspace:Raycast(pos + Vector3.new(0, 1, 0), Vector3.new(0, -24, 0), params)
+	return if hit then hit.Position else pos - Vector3.new(0, 3, 0)
+end
+
+-- 1 when the camera is on top of `pos`, 0 at `range` studs and beyond.
+local function nearness(pos: Vector3, range: number): number
+	local cam = workspace.CurrentCamera
+	if cam == nil then
+		return 0
+	end
+	return math.clamp(1 - (cam.CFrame.Position - pos).Magnitude / range, 0, 1)
+end
+
+-- A jagged bolt between two points that flickers out.
+local function spawnBolt(a: Vector3, b: Vector3, color: Color3, life: number)
+	local prev = a
+	for i = 1, 4 do
+		local point = a:Lerp(b, i / 4)
+		if i < 4 then
+			point += Vector3.new(math.random() - 0.5, math.random() - 0.5, math.random() - 0.5) * 2.4
+		end
+		local len = (point - prev).Magnitude
+		if len > 0.05 then
+			local seg = makePart("MimicBolt", Enum.PartType.Block, Vector3.new(0.16, 0.16, len), CFrame.lookAt((prev + point) / 2, point), color, 0.05)
+			tweenDestroy(seg, TweenInfo.new(life, Enum.EasingStyle.Linear), { Transparency = 1, Size = Vector3.new(0.04, 0.04, len) })
+		end
+		prev = point
 	end
 end
 
--- 4. Spin Jump / Crimson Spin: glowing spinning energy sphere around curled jumper!
-local function vfxSpinBallAura(data: { [string]: any }?, defaultColor: Color3, defaultDur: number)
+-- A short-lived particle emitter filling an invisible ball (Inward pulls into the centre).
+local function spawnVolumeEmitter(cf: CFrame, diameter: number, props: { [string]: any }, seconds: number)
+	local holder = makePart("MimicEmitterVolume", Enum.PartType.Ball, Vector3.one * diameter, cf, Color3.new(0, 0, 0), 1)
+	local emitter = Instance.new("ParticleEmitter")
+	for key, value in props do
+		(emitter :: any)[key] = value
+	end
+	emitter.Parent = holder
+	task.delay(seconds, function()
+		emitter.Enabled = false
+	end)
+	Debris:AddItem(holder, seconds + 2.5)
+end
+
+-- An egg-shaped shell (a sphere mesh can be stretched, a Ball part cannot).
+local function makeShell(name: string, size: Vector3, cf: CFrame, color: Color3, transparency: number, material: Enum.Material): Part
+	local shell = makePart(name, Enum.PartType.Block, size, cf, color, transparency)
+	shell.Material = material
+	local mesh = Instance.new("SpecialMesh")
+	mesh.MeshType = Enum.MeshType.Sphere
+	mesh.Parent = shell
+	return shell
+end
+
+local function vfxMimicTransform(pos: Vector3, data: { [string]: any }?)
+	local toBeast = not (data ~= nil and data.ToForm == "Disguise")
+	local dur = if data and type(data.Duration) == "number" then math.clamp(data.Duration, 0.3, 3) else (if toBeast then 1.2 else 0.75)
+	local swapAt = dur * MIMIC_SWAP_SHARE
+	local uid = if data and type(data.UserId) == "number" then data.UserId else 0
+	local plr, root = getPlayerRoot(uid)
+	local isCaster = plr ~= nil and plr == Players.LocalPlayer
+	local low = isLowVFX()
+	local ground = groundBelow(pos)
+	local rim = if toBeast then MIMIC_CRIMSON else MIMIC_BLUE
+	-- Cocoon height: the disguise is ~5.4 studs tall, the beast ~14.7.
+	local fromH = if toBeast then 6.5 else 16
+	local toH = if toBeast then 16 else 6.5
+	-- The caster sees through its own cocoon a little more.
+	local shellMin = if isCaster then 0.45 else 0.12
+	local started = os.clock()
+
+	local function shellCF(h: number): CFrame
+		local at = if root ~= nil and root.Parent ~= nil then groundBelow(root.Position) else ground
+		return CFrame.new(at + Vector3.new(0, h * 0.5 - 0.4, 0))
+	end
+
+	-- Shadow gathering on the ground: low dark fog (follows slopes, unlike a flat disc) and a
+	-- thin glowing ring running out from the feet.
+	local fogSize = if toBeast then 20 else 12
+	local fogHolder = makePart("MimicGroundFog", Enum.PartType.Cylinder, Vector3.new(0.2, fogSize, fogSize),
+		CFrame.new(ground + Vector3.new(0, 0.4, 0)) * CFrame.Angles(0, 0, math.rad(90)), MIMIC_VOID, 1)
+	local fog = Instance.new("ParticleEmitter")
+	fog.Texture = "rbxasset://textures/particles/smoke_main.dds"
+	fog.Color = ColorSequence.new(MIMIC_VOID)
+	fog.LightEmission = 0
+	fog.Transparency = NumberSequence.new({ NumberSequenceKeypoint.new(0, 1), NumberSequenceKeypoint.new(0.25, 0.25), NumberSequenceKeypoint.new(1, 1) })
+	fog.Size = NumberSequence.new({ NumberSequenceKeypoint.new(0, 2.5), NumberSequenceKeypoint.new(1, 5) })
+	fog.Lifetime = NumberRange.new(0.7, 1.1)
+	fog.Speed = NumberRange.new(0.5, 1.5)
+	fog.EmissionDirection = Enum.NormalId.Right -- the cylinder's axis points up
+	fog.Shape = Enum.ParticleEmitterShape.Disc
+	fog.ShapeStyle = Enum.ParticleEmitterShapeStyle.Volume
+	fog.Rate = if low then 20 else 55
+	fog.Parent = fogHolder
+	task.delay(swapAt + 0.2, function()
+		fog.Enabled = false
+	end)
+	Debris:AddItem(fogHolder, swapAt + 2)
+	spawnRing(CFrame.new(ground + Vector3.new(0, 0.25, 0)), rim, 1, fogSize * 0.55, 0.18, math.max(swapAt, 0.25))
+
+	-- The cocoon of shadow, and a faint glowing shell just outside it.
+	local cocoon = makeShell("MimicCocoon", Vector3.new(fromH * 0.6, fromH, fromH * 0.6), shellCF(fromH), MIMIC_VOID, 0.8, Enum.Material.SmoothPlastic)
+	local glow = makeShell("MimicCocoonGlow", Vector3.new(fromH * 0.66, fromH * 1.05, fromH * 0.66), shellCF(fromH), rim, 0.92, Enum.Material.ForceField)
+
+	-- Darkness pulled inward from all around (smoke and embers).
+	local charge = math.max(swapAt, 0.2)
+	spawnVolumeEmitter(shellCF(toH), toH * 1.6, {
+		Texture = "rbxasset://textures/particles/smoke_main.dds",
+		Color = ColorSequence.new(MIMIC_VOID),
+		LightEmission = 0,
+		Transparency = NumberSequence.new({ NumberSequenceKeypoint.new(0, 1), NumberSequenceKeypoint.new(0.3, 0.35), NumberSequenceKeypoint.new(1, 1) }),
+		Size = NumberSequence.new({ NumberSequenceKeypoint.new(0, 3.5), NumberSequenceKeypoint.new(1, 0.8) }),
+		Lifetime = NumberRange.new(0.4, 0.55),
+		Speed = NumberRange.new(toH * 1.2, toH * 1.6),
+		Shape = Enum.ParticleEmitterShape.Sphere,
+		ShapeStyle = Enum.ParticleEmitterShapeStyle.Surface,
+		ShapeInOut = Enum.ParticleEmitterShapeInOut.Inward,
+		Rate = if low then 30 else 80,
+	}, charge)
+	if not low then
+		spawnVolumeEmitter(shellCF(toH), toH * 1.4, {
+			Texture = "rbxasset://textures/particles/sparkles_main.dds",
+			Color = ColorSequence.new(rim, if toBeast then Color3.fromRGB(255, 150, 120) else MIMIC_ICE),
+			LightEmission = 1,
+			Size = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0.5), NumberSequenceKeypoint.new(1, 0.1) }),
+			Lifetime = NumberRange.new(0.35, 0.5),
+			Speed = NumberRange.new(toH * 1.4, toH * 1.9),
+			Shape = Enum.ParticleEmitterShape.Sphere,
+			ShapeStyle = Enum.ParticleEmitterShapeStyle.Surface,
+			ShapeInOut = Enum.ParticleEmitterShapeInOut.Inward,
+			Rate = 60,
+		}, charge)
+	end
+	AnimeVFX.Play("Charge", pos, { Color = rim, Scale = if toBeast then 1.3 else 0.8, Amount = 0.8, Skip = { "Flare", "Wind1" } })
+
+	-- Ground debris lifted while the beast forms.
+	local rocks: { { Part: Part, Dir: Vector3, Lift: number, Spin: Vector3 } } = {}
+	if toBeast and not low then
+		for i = 1, 8 do
+			local angle = (i / 8) * math.pi * 2 + math.random() * 0.5
+			local dir = Vector3.new(math.cos(angle), 0, math.sin(angle))
+			local s = 0.4 + math.random() * 0.6
+			local rock = makePart("MimicRock", if i % 2 == 0 then Enum.PartType.Wedge else Enum.PartType.Block, Vector3.new(s, s * 0.7, s * 1.2), CFrame.new(ground + dir * (4 + math.random() * 4)), Color3.fromRGB(32, 27, 30), 0)
+			rock.Material = Enum.Material.Slate
+			table.insert(rocks, { Part = rock, Dir = dir, Lift = 2 + math.random() * 5, Spin = Vector3.new(math.random(), math.random(), math.random()) * 4 })
+		end
+	end
+
+	-- The whole body darkens into a silhouette with a glowing outline, then the new body
+	-- steps out of it.
+	local shroud: Highlight? = nil
+	if plr ~= nil and plr.Character ~= nil then
+		local h = Instance.new("Highlight")
+		h.Name = "MimicShroud"
+		h.FillColor = MIMIC_VOID
+		h.OutlineColor = rim
+		h.FillTransparency = 1
+		h.OutlineTransparency = 0.2
+		h.DepthMode = Enum.HighlightDepthMode.Occluded
+		h.Parent = plr.Character
+		shroud = h
+	end
+
+	local burst = false
+	local nextBolt = 0
+	local nextRumble = 0
+	local fadeOut = if toBeast then 0.9 else 0.6
+	local conn: RBXScriptConnection? = nil
+	conn = RunService.Heartbeat:Connect(function()
+		local t = os.clock() - started
+		local h = shroud
+		if h ~= nil and plr ~= nil and plr.Character ~= nil and h.Parent ~= plr.Character then
+			h.Parent = plr.Character -- the morph swap may rebuild the character
+		end
+
+		if t < swapAt then
+			local a = t / math.max(swapAt, 0.01)
+			local eased = 1 - (1 - a) * (1 - a)
+			local height = fromH + (toH - fromH) * eased
+			local wobble = 1 + math.sin(t * 38) * 0.04
+			if cocoon.Parent ~= nil then
+				cocoon.Size = Vector3.new(height * 0.6 * wobble, height, height * 0.6 * wobble)
+				cocoon.CFrame = shellCF(height)
+				cocoon.Transparency = 0.8 - (0.8 - shellMin) * a
+			end
+			if glow.Parent ~= nil then
+				glow.Size = Vector3.new(height * 0.66, height * 1.05, height * 0.66)
+				glow.CFrame = shellCF(height)
+				glow.Transparency = 0.92 - 0.35 * a
+			end
+			if h ~= nil then
+				h.FillTransparency = 1 - 0.95 * a
+				h.OutlineTransparency = if math.floor(t * 20) % 2 == 0 then 0 else 0.4 -- flicker
+			end
+			for _, r in rocks do
+				local up = r.Lift * eased
+				r.Part.CFrame = CFrame.new(ground + r.Dir * (4 + up * 0.4) + Vector3.new(0, 0.4 + up, 0))
+					* CFrame.Angles(r.Spin.X * t, r.Spin.Y * t, r.Spin.Z * t)
+			end
+			if not low and t >= nextBolt then
+				nextBolt = t + (if toBeast then 0.06 else 0.05)
+				local center = shellCF(height).Position
+				if toBeast then
+					local dir = Vector3.new(math.random() - 0.5, math.random() * 0.8 - 0.2, math.random() - 0.5).Unit
+					spawnBolt(center + dir * height * 0.55, center + dir * height * 0.12, MIMIC_CRIMSON, 0.09)
+				else
+					-- Glitch slices: thin flat bands flashing at random heights.
+					local y = (math.random() - 0.5) * height * 0.8
+					local band = makePart("MimicGlitchBand", Enum.PartType.Block, Vector3.new(height * 0.75, 0.12, height * 0.75), CFrame.new(center + Vector3.new(0, y, 0)) * CFrame.Angles(0, math.random() * math.pi, 0), if math.random() < 0.5 then MIMIC_BLUE else MIMIC_CRIMSON, 0.2)
+					tweenDestroy(band, TweenInfo.new(0.08, Enum.EasingStyle.Linear), { Transparency = 1 })
+				end
+			end
+			if t >= nextRumble then
+				nextRumble = t + 0.15
+				CameraFeelController.AddTrauma((if toBeast then 0.06 else 0.03) * nearness(pos, 70))
+			end
+			return
+		end
+
+		if not burst then
+			burst = true
+			local center = shellCF(toH).Position
+			-- The cocoon shatters outward.
+			tweenDestroy(cocoon, TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+				Size = cocoon.Size * 1.35,
+				Transparency = 1,
+			})
+			tweenDestroy(glow, TweenInfo.new(0.3, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+				Size = glow.Size * 1.6,
+				Transparency = 1,
+			})
+			local shardCount = if low then 6 else 14
+			for i = 1, shardCount do
+				local dir = Vector3.new(math.random() - 0.5, math.random() * 0.9 - 0.25, math.random() - 0.5).Unit
+				local from = center + dir * toH * 0.3
+				local glowing = i % 3 == 0
+				local shard = makePart("MimicShard", Enum.PartType.Block, Vector3.new(0.2, 1.1 + math.random(), 0.7 + math.random() * 0.6),
+					CFrame.lookAt(from, from + dir), if glowing then rim else MIMIC_VOID, 0)
+				if not glowing then
+					shard.Material = Enum.Material.Glass
+				end
+				local fly = 8 + math.random() * (if toBeast then 12 else 6)
+				tweenDestroy(shard, TweenInfo.new(0.55 + math.random() * 0.3, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+					CFrame = CFrame.lookAt(from + dir * fly - Vector3.new(0, 2, 0), from + dir * (fly + 1)) * CFrame.Angles(math.random() * 6, math.random() * 6, 0),
+					Size = Vector3.new(0.05, 0.3, 0.2),
+					Transparency = 1,
+				})
+			end
+
+			if toBeast then
+				-- Black sun: a dark core with a crimson corona, shock rings, ground fissures.
+				spawnSpherePulse(center, MIMIC_VOID, 3, 26, 0.5, 0.05)
+				spawnSpherePulse(center, MIMIC_CRIMSON, 4, 30, 0.42, 0.55)
+				spawnRing(CFrame.new(ground + Vector3.new(0, 0.3, 0)), MIMIC_CRIMSON, 2, 30, 0.5, 0.55)
+				spawnRing(CFrame.new(ground + Vector3.new(0, 0.5, 0)), MIMIC_VOID, 2, 22, 0.8, 0.42)
+				spawnRing(CFrame.new(center) * CFrame.Angles(math.rad(90), 0, 0), MIMIC_CRIMSON, 3, 20, 0.3, 0.38)
+				AnimeVFX.Play("Crush", ground + Vector3.new(0, 1, 0), { Color = MIMIC_CRIMSON, Scale = 1.5 })
+				AnimeVFX.Play("Shockwave", ground + Vector3.new(0, 0.5, 0), { Color = Color3.fromRGB(120, 20, 160), Scale = 1.5 })
+				for i = 1, (if low then 4 else 9) do
+					local angle = (i / 9) * math.pi * 2 + math.random() * 0.35
+					local dir = Vector3.new(math.cos(angle), 0, math.sin(angle))
+					local base = ground + Vector3.new(0, 0.08, 0)
+					local length = 10 + math.random() * 8
+					local crack = makePart("BlackSunCrack", Enum.PartType.Block, Vector3.new(0.5, 0.12, 1),
+						CFrame.lookAt(base + dir * 2.5, base + dir * 10), MIMIC_CRIMSON, 0.05)
+					TweenService:Create(crack, TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+						Size = Vector3.new(0.45, 0.12, length),
+						CFrame = CFrame.lookAt(base + dir * (2.5 + length * 0.5), base + dir * (3 + length)),
+					}):Play()
+					task.delay(0.9, function()
+						tweenDestroy(crack, TweenInfo.new(0.8, Enum.EasingStyle.Quad, Enum.EasingDirection.In), { Transparency = 1, Size = Vector3.new(0.1, 0.1, length) })
+					end)
+				end
+				for _, r in rocks do
+					local out = r.Dir * (10 + math.random() * 8)
+					tweenDestroy(r.Part, TweenInfo.new(0.7, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+						CFrame = r.Part.CFrame + out + Vector3.new(0, 1.5, 0),
+						Transparency = 1,
+					})
+				end
+				CameraFeelController.AddTrauma(0.55 * nearness(pos, 90))
+				local punch = nearness(pos, 60)
+				if punch > 0 then
+					CameraFeelController.TriggerMicroPunch(0.3 + punch)
+				end
+				-- A red eclipse flash on the screens of everyone close by.
+				local near = nearness(pos, 80)
+				if near > 0.05 then
+					local cc = Instance.new("ColorCorrectionEffect")
+					cc.Name = "MimicEclipseFlash"
+					cc.TintColor = Color3.fromRGB(255, 120, 130)
+					cc.Contrast = 0.35 * near
+					cc.Saturation = -0.35 * near
+					cc.Brightness = -0.08 * near
+					cc.Parent = game:GetService("Lighting")
+					tweenDestroy(cc, TweenInfo.new(0.65, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+						TintColor = Color3.new(1, 1, 1),
+						Contrast = 0,
+						Saturation = 0,
+						Brightness = 0,
+					})
+				end
+			else
+				-- Back to the disguise: the shadow collapses with a cold blue pop.
+				spawnSpherePulse(center, MIMIC_ICE, 1.5, 12, 0.3, 0.2)
+				spawnSpherePulse(center, MIMIC_VOID, 9, 1, 0.22, 0.3)
+				spawnRing(CFrame.new(ground + Vector3.new(0, 0.3, 0)), MIMIC_BLUE, 1.5, 14, 0.35, 0.4)
+				spawnRing(CFrame.new(center) * CFrame.Angles(math.rad(90), 0, 0), MIMIC_ICE, 1, 9, 0.22, 0.3)
+				AnimeVFX.Play("Pull", center, { Color = MIMIC_BLUE, Scale = 0.9 })
+				AnimeVFX.Play("SmallHit", center, { Color = MIMIC_ICE })
+				CameraFeelController.AddTrauma(0.22 * nearness(pos, 60))
+			end
+			-- The new body sheds what is left: dark smoke and embers (beast) or blue static.
+			local nowRoot = if plr ~= nil and plr.Character ~= nil then plr.Character:FindFirstChild("HumanoidRootPart") else nil
+			if nowRoot ~= nil and nowRoot:IsA("BasePart") then
+				local att = Instance.new("Attachment")
+				att.Name = "MimicShedVFX"
+				att.Parent = nowRoot
+				local smoke = Instance.new("ParticleEmitter")
+				smoke.Texture = "rbxasset://textures/particles/smoke_main.dds"
+				smoke.Color = ColorSequence.new(MIMIC_VOID)
+				smoke.LightEmission = 0
+				smoke.Transparency = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0.4), NumberSequenceKeypoint.new(1, 1) })
+				smoke.Size = NumberSequence.new({ NumberSequenceKeypoint.new(0, toH * 0.18), NumberSequenceKeypoint.new(1, toH * 0.35) })
+				smoke.Lifetime = NumberRange.new(0.8, 1.2)
+				smoke.Speed = NumberRange.new(3, 6)
+				smoke.SpreadAngle = Vector2.new(70, 70)
+				smoke.Acceleration = Vector3.new(0, 5, 0)
+				smoke.Rate = if low then 10 else 26
+				smoke.Parent = att
+				local sparks = Instance.new("ParticleEmitter")
+				sparks.Texture = "rbxasset://textures/particles/sparkles_main.dds"
+				sparks.Color = ColorSequence.new(rim)
+				sparks.LightEmission = 1
+				sparks.Size = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0.4), NumberSequenceKeypoint.new(1, 0) })
+				sparks.Lifetime = NumberRange.new(0.5, 0.9)
+				sparks.Speed = NumberRange.new(4, 9)
+				sparks.SpreadAngle = Vector2.new(180, 180)
+				sparks.Acceleration = Vector3.new(0, 6, 0)
+				sparks.Rate = if low then 8 else 22
+				sparks.Parent = att
+				task.delay(if toBeast then 1.3 else 0.7, function()
+					smoke.Enabled = false
+					sparks.Enabled = false
+				end)
+				Debris:AddItem(att, 2.6)
+			end
+		end
+
+		-- The silhouette fades off the new body.
+		local a = math.clamp((t - swapAt) / fadeOut, 0, 1)
+		if h ~= nil then
+			h.FillTransparency = 0.05 + 0.95 * a
+			h.OutlineTransparency = a
+		end
+		if a >= 1 then
+			if conn ~= nil then
+				conn:Disconnect()
+			end
+			if h ~= nil then
+				h:Destroy()
+			end
+		end
+	end)
+	-- Safety net if the Heartbeat loop never reaches its end (caster left, etc.).
+	task.delay(dur + 3, function()
+		if conn ~= nil and conn.Connected then
+			conn:Disconnect()
+		end
+		if shroud ~= nil then
+			shroud:Destroy()
+		end
+		for _, inst in { cocoon :: Instance, glow } do
+			if inst.Parent ~= nil then
+				inst:Destroy()
+			end
+		end
+		for _, r in rocks do
+			if r.Part.Parent ~= nil then
+				r.Part:Destroy()
+			end
+		end
+	end)
+end
+
+-- 4. Spin Jump / Spin Dash / Crimson Spin: a spin-ball of swirling wind wheels around the curled
+-- body (AnimeVFX "SpinVortex", Creator Store pack 138274836177012), a launch burst, and for
+-- Classic.EXE a dark smoke layer under the crimson. Falls back to a ground ring if the
+-- templates are missing.
+local function vfxSpinBallAura(data: { [string]: any }?, defaultColor: Color3, defaultDur: number, corrupted: boolean?)
 	local uid = if data and type(data.UserId) == "number" then data.UserId else 0
 	local col = if data and typeof(data.Color) == "Color3" then data.Color else defaultColor
-	local dur = if data and type(data.Duration) == "number" then data.Duration else defaultDur
+	local dur = if data and type(data.Duration) == "number" then math.clamp(data.Duration, 0.2, 6) else defaultDur
 	local _, root = getPlayerRoot(uid)
 	if root == nil then
 		return
 	end
-	spawnRing(CFrame.new(root.Position - Vector3.new(0, 2.0, 0)), col, 1.2, 7.5, 0.28, 0.34)
-	if isLowVFX() then
+	-- Classic.EXE's Spin Jump arrives crimson (the server picks the colour per character)
+	local crimson = col.R > 0.75 and col.G < 0.3 and col.B < 0.35
+	if not AnimeVFX.Has("SpinVortex") then
+		spawnRing(CFrame.new(root.Position - Vector3.new(0, 2.0, 0)), col, 1.2, 7.5, 0.28, 0.34)
 		return
 	end
-
-	local sphere = makePart("SpinBallAura", Enum.PartType.Ball, Vector3.one * 4.4, root.CFrame, col, 0.56)
-	local started = os.clock()
-	local conn: RBXScriptConnection? = nil
-	conn = RunService.RenderStepped:Connect(function()
-		local elapsed = os.clock() - started
-		if elapsed >= dur or root.Parent == nil or sphere.Parent == nil then
-			if conn ~= nil then conn:Disconnect() end
-			sphere:Destroy()
-			return
+	AnimeVFX.Play("SpinBurst", root.CFrame, { Color = col, Scale = 0.9 })
+	local stops = {
+		AnimeVFX.Attach("SpinVortex", root, { Color = col, Scale = 0.85 }),
+	}
+	if (corrupted or crimson) and not isLowVFX() then
+		table.insert(stops, AnimeVFX.Attach("SpinVortex", root, {
+			Color = Color3.fromRGB(16, 4, 8),
+			Dark = true,
+			Scale = 1.05,
+			Amount = 0.5,
+			Skip = { "Crackle", "WindRing", "Swirl1", "Swirl2", "Swirl3" }, -- only the camera-facing swirl
+		}))
+	end
+	task.delay(dur, function()
+		for _, stop in stops do
+			stop()
 		end
-		local pulse = 4.2 + math.sin(elapsed * 40) * 0.35
-		sphere.Size = Vector3.one * pulse
-		sphere.CFrame = CFrame.new(root.Position) * CFrame.Angles(-elapsed * 24, 0, 0)
-		sphere.Transparency = 0.54 + 0.38 * math.clamp(elapsed / dur, 0, 1)
 	end)
 end
 
@@ -475,7 +863,7 @@ function AbilityVFX.Handle(effectType: string, position: Vector3, data: { [strin
 		vfxSpinBallAura(data, Color3.fromRGB(48, 178, 255), 0.78)
 		return true
 	elseif effectType == "CrimsonSpin" then
-		vfxSpinBallAura(data, Color3.fromRGB(238, 28, 48), 2.2)
+		vfxSpinBallAura(data, Color3.fromRGB(238, 28, 48), 2.2, true)
 		return true
 	elseif effectType == "RingBoostStart" then
 		vfxRingBoostAura(data)

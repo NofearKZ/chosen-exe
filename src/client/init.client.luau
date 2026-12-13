@@ -31,6 +31,7 @@ local ORDER = {
 	"SpectatorController",
 	"AnimationController",
 	"TouchControlsController",
+	"SnareController",
 	"AdminPanelController",
 }
 

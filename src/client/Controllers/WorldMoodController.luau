@@ -10,7 +10,9 @@
 	workspace attribute LobbyMood (e.g. "Eclipse"). Switching scenes blends over ~0.4 s.
 
 	It writes ClockTime, exposure, ambient and key-light colours, the atmosphere, bloom, clouds and the
-	night sky (WorldMoods.NightSky; scenes keep their own sky). Brightness and the
+	night sky (WorldMoods.NightSky; scenes keep their own sky), the renderer settings
+	(WorldMoods.Render), the far depth of field, the moon's light shafts and the ground mist that
+	drifts around the camera. Brightness and the
 	colour grade are only published (GetBase): AudioVFXController writes those, adding
 	lightning and the Terror Radius dread on top.
 ]]
@@ -29,6 +31,12 @@ local FOG_RATE = 0.8
 local UPDATE_INTERVAL = 0.1
 local SCENE_RATE = 8 -- share of the gap between scenes closed per second
 
+-- Ground mist: one emitter box that follows the camera a few studs over the terrain.
+local MIST_TEXTURE = "rbxasset://textures/particles/smoke_main.dds"
+local MIST_BOX = Vector3.new(200, 7, 200)
+local MIST_RATE = 7
+local MIST_PEAK_ALPHA = 0.36 -- opacity of one sprite at MistOpacity 1
+
 local WorldMoodController = {}
 
 local started = false
@@ -36,6 +44,15 @@ local corruption = 0
 local fogWeight = 0
 local current: Mood = WorldMoods.Night
 local player = Players.LocalPlayer
+local mistPart: Part? = nil
+local mistEmitter: ParticleEmitter? = nil
+local mistShownAlpha = -1
+local mistShownColor: Color3? = nil
+
+local mistRayParams = RaycastParams.new()
+mistRayParams.FilterType = Enum.RaycastFilterType.Exclude
+mistRayParams.IgnoreWater = false
+mistRayParams.RespectCanCollide = true -- the floor, not decals, foliage or effect parts
 
 local function readTargetCorruption(): number
 	local value = workspace:GetAttribute(WorldMoods.CorruptionAttribute)
@@ -71,6 +88,8 @@ local function compute(): Mood
 		mood.AtmosphereHaze += (fog.AtmosphereHaze - mood.AtmosphereHaze) * fogWeight
 		mood.AtmosphereColor = mood.AtmosphereColor:Lerp(fog.AtmosphereColor, fogWeight)
 		mood.AtmosphereDecay = mood.AtmosphereDecay:Lerp(fog.AtmosphereDecay, fogWeight)
+		mood.MistOpacity += (fog.MistOpacity - mood.MistOpacity) * fogWeight
+		mood.MistColor = mood.MistColor:Lerp(fog.MistColor, fogWeight)
 	end
 	return mood
 end
@@ -128,6 +147,116 @@ local function applyNightSky(sky: Sky)
 	end
 end
 
+local function applyRender()
+	local render = WorldMoods.Render
+	local lighting = Lighting :: any
+	for key, value in render :: any do
+		local ok, now = pcall(function()
+			return lighting[key]
+		end)
+		if ok and now ~= value then
+			pcall(function()
+				lighting[key] = value
+			end)
+		end
+	end
+end
+
+local function ensureEffect(name: string, className: string): Instance
+	local existing = Lighting:FindFirstChild(name)
+	if existing ~= nil and existing.ClassName == className then
+		return existing
+	end
+	local created = Instance.new(className)
+	created.Name = name
+	if created:IsA("DepthOfFieldEffect") then
+		created.NearIntensity = 0
+		created.FocusDistance = 36
+		created.InFocusRadius = 70
+		created.FarIntensity = 0
+	elseif created:IsA("SunRaysEffect") then
+		created.Spread = 0.7
+		created.Intensity = 0
+	end
+	created.Parent = Lighting
+	return created
+end
+
+local function ensureMist(): (Part, ParticleEmitter)
+	if mistPart ~= nil and mistEmitter ~= nil and mistPart.Parent ~= nil then
+		return mistPart, mistEmitter
+	end
+	local part = Instance.new("Part")
+	part.Name = WorldMoods.Names.Mist
+	part.Anchored = true
+	part.CanCollide = false
+	part.CanQuery = false
+	part.CanTouch = false
+	part.CastShadow = false
+	part.Transparency = 1
+	part.Size = MIST_BOX
+	local emitter = Instance.new("ParticleEmitter")
+	emitter.Name = "Mist"
+	emitter.Texture = MIST_TEXTURE
+	emitter.Shape = Enum.ParticleEmitterShape.Box
+	emitter.ShapeStyle = Enum.ParticleEmitterShapeStyle.Volume
+	emitter.Rate = MIST_RATE
+	emitter.Lifetime = NumberRange.new(10, 15)
+	emitter.Speed = NumberRange.new(0.3, 1.1)
+	emitter.SpreadAngle = Vector2.new(180, 8)
+	emitter.Acceleration = Vector3.new(0.25, 0, 0.1) -- a slow drift with the wind
+	emitter.Size = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 16),
+		NumberSequenceKeypoint.new(1, 30),
+	})
+	emitter.Rotation = NumberRange.new(0, 360)
+	emitter.RotSpeed = NumberRange.new(-5, 5)
+	emitter.LightInfluence = 0.3 -- night scenes are dark: the mist keeps a faint glow of its own
+	emitter.LightEmission = 0.05
+	emitter.Brightness = 1
+	emitter.Parent = part
+	part.Parent = workspace.CurrentCamera
+	mistPart = part
+	mistEmitter = emitter
+	mistShownAlpha = -1
+	mistShownColor = nil
+	return part, emitter
+end
+
+local function applyMist(mood: Mood)
+	local part, emitter = ensureMist()
+	local alpha = math.clamp(mood.MistOpacity, 0, 1) * MIST_PEAK_ALPHA
+	emitter.Enabled = alpha > 0.004
+	if math.abs(alpha - mistShownAlpha) > 0.004 then
+		mistShownAlpha = alpha
+		emitter.Transparency = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 1),
+			NumberSequenceKeypoint.new(0.3, 1 - alpha),
+			NumberSequenceKeypoint.new(0.7, 1 - alpha),
+			NumberSequenceKeypoint.new(1, 1),
+		})
+	end
+	if mistShownColor == nil or (mistShownColor :: Color3):ToHex() ~= mood.MistColor:ToHex() then
+		mistShownColor = mood.MistColor
+		emitter.Color = ColorSequence.new(mood.MistColor)
+	end
+	-- Hover the box over the ground under the camera (or the water surface).
+	local camera = workspace.CurrentCamera
+	if camera ~= nil and emitter.Enabled then
+		local at = camera.CFrame.Position
+		local ignore: { Instance } = { camera }
+		for _, other in Players:GetPlayers() do
+			if other.Character ~= nil then
+				table.insert(ignore, other.Character)
+			end
+		end
+		mistRayParams.FilterDescendantsInstances = ignore
+		local hit = workspace:Raycast(at + Vector3.new(0, 4, 0), Vector3.new(0, -400, 0), mistRayParams)
+		local groundY = if hit then hit.Position.Y else at.Y - 10
+		part.CFrame = CFrame.new(at.X, groundY + MIST_BOX.Y * 0.5 + 0.5, at.Z)
+	end
+end
+
 local function apply(mood: Mood)
 	setNumber(Lighting, "ClockTime", mood.ClockTime, 0.005)
 	setNumber(Lighting, "ExposureCompensation", mood.Exposure, 0.005)
@@ -169,6 +298,10 @@ local function apply(mood: Mood)
 		setNumber(clouds, "Density", mood.CloudDensity, 0.003)
 		setColor(clouds, "Color", mood.CloudColor)
 	end
+
+	setNumber(ensureEffect(WorldMoods.Names.Dof, "DepthOfFieldEffect"), "FarIntensity", mood.DofFarIntensity, 0.003)
+	setNumber(ensureEffect(WorldMoods.Names.SunRays, "SunRaysEffect"), "Intensity", mood.SunRaysIntensity, 0.002)
+	applyMist(mood)
 end
 
 -- Baseline for the values AudioVFXController owns (Brightness and the colour grade).
@@ -193,11 +326,13 @@ function WorldMoodController.Start()
 	end
 	started = true
 
+	applyRender()
 	corruption = readTargetCorruption()
 	current = compute()
 	apply(current)
 
 	local accumulated = 0
+	local renderCheck = 0
 	RunService.Heartbeat:Connect(function(dt: number)
 		accumulated += dt
 		if accumulated < UPDATE_INTERVAL then
@@ -205,6 +340,12 @@ function WorldMoodController.Start()
 		end
 		local step = accumulated
 		accumulated = 0
+		-- The engine can drop renderer settings written while the place is still loading.
+		renderCheck += step
+		if renderCheck >= 2 then
+			renderCheck = 0
+			applyRender()
+		end
 
 		local target = readTargetCorruption()
 		corruption += (target - corruption) * (1 - math.exp(-CORRUPTION_RATE * 3 * step))

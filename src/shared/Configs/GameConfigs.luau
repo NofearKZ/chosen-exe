@@ -121,6 +121,7 @@ export type HeroAbilitySpec = {
 	StaminaRestore: number?,
 	DashDistance: number?,
 	LiftSpeed: number?,
+	FlightSeconds: number?, -- Super-style flight window (hold Jump to climb), see FlightRules
 	SlowMultiplier: number?,
 	KnockbackSpeed: number?,
 	StunSeconds: number?,
@@ -229,6 +230,9 @@ local GamePasses = {
 -- Always granted: Studio playtests and the experience owner (user, or group rank >= MinGroupRank).
 -- Add extra Roblox UserIds here to give them the panel on live servers.
 local Admin = {
+	-- Public release: false turns the panel and every admin action off on live servers
+	-- (owner and UserIds included). Studio playtests always keep it for testing.
+	EnabledOnLiveServers = false,
 	UserIds = {} :: { number },
 	MinGroupRank = 254,
 	ActionCooldownSeconds = 0.75,
@@ -538,7 +542,7 @@ local Killers: { [string]: KillerConfig } = {
 		Lore = "Born from a haunted 2011 cartridge signal. Builds Bloodlust through relentless hunts, then takes flight in a terrifying Crimson Pursuit.",
 		Stats = { Speed = 5, Utility = 4, Control = 4 },
 		DuelMaxHP = 300,
-		BaseWalkSpeed = 29.5,
+		BaseWalkSpeed = 43,
 		Morph = "CHOSEN_v5_OriginalX",
 		HeightScale = 1.5,
 		Passive = "Bloodlust",
@@ -555,7 +559,7 @@ local Killers: { [string]: KillerConfig } = {
 		Lore = "A retro-era shadow echoing the first hero's silhouette. Bounds across vertical ruins with a curled Spin Jump and ambushes behind Static Mirages.",
 		Stats = { Speed = 5, Utility = 4, Control = 3 },
 		DuelMaxHP = 295,
-		BaseWalkSpeed = 29.0,
+		BaseWalkSpeed = 42.5,
 		Morph = "CHOSEN_v5_ClassicX",
 		HeightScale = 1.25,
 		Passive = "SpinJump",
@@ -572,7 +576,7 @@ local Killers: { [string]: KillerConfig } = {
 		Lore = "A towering, battle-scarred incarnation carved with an ancient X across its chest. Shrugs off stuns with Heavy Presence and shatters shrines with Void Shockwaves.",
 		Stats = { Speed = 3, Utility = 4, Control = 5 },
 		DuelMaxHP = 365,
-		BaseWalkSpeed = 27.2,
+		BaseWalkSpeed = 40.5,
 		Morph = "CHOSEN_v5_AncientX",
 		HeightScale = 1.4,
 		Passive = "HeavyPresence",
@@ -589,7 +593,7 @@ local Killers: { [string]: KillerConfig } = {
 		Lore = "A silent, stitched doll guided by a crimson antenna crystal. Glides weightlessly over terrain, ambushing from silence and lacing choke points with Stitch Snares.",
 		Stats = { Speed = 4, Utility = 5, Control = 5 },
 		DuelMaxHP = 280,
-		BaseWalkSpeed = 28.4,
+		BaseWalkSpeed = 41.5,
 		Morph = "CHOSEN_v5_CursedPlush",
 		HeightScale = 1.2,
 		Passive = "WeightlessGlide",
@@ -606,7 +610,7 @@ local Killers: { [string]: KillerConfig } = {
 		Lore = "Stalks silently in a deceptive hero-like Disguise with a muffled Terror Radius, then violently erupts into its towering Black Sun True Form on command.",
 		Stats = { Speed = 5, Utility = 5, Control = 4 },
 		DuelMaxHP = 310,
-		BaseWalkSpeed = 28.6,
+		BaseWalkSpeed = 42,
 		Morph = "CHOSEN_v5_Mimic_Disguise",
 		AlternateMorph = "CHOSEN_v5_Mimic_TrueForm",
 		-- The Faker: its Disguise passes for a survivor, its True Form is twice that height.
@@ -740,8 +744,8 @@ local Health = {
 	-- Stunner hit within NearChosenRadius of the Chosen reveals the Killer's aura to survivors.
 	NearChosenRadius = 20,
 	KillerAuraRevealSeconds = 4,
-	KillerAttackRange = 10.5,
-	KillerAttackAngleDegrees = 80, -- half-angle of the hit cone in front of the Killer
+	KillerAttackRange = 13.5,
+	KillerAttackAngleDegrees = 95, -- half-angle of the hit cone in front of the Killer
 	KillerAttackCooldownSeconds = 1.6,
 	KillerHitRecoverySeconds = 0.6, -- survivor cannot be hit again during this window
 	CocoonStageCount = 2,
@@ -789,7 +793,7 @@ local Super = {
 	OverdriveSpeedMultiplier = 1.15,
 	OverdriveRadius = 22,
 	OverdriveDuelDamage = 22,
-	SuperWalkSpeed = 35,
+	SuperWalkSpeed = 48, -- a little above the fastest killer (43)
 	PortalTouchRange = 8,
 	-- Finale clock: the Super form lasts this long after the reveal. A duel extends the
 	-- deadline to at least DuelMinSeconds after the duel starts.
@@ -1061,9 +1065,10 @@ local Altars = {
 
 local Movement = {
 	-- Speedster-platformer pace (Roblox default is 16 / jump 7.2). Killer speeds are absolute
-	-- (Killers[*].BaseWalkSpeed): change them together with this to keep the chase ratio.
+	-- (Killers[*].BaseWalkSpeed): killers run 1.55-1.65x this walk speed and stay faster
+	-- than a sprint; change them together with this to keep the chase ratio.
 	SurvivorWalkSpeed = 26,
-	SprintMultiplier = 1.5, -- sprint 39 vs the fastest killer 29.5 (the playtested margin)
+	SprintMultiplier = 1.5, -- sprint 39: every killer (40.5-43) is faster, survivors escape with loops, pads and abilities
 	-- Momentum: the first step starts at this share of the target speed and builds up.
 	RunStartFraction = 0.6,
 	RunAccelRate = 5,
@@ -1103,6 +1108,19 @@ local Movement = {
 	SuperFlightServerGraceSeconds = 0.8, -- airtime that costs no server energy (normal jumps are free)
 	SuperFlightServerSlackSeconds = 1.0, -- extra airtime allowed after energy runs out
 	SuperFlightLockSeconds = 1.5, -- no flight after a server snap-down
+	-- Other flyers use the same controls (hold Jump to climb, Shared/Util/FlightRules picks the
+	-- numbers). Twin Tail and Rabbit Supers fly longer and faster than other Supers.
+	AerialSuperHeroes = { TwinTail = true, Rabbit = true } :: { [string]: boolean },
+	AerialSuperFlightEnergySeconds = 7,
+	AerialSuperFlightClimbSpeed = 30,
+	AerialSuperFlightAirSpeedMultiplier = 1.25, -- horizontal speed while flying
+	-- Killer passive flight (Cursed Plush): a Super-style meter.
+	FlyingKillers = { CursedPlush = true } :: { [string]: boolean },
+	KillerFlightEnergySeconds = 4,
+	KillerFlightClimbSpeed = 22,
+	-- Twin Tail [Q] Propeller Lift and Rabbit [E] Ear Glide: Super-style flight for the
+	-- ability's window (FlightUntil), gliding when Jump is not held.
+	AbilityFlightClimbSpeed = 22,
 }
 
 local PingTypes: { PingType } = { "Help", "KillerHere", "Altar", "OnMyWay", "Danger" }
@@ -1239,13 +1257,17 @@ local Passives = {
 	-- during [Q] Crimson Spin counts as a Killer hit, then Classic X bounces off.
 	ClassicXContact = {
 		StompWindowSeconds = 1.8, -- after a Spin Jump, until Classic X lands
-		StompRadius = 4.2, -- horizontal reach under Classic X
-		StompMinAbove = 1.6, -- Classic X's root must be this much above the survivor's root
-		StompMaxAbove = 9,
+		StompRadius = 6.5, -- horizontal reach under Classic X
+		StompMinAbove = 0.5, -- Classic X's root must be this much above the survivor's root
+		StompMaxAbove = 13,
 		StompBounceUp = 58,
 		StompBounceBack = 12,
-		SpinRadius = 4.6,
-		SpinMaxDY = 5,
+		SpinRadius = 7,
+		SpinMaxDY = 6.5,
+		-- Server positions lag both screens: Classic X is swept ahead by its ping (capped)
+		-- and the survivor is also tested where it was up to this long ago.
+		MaxLeadSeconds = 0.3,
+		MaxRewindSeconds = 0.45,
 		SpinBounceBack = 44,
 		SpinBounceUp = 22,
 	},
@@ -1268,7 +1290,7 @@ local Passives = {
 		PursuitMaxRange = 65,
 		TelegraphSeconds = 0.65,
 		FlightSeconds = 3.8,
-		FlightSpeed = 52,
+		FlightSpeed = 60,
 		HitRadius = 5.2,
 		FatigueSeconds = 1.4,
 		MinCooldownSeconds = 28,
@@ -1280,7 +1302,7 @@ local Passives = {
 		DisguiseTerrorMultiplier = 0.55,
 		BeastTerrorMultiplier = 1.35,
 		BeastSpeedMultiplier = 1.12,
-		BeastAttackRange = 13.5,
+		BeastAttackRange = 16,
 	},
 	HeavyPresence = {
 		StunResistance = 0.35,
@@ -1499,10 +1521,11 @@ local HeroAbilities: { [string]: HeroAbilityKit } = {
 			Id = "PropellerLift",
 			DisplayName = "Propeller Lift",
 			ShortLabel = "ROTOR",
-			Description = "Spin twin tails into a high-lift rotor to soar over cliffs and hover cleanly above chases.",
+			Description = "Spin twin tails into a rotor and fly for 3.5s: hold Jump to climb over cliffs and above chases.",
 			Sfx = "ABL_Levitate",
 			CooldownSeconds = 14,
 			DurationSeconds = 2.4,
+			FlightSeconds = 3.5,
 			LiftSpeed = 66,
 			SpeedMultiplier = 1.24,
 			Color = Color3.fromRGB(255, 184, 52),
@@ -1540,10 +1563,11 @@ local HeroAbilities: { [string]: HeroAbilityKit } = {
 			Id = "EarGlide",
 			DisplayName = "Ear Glide",
 			ShortLabel = "GLIDE",
-			Description = "Flap ears into a nimble 2.2s aerial glide and bestow a 3.6s Guardian Charm onto the nearest ally.",
+			Description = "Flap ears and fly for 3s (hold Jump to climb), bestowing a 3.6s Guardian Charm onto the nearest ally.",
 			Sfx = "ABL_EnergyShield",
 			CooldownSeconds = 18,
 			DurationSeconds = 3.6,
+			FlightSeconds = 3.0,
 			Range = 24,
 			LiftSpeed = 52,
 			SpeedMultiplier = 1.22,
@@ -1740,7 +1764,7 @@ local KillerAbilities: { [string]: KillerAbilityPair } = {
 			Id = "CrimsonLunge",
 			DisplayName = "Crimson Lunge",
 			ShortLabel = "LUNGE",
-			Description = "Silent weightless glide surge (134% speed, 4.5s stealth) ending in a lethal ambush.",
+			Description = "Silent weightless glide surge (134% speed, 4.5s stealth) ending in a lethal ambush. Passive: hold Jump to fly.",
 			CooldownSeconds = 16,
 			DurationSeconds = 4.5,
 			SpeedMultiplier = 1.34,

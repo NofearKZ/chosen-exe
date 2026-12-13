@@ -8,6 +8,7 @@
 	Downed --Killer hit--> Void Cocoon: stage 1 (35 s) -> stage 2 (35 s) -> Eliminated
 	Cocoon --any teammate holds 3 s--> Injured. A survivor cocooned again resumes at the
 	next stage; once past the last stage the next cocoon eliminates immediately.
+	1 vs 1: when the cocooned survivor is the last one in play, they are eliminated at once.
 	Escaped and Eliminated are final.
 
 	Public state is mirrored into Player attributes (health is visible in-game anyway):
@@ -196,9 +197,19 @@ function HealthSystem._enterCocoonStage(self: HealthSystem, record: SurvivorReco
 	)
 end
 
+-- 1 vs 1: the last survivor in play has nobody left to break them out of a cocoon.
+function HealthSystem._isLastInPlay(self: HealthSystem, record: SurvivorRecord): boolean
+	for player, other in self._records do
+		if other ~= record and self:IsInPlay(player) then
+			return false
+		end
+	end
+	return true
+end
+
 function HealthSystem._cocoon(self: HealthSystem, record: SurvivorRecord)
 	local nextStage = record.CocoonStage + 1
-	if nextStage > HealthConfig.CocoonStageCount then
+	if nextStage > HealthConfig.CocoonStageCount or self:_isLastInPlay(record) then
 		self:Eliminate(record.Player, "Cocoon")
 		return
 	end
@@ -282,9 +293,12 @@ end
 function HealthSystem._update(self: HealthSystem, dt: number)
 	local now = os.clock()
 
-	-- Cocoon timers.
+	-- Cocoon timers. A cocooned survivor left alone with the killer (everyone else
+	-- eliminated or escaped) is eliminated at once: no one can rescue them any more.
 	for _, record in self._records do
-		if record.State == "Cocooned" and now >= record.CocoonEndsAt then
+		if record.State == "Cocooned" and self:_isLastInPlay(record) then
+			self:Eliminate(record.Player, "Cocoon")
+		elseif record.State == "Cocooned" and now >= record.CocoonEndsAt then
 			if record.CocoonStage < HealthConfig.CocoonStageCount then
 				self:_enterCocoonStage(record, record.CocoonStage + 1)
 			else

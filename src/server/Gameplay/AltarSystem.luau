@@ -487,6 +487,12 @@ function AltarSystem.GetRestoredCount(self: AltarSystem): number
 	return self._restored
 end
 
+-- World position of an altar (where its completion beam goes), or nil for an unknown id.
+function AltarSystem.GetAltarPosition(self: AltarSystem, altarId: string): Vector3?
+	local altar = self._altars[altarId]
+	return if altar ~= nil then altar.Position else nil
+end
+
 function AltarSystem.GetAltarCount(self: AltarSystem): number
 	return #self._order
 end

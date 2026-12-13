@@ -28,6 +28,11 @@
 	               to fly. Flight runs on an energy meter (SuperFlightEnergySeconds) that
 	               drains while thrusting in the air and refills on the ground, and climbs
 	               to at most SuperFlightMaxAltitude above the surface below.
+	  Flight       The same hold-Space flight for every flyer Shared/Util/FlightRules allows:
+	               the Super (Twin Tail / Rabbit Supers: longer meter, faster), a flying
+	               killer (Cursed Plush passive) and a survivor inside a flight ability's
+	               window (Propeller Lift, Ear Glide). Non-Super flyers are refereed by the
+	               server's FlightReferee (FlightLockedUntil blocks flight after a snap-down).
 
 	The server re-checks every Super ability (range, cooldown, ground) and tracks the same
 	flight meter: its SuperFlightEnergy only lowers the local one, and
@@ -42,6 +47,7 @@ local UserInputService = game:GetService("UserInputService")
 
 local GameConfigs = require(ReplicatedStorage.Shared.Configs.GameConfigs)
 local SuperMoves = require(ReplicatedStorage.Shared.Util.SuperMoves)
+local FlightRules = require(ReplicatedStorage.Shared.Util.FlightRules)
 local Remotes = require(ReplicatedStorage.Shared.Remotes)
 
 type SuperAbility = GameConfigs.SuperAbility
@@ -119,6 +125,9 @@ local hoverHeld = false
 local touchHoverHeld = false
 local flightEnergy = MovementConfig.SuperFlightEnergySeconds -- predicted Super flight meter (seconds)
 local flightRefillAt = 0 -- os.clock(); ground refill starts at this time
+local flightProfile: FlightRules.Profile? = nil -- who may fly right now (FlightRules)
+local flightProfileKey = ""
+local airSpeedMultiplier = 1 -- horizontal speed factor while flying (Aerial Supers)
 local lastSpringAt = 0
 local lastBoostAt = 0
 local lastLoopAt = 0
@@ -612,6 +621,7 @@ local function updateSpeed(character: Model, humanoid: Humanoid, root: BasePart,
 	if player:GetAttribute("Underwater") == true then
 		targetSpeed *= MovementConfig.UnderwaterSpeedMultiplier
 	end
+	targetSpeed *= airSpeedMultiplier
 
 	-- Momentum: each run starts at a share of the target speed and builds up to it
 	-- (FPS-independent exponential easing). Standing still drops back to that share.
@@ -1557,27 +1567,44 @@ local function isSuperFlightInputHeld(): boolean
 		or UserInputService:IsKeyDown(Enum.KeyCode.ButtonA)
 end
 
+local function flightLockedOut(now: number): boolean
+	return numberAttribute(player, "SuperFlightLockedUntil", 0) > now or numberAttribute(player, "FlightLockedUntil", 0) > now
+end
+
 local function updateHover(humanoid: Humanoid, root: BasePart, dt: number)
 	local now = serverNow()
 	local levitating = numberAttribute(player, "LevitateUntil", 0) > now
-	local superForm = isSuper()
 	local homingActive = dashTarget ~= nil and dashVelocity ~= nil
 	local grounded = humanoid.FloorMaterial ~= Enum.Material.Air
+	local profile = if canAct() then FlightRules.ForPlayer(player, now) else nil
+	flightProfile = profile
 
-	-- Super flight energy: the server's SuperFlightEnergy can only lower the local value,
-	-- and SuperFlightLockedUntil (killer hit, server snap-down) blocks flight. Taking off
-	-- from the ground needs SuperFlightMinStartEnergy.
+	-- Flight energy (FlightRules profile). A new profile starts with a full meter; an ability
+	-- window's meter is its time left. The Super's server SuperFlightEnergy can only lower
+	-- the local value, and SuperFlightLockedUntil / FlightLockedUntil (killer hit, server
+	-- snap-down) block flight. Taking off from the ground needs SuperFlightMinStartEnergy.
 	local holdingFlight = false
-	if superForm then
-		local serverEnergy = numberAttribute(player, "SuperFlightEnergy", MovementConfig.SuperFlightEnergySeconds)
-		flightEnergy = math.min(flightEnergy, serverEnergy + FLIGHT_SERVER_ENERGY_SLACK)
-		local lockedOut = numberAttribute(player, "SuperFlightLockedUntil", 0) > now
-		local hasEnergy = flightEnergy > 0 and not (grounded and flightEnergy < MovementConfig.SuperFlightMinStartEnergy)
-		holdingFlight = isSuperFlightInputHeld() and canAct() and not homingActive and hasEnergy and not lockedOut
+	if profile ~= nil then
+		if profile.Key ~= flightProfileKey then
+			flightProfileKey = profile.Key
+			flightEnergy = profile.EnergySeconds
+			flightRefillAt = 0
+		end
+		if not profile.Refills then
+			flightEnergy = math.max(0, numberAttribute(player, "FlightUntil", 0) - now)
+		elseif profile.Kind == "Super" then
+			local serverEnergy = numberAttribute(player, "SuperFlightEnergy", profile.EnergySeconds)
+			flightEnergy = math.min(flightEnergy, serverEnergy + FLIGHT_SERVER_ENERGY_SLACK)
+		end
+		local minStart = if profile.Refills then MovementConfig.SuperFlightMinStartEnergy else 0
+		local hasEnergy = flightEnergy > 0 and not (grounded and flightEnergy < minStart)
+		holdingFlight = isSuperFlightInputHeld() and not homingActive and hasEnergy and not flightLockedOut(now)
 	else
+		flightProfileKey = ""
 		flightEnergy = MovementConfig.SuperFlightEnergySeconds
 		flightRefillAt = 0
 	end
+	airSpeedMultiplier = if holdingFlight and not grounded and profile ~= nil then profile.AirSpeedMultiplier else 1
 	local thrusting = false -- flight lift applied in the air this frame (drains energy)
 	local wantForce = homingActive or holdingFlight or (levitating and not grounded)
 
@@ -1615,7 +1642,7 @@ local function updateHover(humanoid: Humanoid, root: BasePart, dt: number)
 					humanoid:ChangeState(Enum.HumanoidStateType.Freefall)
 					root.AssemblyLinearVelocity = Vector3.new(vel.X, math.max(vel.Y, 18), vel.Z)
 				else
-					local maxAlt = MovementConfig.SuperFlightMaxAltitude
+					local maxAlt = if profile ~= nil then profile.MaxAltitude else MovementConfig.SuperFlightMaxAltitude
 					-- No ground in reach counts as being at the cap: hold height, never climb.
 					local altitude = flightAltitude(root, maxAlt + FLIGHT_GROUND_PROBE_EXTRA) or maxAlt
 					local gap = maxAlt - altitude
@@ -1628,7 +1655,7 @@ local function updateHover(humanoid: Humanoid, root: BasePart, dt: number)
 						force.Force = Vector3.new(0, root.AssemblyMass * workspace.Gravity, 0)
 						force.Enabled = true
 						thrusting = true
-						local climbSpeed = MovementConfig.SuperFlightClimbSpeed
+						local climbSpeed = if profile ~= nil then profile.ClimbSpeed else MovementConfig.SuperFlightClimbSpeed
 						local targetVY = if gap > 0
 							then climbSpeed * math.clamp(gap / 8, 0.25, 1)
 							else climbSpeed * gap / 8
@@ -1651,8 +1678,8 @@ local function updateHover(humanoid: Humanoid, root: BasePart, dt: number)
 	end
 
 	-- Energy drains only while lift is applied in the air. It refills on the ground once
-	-- the Super has stood there for SuperFlightRefillDelaySeconds.
-	if superForm then
+	-- the flyer has stood there for SuperFlightRefillDelaySeconds.
+	if profile ~= nil and profile.Refills then
 		local clock = os.clock()
 		if not grounded then
 			flightRefillAt = clock + MovementConfig.SuperFlightRefillDelaySeconds
@@ -1660,10 +1687,7 @@ local function updateHover(humanoid: Humanoid, root: BasePart, dt: number)
 				flightEnergy = math.max(0, flightEnergy - dt)
 			end
 		elseif clock >= flightRefillAt then
-			flightEnergy = math.min(
-				MovementConfig.SuperFlightEnergySeconds,
-				flightEnergy + MovementConfig.SuperFlightRefillPerSecond * dt
-			)
+			flightEnergy = math.min(profile.EnergySeconds, flightEnergy + MovementConfig.SuperFlightRefillPerSecond * dt)
 		end
 	end
 end
@@ -1843,10 +1867,18 @@ end
 
 -- True while the Super holds flight in the air with energy left and flight not locked.
 function MovementController.IsHovering(): boolean
-	if not isSuper() or not isSuperFlightInputHeld() or flightEnergy <= 0 then
+	if not isSuper() then
 		return false
 	end
-	if numberAttribute(player, "SuperFlightLockedUntil", 0) > serverNow() then
+	return MovementController.IsFlying()
+end
+
+-- True while any flyer (FlightRules) holds flight in the air with energy left.
+function MovementController.IsFlying(): boolean
+	if flightProfile == nil or not isSuperFlightInputHeld() or flightEnergy <= 0 then
+		return false
+	end
+	if flightLockedOut(serverNow()) then
 		return false
 	end
 	local _, humanoid = getCharacterParts()
@@ -1855,7 +1887,18 @@ end
 
 -- Predicted Super flight energy and the full meter, both in seconds of thrust.
 function MovementController.GetSuperFlightEnergy(): (number, number)
-	return flightEnergy, MovementConfig.SuperFlightEnergySeconds
+	local profile = flightProfile
+	return flightEnergy, if profile ~= nil then profile.EnergySeconds else MovementConfig.SuperFlightEnergySeconds
+end
+
+-- The current flight profile kind ("Super", "Killer", "Ability") or nil, with the predicted
+-- meter and its full size in seconds.
+function MovementController.GetFlightState(): (string?, number, number)
+	local profile = flightProfile
+	if profile == nil then
+		return nil, 0, 1
+	end
+	return profile.Kind, flightEnergy, math.max(profile.EnergySeconds, 0.1)
 end
 
 function MovementController.SetTouchSprint(held: boolean)

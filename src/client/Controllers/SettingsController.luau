@@ -93,6 +93,10 @@ function SettingsController.Toggle()
 	end
 end
 
+function SettingsController.IsOpen(): boolean
+	return modal ~= nil and modal.Visible
+end
+
 function SettingsController.Close()
 	if modal ~= nil then
 		modal.Visible = false

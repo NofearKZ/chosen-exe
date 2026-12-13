@@ -9,6 +9,7 @@
 	            skill check), Secondary = VAULT, Sprint = SPRINT (hold), Extra = BOOST / SPIN JUMP
 	  Super     Action = STRIKE, Sprint = FLY (hold)
 	  Killer    Action = ATTACK, Secondary = KICK (near a charged altar), Extra = SPIN JUMP
+	  Lobby     Sprint = SPRINT only (hidden while a lobby menu or Settings is open)
 	Hero / Killer / Super skills are the HUD ability icons themselves (HUDController makes them
 	tappable on touch), so there is no second set of "SKILL Q/E/F" buttons.
 ]]
@@ -21,6 +22,8 @@ local TouchLayout = require(script.Parent.Parent.Util.TouchLayout)
 local MovementController = require(script.Parent.MovementController)
 local InteractionController = require(script.Parent.InteractionController)
 local AltarQTEClient = require(script.Parent.AltarQTEClient)
+local LobbyController = require(script.Parent.LobbyController)
+local SettingsController = require(script.Parent.SettingsController)
 
 local player = Players.LocalPlayer
 local Colors = UI.Colors
@@ -113,7 +116,10 @@ local function shouldShowTouch(): boolean
 		return false
 	end
 	if player:GetAttribute("InMatch") ~= true then
-		return false
+		-- Lobby: only SPRINT, while the lobby OSD is up and no menu covers the screen.
+		return player:GetAttribute("LobbyOSD") == true
+			and LobbyController.GetActiveChannel() == nil
+			and not SettingsController.IsOpen()
 	end
 	local state = player:GetAttribute("HealthState")
 	return state ~= "Eliminated" and state ~= "Escaped"
@@ -220,15 +226,17 @@ function TouchControlsController.Start()
 		end
 		wasShown = true
 
-		local isKiller = player:GetAttribute("MatchRole") == "Killer"
-		local isSuper = player:GetAttribute("IsSuper") == true
+		local inLobby = player:GetAttribute("InMatch") ~= true
+		local isKiller = not inLobby and player:GetAttribute("MatchRole") == "Killer"
+		local isSuper = not inLobby and player:GetAttribute("IsSuper") == true
 		local survivor = not isKiller and not isSuper
+		local matchSurvivor = survivor and not inLobby
 
 		-- Survivor
 		local targetKind = InteractionController.GetTargetKind()
 		local charging = InteractionController.IsTouchInteracting()
 		local qte = AltarQTEClient.IsActive()
-		local showInteract = survivor and (qte or charging or targetKind == "Altar" or targetKind == "Cocoon")
+		local showInteract = matchSurvivor and (qte or charging or targetKind == "Altar" or targetKind == "Cocoon")
 		place(interactBtn, showInteract)
 		if showInteract then
 			if qte then
@@ -242,10 +250,20 @@ function TouchControlsController.Start()
 				interactBtn.Stroke.Color = Colors.Emerald
 			end
 		end
-		place(vaultBtn, survivor)
-		place(sprintBtn, survivor)
+		-- A flight window (Propeller Lift / Ear Glide) swaps SPRINT for FLY in the same slot;
+		-- a flying killer (Cursed Plush) gets FLY there too.
+		local flightKind = MovementController.GetFlightState()
+		local abilityFlight = survivor and flightKind == "Ability"
+		local showFly = (not isKiller and isSuper) or abilityFlight or (isKiller and flightKind == "Killer")
+		place(vaultBtn, matchSurvivor)
+		local showSprint = survivor and not abilityFlight
+		if not showSprint and sprintBtn.Pressed then
+			setPressed(sprintBtn, false)
+			MovementController.SetTouchSprint(false)
+		end
+		place(sprintBtn, showSprint)
 		local heroId = player:GetAttribute("HeroId")
-		local hasPassive = survivor and (heroId == "ModernSpeedster" or heroId == "Speedster")
+		local hasPassive = matchSurvivor and (heroId == "ModernSpeedster" or heroId == "Speedster")
 		place(passiveBtn, hasPassive)
 		if hasPassive then
 			passiveBtn.Button.Text = if heroId == "ModernSpeedster" then "BOOST" else "SPIN\nJUMP"
@@ -253,7 +271,11 @@ function TouchControlsController.Start()
 
 		-- Super
 		place(strikeBtn, not isKiller and isSuper)
-		place(flyBtn, not isKiller and isSuper)
+		if not showFly and flyBtn.Pressed then
+			setPressed(flyBtn, false)
+			MovementController.SetTouchHover(false)
+		end
+		place(flyBtn, showFly)
 
 		-- Killer
 		place(attackBtn, isKiller)

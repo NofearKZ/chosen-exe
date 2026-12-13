@@ -25,6 +25,7 @@ local TweenService = game:GetService("TweenService")
 local Remotes = require(ReplicatedStorage.Shared.Remotes)
 local SettingsController = require(script.Parent.SettingsController)
 local Sfx = require(script.Parent.Parent.Util.Sfx)
+local AnimeVFX = require(script.Parent.Parent.Util.AnimeVFX)
 
 local SuperMoveVFX = {}
 
@@ -154,7 +155,20 @@ local function onStrike(position: Vector3, data: { [string]: any }?)
 	local to: Vector3 = data.To
 	local color = colorOf(data, Color3.fromRGB(70, 200, 255))
 	local visual = if type(data.Visual) == "string" then data.Visual else "Streak"
-	if visual == "SpinBall" then
+	if visual == "SpinBall" and AnimeVFX.Has("SpinVortex") then
+		-- the spin-ball hopping along an arc to the target, then a spin burst on it
+		local hops = if lowVFX() then 2 else 4
+		local lift = math.max(4, (to - from).Magnitude * 0.25)
+		for i = 1, hops do
+			local t = i / hops
+			local pos = from:Lerp(to, t) + Vector3.new(0, math.sin(t * math.pi) * lift, 0)
+			task.delay(t * 0.12, function()
+				AnimeVFX.Play("SpinVortex", CFrame.lookAt(pos, to), { Color = color, Scale = 0.8, Skip = { "Crackle" } })
+			end)
+		end
+		AnimeVFX.Play("SpinBurst", position + Vector3.new(0, 1.5, 0), { Color = color })
+		Sfx.playAt("ABL_SpinJump", getFolder(), 0.9, 1.1)
+	elseif visual == "SpinBall" then
 		arc(from, to, color, 0.45)
 		Sfx.playAt("ABL_SpinJump", getFolder(), 0.9, 1.1)
 	elseif visual == "Crimson" then
@@ -168,9 +182,11 @@ local function onStrike(position: Vector3, data: { [string]: any }?)
 			streak(from + side, to + side, Color3.new(1, 1, 1), 0.25, 0.3)
 		end
 	end
-	sphere(position + Vector3.new(0, 1.5, 0), color, 2, 9, 0.28, 0.2)
-	if not lowVFX() then
-		ring(position + Vector3.new(0, 1.5, 0), Color3.new(1, 1, 1), 1, 6, 0.22, 0.2)
+	if visual ~= "SpinBall" then
+		sphere(position + Vector3.new(0, 1.5, 0), color, 2, 9, 0.28, 0.2)
+		if not lowVFX() then
+			ring(position + Vector3.new(0, 1.5, 0), Color3.new(1, 1, 1), 1, 6, 0.22, 0.2)
+		end
 	end
 	-- 3D hit sound at the target
 	local anchor = part(Enum.PartType.Ball, Vector3.one * 0.1, CFrame.new(position), color, 1)
@@ -178,62 +194,96 @@ local function onStrike(position: Vector3, data: { [string]: any }?)
 	Sfx.playAt("ABL_CrimsonPursuitImpact", anchor, 0.55, 1.25 + numberOf(data, "Index", 1) * 0.05)
 end
 
+-- Project 50 [C] Overload: a churning chaos orb on the Super while it charges (AnimeVFX
+-- "ChaosOrb"), a blast of shock rings, lightning, fire and sparks on release ("ChaosRelease";
+-- both from Creator Store pack 138274836177012), then a crackling field: a ground ring the
+-- Killer can read plus lightning strikes at random spots inside it.
 local function onOverload(position: Vector3, data: { [string]: any }?)
 	local color = colorOf(data, Color3.fromRGB(255, 70, 70))
 	local radius = math.clamp(numberOf(data, "Radius", 18), 4, 40)
 	local charge = math.clamp(numberOf(data, "ChargeSeconds", 0.8), 0.1, 3)
 	local field = math.clamp(numberOf(data, "FieldSeconds", 4), 0.5, 10)
 	local root = if data ~= nil then rootOf(data.UserId) else nil
-	-- charge: an orb that swells on the Super
-	local orb = part(Enum.PartType.Ball, Vector3.one * 2, CFrame.new(position), color, 0.15)
-	local chargeTween = TweenService:Create(orb, TweenInfo.new(charge, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
-		Size = Vector3.one * 7,
-		Transparency = 0.05,
-	})
-	chargeTween:Play()
+	local stopOrb: (() -> ())? = nil
 	if root ~= nil then
 		Sfx.playAt("ABL_Overclock", root, 1, 0.9)
+		stopOrb = AnimeVFX.Attach("ChaosOrb", root, { Color = color, Scale = 0.9 })
+	else
+		AnimeVFX.Play("ChaosOrb", position, { Color = color, Scale = 0.9 })
 	end
 	task.delay(charge, function()
+		if stopOrb ~= nil then
+			stopOrb()
+		end
 		local center = if root ~= nil and root.Parent ~= nil then root.Position else position
-		orb:Destroy()
-		-- release burst
-		sphere(center, Color3.new(1, 1, 1), 4, radius * 2.2, 0.35, 0.05)
-		sphere(center, color, 4, radius * 2, 0.55, 0.2)
-		ring(center - Vector3.new(0, 2.4, 0), color, 2, radius, 0.5, 0.6)
-		-- the field: a dome and a ground ring that follow the Super
-		local dome = part(Enum.PartType.Ball, Vector3.one * radius * 2, CFrame.new(center), color, 0.86, Enum.Material.ForceField)
-		local edge = part(Enum.PartType.Cylinder, Vector3.new(0.3, radius * 2, radius * 2), CFrame.new(center - Vector3.new(0, 2.6, 0)) * CFrame.Angles(0, 0, math.rad(90)), color, 0.35)
+		-- release burst (the ring templates are ~20 studs across at scale 1)
+		AnimeVFX.Play("ChaosRelease", center, { Color = color, Scale = math.clamp(radius / 15, 0.7, 2.2) })
+		-- the field: a ground ring that follows the Super, lightning striking inside it
+		-- (an outline of short neon segments: a cylinder would read as a filled red disc)
+		local edge = Instance.new("Model")
+		edge.Name = "OverloadEdge"
+		local segments = if lowVFX() then 16 else 28
+		local segLength = 2 * math.pi * radius / segments * 0.72
+		local segParts: { BasePart } = {}
+		for i = 1, segments do
+			local a = (i / segments) * math.pi * 2
+			local seg = part(Enum.PartType.Block, Vector3.new(0.35, 0.18, segLength),
+				CFrame.new(math.cos(a) * radius, 0, math.sin(a) * radius) * CFrame.Angles(0, -a, 0), color, 0.25)
+			seg.Parent = edge
+			table.insert(segParts, seg)
+		end
+		edge.WorldPivot = CFrame.identity
+		edge.Parent = getFolder()
+		edge:PivotTo(CFrame.new(center - Vector3.new(0, 2.6, 0)))
 		local endsAt = os.clock() + field
+		local strikeEvery = if lowVFX() then 0.8 else 0.32
+		local nextStrike = os.clock() + 0.15
 		local conn: RBXScriptConnection? = nil
 		conn = RunService.RenderStepped:Connect(function()
 			local now = os.clock()
-			if now >= endsAt or dome.Parent == nil then
+			if now >= endsAt or edge.Parent == nil then
 				if conn ~= nil then
 					conn:Disconnect()
 					conn = nil
 				end
-				fade(dome, 0.4, { Transparency = 1 })
-				fade(edge, 0.4, { Transparency = 1 })
+				for _, seg in segParts do
+					fade(seg, 0.4, { Transparency = 1 })
+				end
+				Debris:AddItem(edge, 0.6)
 				return
 			end
 			local c = if root ~= nil and root.Parent ~= nil then root.Position else center
-			local pulse = 1 + math.sin(now * 14) * 0.03
-			dome.Size = Vector3.one * radius * 2 * pulse
-			dome.CFrame = CFrame.new(c) * CFrame.Angles(0, now * 2, 0)
-			edge.CFrame = CFrame.new(c - Vector3.new(0, 2.6, 0)) * CFrame.Angles(0, 0, math.rad(90))
+			edge:PivotTo(CFrame.new(c - Vector3.new(0, 2.6, 0)) * CFrame.Angles(0, now * 1.6, 0))
+			local glow = 0.25 + math.sin(now * 14) * 0.12
+			for _, seg in segParts do
+				seg.Transparency = glow
+			end
+			if now >= nextStrike then
+				nextStrike = now + strikeEvery
+				local angle = math.random() * math.pi * 2
+				local dist = math.sqrt(math.random()) * radius * 0.9
+				local spot = c + Vector3.new(math.cos(angle) * dist, -0.5, math.sin(angle) * dist)
+				AnimeVFX.Play("ChaosRelease", spot, {
+					Color = color,
+					Scale = 0.45,
+					Amount = 0.6,
+					Skip = { "Ring1", "Ring2", "Ring3", "Fire1", "Fire2", "Fire3", "Smoke" },
+				})
+			end
 		end)
 	end)
 end
 
+-- The field hurting the Killer: a small chaos blast on them.
 local function onOverloadTick(position: Vector3, data: { [string]: any }?)
 	local color = colorOf(data, Color3.fromRGB(255, 70, 70))
-	sphere(position + Vector3.new(0, 1, 0), color, 1.5, 6, 0.3, 0.25)
-	if not lowVFX() then
-		for _ = 1, 3 do
-			local offset = Vector3.new(math.random(-30, 30) / 10, math.random(0, 40) / 10, math.random(-30, 30) / 10)
-			streak(position + offset, position + offset * 0.2 + Vector3.new(0, 1, 0), color, 0.18, 0.2)
-		end
+	if not AnimeVFX.Play("ChaosRelease", position + Vector3.new(0, 1, 0), {
+		Color = color,
+		Scale = 0.4,
+		Amount = 0.5,
+		Skip = { "Ring3", "Smoke" },
+	}) then
+		sphere(position + Vector3.new(0, 1, 0), color, 1.5, 6, 0.3, 0.25)
 	end
 end
 

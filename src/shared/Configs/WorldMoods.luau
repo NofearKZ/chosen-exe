@@ -16,6 +16,13 @@
 
 	Brightness and the Grade* values are the baseline only: AudioVFXController writes them,
 	adding lightning and the Terror Radius dread on top.
+
+	Fog is layered: the Atmosphere (distance fog, kept low so it pools in the valleys), a
+	ground mist that follows the camera (big soft sprites a few studs over the terrain,
+	MistOpacity / MistColor) and the hand-placed ValleyMist volumes in the arena. A faint
+	depth of field softens the far distance and the moon/corona casts light shafts.
+	WorldMoods.Render holds the renderer settings shared by every scene (realistic lighting
+	style, soft moon shadows, full environment reflections).
 ]]
 
 export type Mood = {
@@ -41,6 +48,10 @@ export type Mood = {
 	MoteColor: Color3, -- drifting motes around the camera: dust at night, ash when tense
 	Exposure: number, -- Lighting.ExposureCompensation (keeps the night readable on phones)
 	ColorShiftTop: Color3, -- Lighting.ColorShift_Top: the colour of the key light (moon / sun)
+	MistOpacity: number, -- ground mist around the camera, 0 (none) .. 1 (thick)
+	MistColor: Color3,
+	DofFarIntensity: number, -- depth of field blur on the far distance (0 = off)
+	SunRaysIntensity: number, -- light shafts from the moon / eclipse corona
 }
 
 local WorldMoods = {}
@@ -51,6 +62,20 @@ WorldMoods.Names = {
 	Atmosphere = "MoodAtmosphere",
 	Grade = "MoodGrade",
 	Bloom = "MoodBloom",
+	Dof = "MoodDepthOfField",
+	SunRays = "MoodSunRays",
+	Mist = "MoodGroundMist",
+}
+
+-- Renderer settings for every scene (Lighting.Technology is deprecated: LightingStyle and
+-- PrioritizeLightingQuality replace it).
+WorldMoods.Render = {
+	LightingStyle = Enum.LightingStyle.Realistic,
+	PrioritizeLightingQuality = true,
+	ShadowSoftness = 0.32, -- moonlight: soft-edged shadows
+	EnvironmentDiffuseScale = 1,
+	EnvironmentSpecularScale = 1,
+	AmbientOcclusionIntensity = 1,
 }
 
 WorldMoods.CorruptionAttribute = "WorldCorruption"
@@ -63,18 +88,18 @@ WorldMoods.StormFromCorruption = 0.5
 
 WorldMoods.Night = {
 	ClockTime = 9.2, -- the "sun" is the moon (see NightSky): high in the east, long soft shadows
-	Brightness = 1.1,
-	Ambient = Color3.fromRGB(56, 60, 74),
-	OutdoorAmbient = Color3.fromRGB(84, 92, 116),
+	Brightness = 1.9,
+	Ambient = Color3.fromRGB(58, 62, 78),
+	OutdoorAmbient = Color3.fromRGB(94, 104, 132),
 	GradeSaturation = -0.06,
 	GradeContrast = 0.14,
 	GradeTint = Color3.fromRGB(232, 238, 255),
-	AtmosphereDensity = 0.3,
-	AtmosphereOffset = 0.22,
-	AtmosphereHaze = 0.6,
+	AtmosphereDensity = 0.42, -- moonlit fog: far ruins and hills fade to blue-grey
+	AtmosphereOffset = 0.05,
+	AtmosphereHaze = 2.2,
 	AtmosphereGlare = 0,
-	AtmosphereColor = Color3.fromRGB(30, 36, 56),
-	AtmosphereDecay = Color3.fromRGB(16, 18, 34),
+	AtmosphereColor = Color3.fromRGB(88, 100, 132),
+	AtmosphereDecay = Color3.fromRGB(46, 54, 84),
 	BloomIntensity = 0.55,
 	BloomThreshold = 1.3,
 	BloomSize = 22,
@@ -82,26 +107,30 @@ WorldMoods.Night = {
 	CloudDensity = 0.3,
 	CloudColor = Color3.fromRGB(40, 46, 64),
 	MoteColor = Color3.fromRGB(176, 196, 255),
-	Exposure = 0.15,
+	Exposure = 0.35,
 	ColorShiftTop = Color3.fromRGB(150, 172, 230),
+	MistOpacity = 0.85,
+	MistColor = Color3.fromRGB(150, 165, 200),
+	DofFarIntensity = 0.12,
+	SunRaysIntensity = 0.035,
 } :: Mood
 
 -- Same night, later in the match: denser haze, harsher contrast, a red cast in the
 -- moonlight and the mist. Still readable: the ambients stay close to Night.
 WorldMoods.NightTense = {
 	ClockTime = 9.2,
-	Brightness = 1.0,
-	Ambient = Color3.fromRGB(62, 52, 62),
-	OutdoorAmbient = Color3.fromRGB(92, 78, 94),
+	Brightness = 1.7,
+	Ambient = Color3.fromRGB(64, 54, 64),
+	OutdoorAmbient = Color3.fromRGB(102, 86, 104),
 	GradeSaturation = -0.08,
 	GradeContrast = 0.2,
 	GradeTint = Color3.fromRGB(255, 222, 228),
-	AtmosphereDensity = 0.38,
-	AtmosphereOffset = 0.16,
-	AtmosphereHaze = 1.4,
+	AtmosphereDensity = 0.46,
+	AtmosphereOffset = 0.05,
+	AtmosphereHaze = 2.4,
 	AtmosphereGlare = 0,
-	AtmosphereColor = Color3.fromRGB(62, 28, 38),
-	AtmosphereDecay = Color3.fromRGB(30, 10, 18),
+	AtmosphereColor = Color3.fromRGB(96, 54, 66),
+	AtmosphereDecay = Color3.fromRGB(52, 24, 34),
 	BloomIntensity = 0.65,
 	BloomThreshold = 1.2,
 	BloomSize = 24,
@@ -109,8 +138,12 @@ WorldMoods.NightTense = {
 	CloudDensity = 0.45,
 	CloudColor = Color3.fromRGB(70, 34, 44),
 	MoteColor = Color3.fromRGB(232, 128, 138),
-	Exposure = 0.1,
+	Exposure = 0.3,
 	ColorShiftTop = Color3.fromRGB(196, 150, 170),
+	MistOpacity = 1,
+	MistColor = Color3.fromRGB(170, 118, 132),
+	DofFarIntensity = 0.16,
+	SunRaysIntensity = 0.03,
 } :: Mood
 
 -- The night sky of the arena: a painted night skybox (gradient, low cloud bands, stars,
@@ -156,6 +189,10 @@ WorldMoods.MenuRoom = {
 	MoteColor = Color3.fromRGB(190, 200, 230),
 	Exposure = 0,
 	ColorShiftTop = Color3.fromRGB(178, 186, 198),
+	MistOpacity = 0,
+	MistColor = Color3.fromRGB(120, 124, 150),
+	DofFarIntensity = 0,
+	SunRaysIntensity = 0,
 } :: Mood
 
 -- Lobby "Red Eclipse": a dark island under a blacked-out sun with a red corona.
@@ -170,10 +207,10 @@ WorldMoods.Eclipse = {
 	GradeSaturation = -0.12,
 	GradeContrast = 0.18,
 	GradeTint = Color3.fromRGB(246, 236, 238),
-	AtmosphereDensity = 0.28,
-	AtmosphereOffset = 0.12,
-	AtmosphereHaze = 0.9,
-	AtmosphereGlare = 0.25,
+	AtmosphereDensity = 0.34,
+	AtmosphereOffset = 0.08,
+	AtmosphereHaze = 1.5,
+	AtmosphereGlare = 0.3,
 	AtmosphereColor = Color3.fromRGB(72, 40, 48),
 	AtmosphereDecay = Color3.fromRGB(34, 16, 24),
 	BloomIntensity = 0.6,
@@ -185,6 +222,10 @@ WorldMoods.Eclipse = {
 	MoteColor = Color3.fromRGB(200, 90, 84),
 	Exposure = 0.1,
 	ColorShiftTop = Color3.fromRGB(255, 168, 150),
+	MistOpacity = 0.6,
+	MistColor = Color3.fromRGB(170, 112, 116),
+	DofFarIntensity = 0.1,
+	SunRaysIntensity = 0.09, -- shafts from the red corona
 } :: Mood
 
 WorldMoods.SceneAttribute = "LobbyMood"
@@ -196,6 +237,8 @@ WorldMoods.BloodFog = {
 	AtmosphereHaze = 4.0,
 	AtmosphereColor = Color3.fromRGB(176, 56, 70),
 	AtmosphereDecay = Color3.fromRGB(108, 38, 52),
+	MistOpacity = 1,
+	MistColor = Color3.fromRGB(190, 62, 76),
 }
 
 -- Blend two moods field by field (numbers lerp, colours lerp).

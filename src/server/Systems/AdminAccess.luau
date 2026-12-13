@@ -3,6 +3,9 @@
 	AdminAccess (server)
 	Who may use the Arena admin panel.
 
+	GameConfigs.Admin.EnabledOnLiveServers = false switches it off on live servers for
+	everyone (the public release); Studio playtests keep it.
+
 	Admins: every player in a Studio playtest, the experience owner (user-owned game),
 	group members of rank >= GameConfigs.Admin.MinGroupRank (group-owned game) and
 	the UserIds listed in GameConfigs.Admin.UserIds.
@@ -28,6 +31,9 @@ local started = false
 local function compute(player: Player): boolean
 	if RunService:IsStudio() then
 		return true
+	end
+	if not GameConfigs.Admin.EnabledOnLiveServers then
+		return false -- public release: no admin panel or admin actions on live servers
 	end
 	if table.find(GameConfigs.Admin.UserIds, player.UserId) ~= nil then
 		return true

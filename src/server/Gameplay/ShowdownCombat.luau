@@ -43,6 +43,7 @@ local Signal = require(ReplicatedStorage.Shared.Util.Signal)
 local HealthSystem = require(script.Parent.HealthSystem)
 local StyleApplier = require(script.Parent.StyleApplier)
 local SuperMoves = require(ReplicatedStorage.Shared.Util.SuperMoves)
+local FlightRules = require(ReplicatedStorage.Shared.Util.FlightRules)
 
 type SuperAbility = GameConfigs.SuperAbility
 type SuperMoveConfig = GameConfigs.SuperMoveConfig
@@ -145,6 +146,7 @@ type ShowdownFields = {
 	-- and _refereeLogAt use os.clock().
 	_superEndsAt: number, -- end of the Super form; 0 = form clock not running
 	_flightEnergy: number, -- seconds of flight left
+	_flightProfileKey: string, -- FlightRules profile the meter belongs to (Aerial Supers fly longer)
 	_publishedEnergy: number, -- last SuperFlightEnergy attribute value (-1 = none)
 	_airborneFor: number,
 	_groundedFor: number,
@@ -251,6 +253,7 @@ function ShowdownCombat.new(context: ShowdownContext): ShowdownCombat
 		_finished = false,
 		_superEndsAt = 0,
 		_flightEnergy = MovementConfig.SuperFlightEnergySeconds,
+		_flightProfileKey = "",
 		_publishedEnergy = -1,
 		_airborneFor = 0,
 		_groundedFor = 0,
@@ -494,11 +497,37 @@ end
 -- KillerHitDamage HP, then the Super is grounded (energy 0, flight lock) and slowed.
 function ShowdownCombat.OnKillerHitSuper(self: ShowdownCombat)
 	local now = os.clock()
-	if not self._superActive or now < self._invulnerableUntil then
+	local target = self._super
+	local targetRoot = if target ~= nil then getRoot(target) else nil
+	if not self._superActive then
+		return
+	end
+	if now < self._invulnerableUntil then
+		-- Still in its i-frames: show that the swing connected but did nothing.
+		if targetRoot ~= nil and target ~= nil then
+			self:_broadcast("SuperHitBlocked", targetRoot.Position, { VictimUserId = target.UserId })
+		end
 		return
 	end
 	self._invulnerableUntil = now + SuperConfig.HitInvulnerableSeconds
 	self:_changeRings(-SuperConfig.KillerHitDamage)
+
+	-- Everyone sees the Super take the hit (impact, damage number, flash); the Killer also
+	-- gets the normal hit feedback (splash, laugh) and the Super's camera kicks.
+	if targetRoot ~= nil and target ~= nil then
+		local killer = self._context.Killer
+		self:_broadcast("SuperDamaged", targetRoot.Position, {
+			VictimUserId = target.UserId,
+			Damage = SuperConfig.KillerHitDamage,
+			HP = self._rings,
+			MaxHP = SuperConfig.MaxHP,
+		})
+		self:_broadcast("SurvivorHit", targetRoot.Position, {
+			VictimUserId = target.UserId,
+			KillerUserId = if killer ~= nil then killer.UserId else 0,
+			KillerId = self._context.KillerId,
+		})
+	end
 
 	local super = self._super
 	if not self._superActive or self._finished or super == nil or super.Parent == nil then
@@ -1356,6 +1385,7 @@ end
 -- Clears the flight and speed referee state (new form, or after the reveal).
 function ShowdownCombat._resetReferee(self: ShowdownCombat)
 	self._flightEnergy = MovementConfig.SuperFlightEnergySeconds
+	self._flightProfileKey = ""
 	self._publishedEnergy = -1
 	self._airborneFor = 0
 	self._groundedFor = 0
@@ -1403,9 +1433,20 @@ function ShowdownCombat._refereeSuper(self: ShowdownCombat, dt: number)
 		return
 	end
 
+	-- Flight numbers for this Super (FlightRules: Twin Tail / Rabbit fly longer and faster).
+	local profile = FlightRules.ForPlayer(super, serverNow())
+	local maxEnergy = if profile ~= nil then profile.EnergySeconds else MovementConfig.SuperFlightEnergySeconds
+	local climbSpeed = if profile ~= nil then profile.ClimbSpeed else MovementConfig.SuperFlightClimbSpeed
+	local airSpeedMultiplier = if profile ~= nil then profile.AirSpeedMultiplier else 1
+	local profileKey = if profile ~= nil then profile.Key else "Super"
+	if profileKey ~= self._flightProfileKey then
+		self._flightProfileKey = profileKey
+		self._flightEnergy = maxEnergy
+	end
+
 	-- 3. Ground probe. Altitude is the root's height above the surface below (the same
 	-- measure as SuperFlightMaxAltitude and the client's flight cap).
-	local altitudeCap = MovementConfig.SuperFlightMaxAltitude
+	local altitudeCap = if profile ~= nil then profile.MaxAltitude else MovementConfig.SuperFlightMaxAltitude
 	local capTolerance = MovementConfig.SuperFlightAltitudeTolerance
 	local standHeight = standingHeight(humanoid, root)
 	local altitude, ground = self:_probeGround(root, altitudeCap + capTolerance + GROUND_PROBE_EXTRA_STUDS)
@@ -1422,10 +1463,7 @@ function ShowdownCombat._refereeSuper(self: ShowdownCombat, dt: number)
 		self._airborneFor = 0
 		self._groundedFor += dt
 		if self._groundedFor >= MovementConfig.SuperFlightRefillDelaySeconds then
-			self._flightEnergy = math.min(
-				MovementConfig.SuperFlightEnergySeconds,
-				self._flightEnergy + MovementConfig.SuperFlightRefillPerSecond * dt
-			)
+			self._flightEnergy = math.min(maxEnergy, self._flightEnergy + MovementConfig.SuperFlightRefillPerSecond * dt)
 		end
 	end
 	self:_publishFlightEnergy()
@@ -1433,7 +1471,7 @@ function ShowdownCombat._refereeSuper(self: ShowdownCombat, dt: number)
 	-- 5. Enforcement. A rise much faster than flight can climb is a launch (spring): its
 	-- arc is exempt from the altitude cap and the speed check.
 	local riseSpeed = root.AssemblyLinearVelocity.Y
-	if riseSpeed > MovementConfig.SuperFlightClimbSpeed * LAUNCH_CLIMB_FACTOR then
+	if riseSpeed > climbSpeed * LAUNCH_CLIMB_FACTOR then
 		local arcSeconds = 2 * riseSpeed / math.max(workspace.Gravity, 1)
 		self._exemptUntil = math.max(self._exemptUntil, clock + arcSeconds + SuperConfig.SpeedCheckExemptSeconds)
 	end
@@ -1447,7 +1485,7 @@ function ShowdownCombat._refereeSuper(self: ShowdownCombat, dt: number)
 		end
 		-- Out of energy and still in the air long after the client would have landed.
 		-- Not exempt: no legal move keeps the Super up this long.
-		local airtimeLimit = MovementConfig.SuperFlightEnergySeconds
+		local airtimeLimit = maxEnergy
 			+ MovementConfig.SuperFlightServerGraceSeconds
 			+ MovementConfig.SuperFlightServerSlackSeconds
 		if self._overCapTicks >= ALTITUDE_STRIKE_TICKS then
@@ -1503,6 +1541,9 @@ function ShowdownCombat._refereeSuper(self: ShowdownCombat, dt: number)
 	local boostUntil = super:GetAttribute("SpeedBoostUntil")
 	if type(boostUntil) == "number" and boostUntil > now then
 		multiplier *= MovementConfig.SpeedBoostMultiplier
+	end
+	if airborne then
+		multiplier *= airSpeedMultiplier
 	end
 	self._speedWinDist += step
 	self._speedWinTime += dt

@@ -27,6 +27,7 @@ local RunService = game:GetService("RunService")
 local ServerStorage = game:GetService("ServerStorage")
 
 local GameConfigs = require(ReplicatedStorage.Shared.Configs.GameConfigs)
+local Weathering = require(ReplicatedStorage.Shared.Util.Weathering)
 
 local LobbyIsland = {}
 
@@ -1030,6 +1031,8 @@ function LobbyIsland.Start()
 	buildTrack(hub)
 	buildFarIsland(hub)
 	hub.Parent = workspace
+	-- Grime at the foot of every block standing on the island (shared/Util/Weathering).
+	Weathering.ApplyAll(hub)
 
 	workspace:SetAttribute("LobbyMood", "Eclipse")
 	startVoidCatcher()

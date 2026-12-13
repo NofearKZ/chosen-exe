@@ -2375,6 +2375,19 @@ local function updateFrame(dt: number)
 					elseif TouchLayout.IsTouch() then "SPIN JUMP READY"
 					else "[V / 2xSPACE] SPIN JUMP"
 				passiveLabel.TextColor3 = CRIMSON_TEXT
+			elseif killerId == "CursedPlush" then
+				-- Passive flight: the meter, or LOCKED after a server snap-down.
+				local kind, energy, maxEnergy = MovementController.GetFlightState()
+				local locked = (tonumber(player:GetAttribute("FlightLockedUntil")) or 0) > serverNow()
+				passiveStrip.Visible = kind ~= nil
+				passiveTrack.Visible = not locked
+				passiveFill.Size = UDim2.fromScale(math.clamp(energy / maxEnergy, 0, 1), 1)
+				passiveFill.BackgroundColor3 = Color3.fromRGB(240, 40, 60)
+				passiveLabel.Text = if locked
+					then "FLIGHT LOCKED"
+					elseif TouchLayout.IsTouch() then string.format("FLIGHT %d%%  ·  HOLD FLY", math.floor(energy / maxEnergy * 100 + 0.5))
+					else string.format("FLIGHT %d%%  [HOLD SPACE]", math.floor(energy / maxEnergy * 100 + 0.5))
+				passiveLabel.TextColor3 = CRIMSON_TEXT
 			end
 
 			abilitySlot1.SetState(
@@ -2453,6 +2466,18 @@ local function updateFrame(dt: number)
 					elseif TouchLayout.IsTouch() then "SPIN JUMP READY"
 					else "[V / 2xSPACE] SPIN JUMP"
 			passiveLabel.TextColor3 = Color3.fromRGB(72, 198, 255)
+		end
+		-- Propeller Lift / Ear Glide flight window: time left.
+		local flightKind, flightLeft, flightWindow = MovementController.GetFlightState()
+		if flightKind == "Ability" then
+			passiveStrip.Visible = true
+			passiveTrack.Visible = true
+			passiveFill.Size = UDim2.fromScale(math.clamp(flightLeft / flightWindow, 0, 1), 1)
+			passiveFill.BackgroundColor3 = Color3.fromRGB(255, 196, 72)
+			passiveLabel.Text = if TouchLayout.IsTouch()
+				then string.format("FLYING %.1fs  ·  HOLD FLY", flightLeft)
+				else string.format("FLYING %.1fs  [HOLD SPACE]", flightLeft)
+			passiveLabel.TextColor3 = Color3.fromRGB(255, 214, 120)
 		end
 		local kit = GameConfigs.HeroAbilities[heroId] or GameConfigs.HeroAbilities.Speedster
 		if kit ~= nil then

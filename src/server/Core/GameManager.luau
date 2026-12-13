@@ -31,6 +31,7 @@ local DailyQuestsManager = require(script.Parent.Parent.Systems.DailyQuestsManag
 local AdminAccess = require(script.Parent.Parent.Systems.AdminAccess)
 local Analytics = require(script.Parent.Parent.Systems.Analytics)
 local BadgeAwarder = require(script.Parent.Parent.Systems.BadgeAwarder)
+local MatchVictoryHandler = require(script.Parent.Parent.Systems.MatchVictoryHandler)
 
 local Gameplay = script.Parent.Parent.Gameplay
 local AbilityManager = require(Gameplay.AbilityManager)
@@ -95,8 +96,9 @@ local ATTACK_COOLDOWN_SLACK = 0.25 -- remote arrival jitter; the client still wa
 local ATTACK_INTERP_SECONDS = 0.1 -- other characters render about this far in the past
 local ATTACK_MAX_REWIND = 0.45 -- seconds of survivor movement we rewind at most
 local ATTACK_MAX_REWIND_STUDS = 10
-local ATTACK_POINT_BLANK = 3 -- inside this horizontal distance any facing counts
-local ATTACK_MAX_DY = 7.5
+local ATTACK_POINT_BLANK = 5 -- inside this horizontal distance any facing counts
+local ATTACK_MAX_DY = 9
+local ATTACK_KILLER_LEAD = 0.3 -- seconds: the server sees the Killer this far behind its own screen
 
 local GameManager = {}
 
@@ -550,8 +552,26 @@ local function runMatch(info: MatchInfo)
 	local endMatch: (EndReason, Verdict) -> ()
 	local startShowdown: () -> ()
 
+	local victoryCutscenePlaying = false
+
+	local function finishMatch(reason: EndReason, verdict: Verdict)
+		if verdict == "Killer" and killer ~= nil then
+			if victoryCutscenePlaying or ended then
+				return
+			end
+			victoryCutscenePlaying = true
+			timer:Stop()
+			altars:Stop()
+			MatchVictoryHandler.PlayKillerCutscene(killer, killerId, "Default", function()
+				endMatch(reason, verdict)
+			end)
+			return
+		end
+		endMatch(reason, verdict)
+	end
+
 	local function checkEnd()
-		if ended or (state ~= "InProgress" and state ~= "Showdown") then
+		if ended or victoryCutscenePlaying or (state ~= "InProgress" and state ~= "Showdown") then
 			return
 		end
 		if killer ~= nil and killer.Parent == nil then
@@ -573,11 +593,12 @@ local function runMatch(info: MatchInfo)
 				then "Survivors"
 				elseif escaped < eliminated then "Killer"
 				else "Draw"
-			endMatch("AllResolved", verdict)
+			finishMatch("AllResolved", verdict)
 		end
 	end
 
 	local function cleanup()
+		MatchVictoryHandler.CleanupClients()
 		for _, connection in connections do
 			connection:Disconnect()
 		end
@@ -903,11 +924,12 @@ local function runMatch(info: MatchInfo)
 			end
 		end
 	end)
-	altars.AltarCompleted:Connect(function(_altarId: string, restored: number)
+	altars.AltarCompleted:Connect(function(altarId: string, restored: number)
 		emeraldsRestored = restored
 		publishCorruption(lastElapsed)
 		broadcastState()
-		broadcastVFX("AltarCompleted", Vector3.zero)
+		-- The beam rises from the altar that was just restored.
+		broadcastVFX("AltarCompleted", altars:GetAltarPosition(altarId) or Vector3.zero)
 		if restored >= GameConfigs.Match.EmeraldsRequired and state == "InProgress" then
 			startShowdown()
 		end
@@ -940,7 +962,7 @@ local function runMatch(info: MatchInfo)
 			local ringsFraction, hpFraction = currentShowdown:GetDuelFractions()
 			duel = { SuperRingsFraction = ringsFraction, KillerHPFraction = hpFraction }
 		end
-		endMatch("Timeout", impact:Arbitrate(duel))
+		finishMatch("Timeout", impact:Arbitrate(duel))
 	end)
 
 	table.insert(
@@ -955,7 +977,7 @@ local function runMatch(info: MatchInfo)
 	)
 
 	startShowdown = function()
-		if state ~= "InProgress" or ended then
+		if state ~= "InProgress" or ended or victoryCutscenePlaying then
 			return
 		end
 		state = "Showdown"
@@ -1019,7 +1041,7 @@ local function runMatch(info: MatchInfo)
 			broadcastState({ SuperActive = false, SuperEndsAt = 0 })
 		end)
 		newShowdown.DuelFinished:Connect(function(winner: ShowdownCombat.DuelWinner)
-			endMatch("Duel", if winner == "Survivors" then "Survivors" else "Killer")
+			finishMatch("Duel", if winner == "Survivors" then "Survivors" else "Killer")
 		end)
 		-- The Super exists only after the reveal, so the Super state is announced here.
 		newShowdown.SuperAwakened:Connect(function(superPlayer: Player)
@@ -1049,6 +1071,9 @@ local function runMatch(info: MatchInfo)
 
 	local killerReadyAt = 0
 	local function onKillerAttack(player: Player)
+		if victoryCutscenePlaying then
+			return
+		end
 		local debugAttack = testMatch or workspace:GetAttribute("DebugKillerAttack") == true
 		local function reject(reason: string)
 			if debugAttack then
@@ -1086,14 +1111,28 @@ local function runMatch(info: MatchInfo)
 			else HealthConfig.KillerAttackRange
 		local rewind = math.min(player:GetNetworkPing() * 2 + ATTACK_INTERP_SECONDS, ATTACK_MAX_REWIND)
 
+		-- The Killer swings where its own screen shows it, which runs ahead of the server's
+		-- copy by about its ping: the swing is also measured from that point.
+		local lead = horizontal(root.AssemblyLinearVelocity) * math.min(player:GetNetworkPing(), ATTACK_KILLER_LEAD)
+		local origins = { root.Position, root.Position + lead }
+
 		-- Is a point within the swing (range, height up to maxDY and the forward cone)?
 		-- Returns the distance.
 		local function inReach(position: Vector3, maxDY: number): (boolean, number)
-			local offset = position - root.Position
-			local flat = horizontal(offset)
-			local distance = flat.Magnitude
-			local inFront = distance < ATTACK_POINT_BLANK or look:Dot(flat.Unit) >= cosLimit
-			return distance <= attackRange and math.abs(offset.Y) <= maxDY and inFront, distance
+			local best, bestDistance = false, math.huge
+			for _, origin in origins do
+				local offset = position - origin
+				local flat = horizontal(offset)
+				local distance = flat.Magnitude
+				local inFront = distance < ATTACK_POINT_BLANK or look:Dot(flat.Unit) >= cosLimit
+				local ok = distance <= attackRange and math.abs(offset.Y) <= maxDY and inFront
+				if ok and (not best or distance < bestDistance) then
+					best, bestDistance = true, distance
+				elseif not best then
+					bestDistance = math.min(bestDistance, distance)
+				end
+			end
+			return best, bestDistance
 		end
 
 		local currentShowdown = showdown

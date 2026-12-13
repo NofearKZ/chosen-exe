@@ -263,6 +263,12 @@ local STATION_NAMES: { [string]: string } = {
 }
 
 local osdScales: { UIScale } = {}
+-- Phones (touch): the channel list folds into a MENU drop-down and the play block is
+-- centred with big role / mode buttons. PC and gamepad keep the original layout.
+local phoneMenu = false
+local menuOpen = false
+local menuToggleText: any = nil
+local applyMenuState: () -> () = function() end
 local compactOSD = false -- phone-sized screen: DAILY folds into channel 05
 local channelRows: { [string]: { Button: any, Holder: Frame, Bar: Frame } } = {}
 -- OSD blocks the first-join tutorial points at (TutorialController).
@@ -397,6 +403,7 @@ local function refreshChannels()
 			row.Bar.BackgroundTransparency = if on then 0 else 1
 		end
 	end
+	applyMenuState()
 end
 
 local function refreshDaily()
@@ -463,7 +470,7 @@ refreshOSD = function()
 	osdIdLabel.Text = `{string.upper(player.DisplayName)} · {bestClassText()}`
 	roleButton.Text = `◀ {string.upper(selectedRole)} ▶`
 	roleButton.TextColor3 = if selectedRole == "Killer" then OSD_RED else OSD_GREEN
-	modeButton.Text = `· {string.upper(selectedMode)}`
+	modeButton.Text = if phoneMenu then `◀ {string.upper(selectedMode)} ▶` else `· {string.upper(selectedMode)}`
 end
 
 -- "CH 07 · LOADING": covers the screen when a match is found and rides along the teleport.
@@ -1923,6 +1930,10 @@ local function openTab(tab: LobbyTab?)
 end
 
 local function openChannel(id: string)
+	if phoneMenu and menuOpen then
+		menuOpen = false
+		applyMenuState()
+	end
 	if id == "Settings" then
 		openTab(nil)
 		Sfx.play("UI_ChannelClick")
@@ -2050,6 +2061,10 @@ end
 -- The OSD block a tutorial step points at: "PlayBlock", "Wallet", "LapBlock", "Daily",
 -- "Channel<Id>" (e.g. "ChannelGacha"). Nil before Start or when it is hidden.
 function LobbyController.GetTutorialTarget(name: string): GuiObject?
+	if phoneMenu and not menuOpen and string.sub(name, 1, 7) == "Channel" and activeTab == nil then
+		menuOpen = true -- the tutorial points at a channel row: unfold the phone menu
+		applyMenuState()
+	end
 	local target = tutorialTargets[name]
 	if target == nil or target.Parent == nil or not target.Visible or not topStrip.Visible then
 		return nil
@@ -2189,6 +2204,30 @@ function LobbyController.Start()
 		tutorialTargets[`Channel{spec.Id}`] = holder
 	end
 
+	-- Phones: a MENU drop-down that folds the channel list away.
+	local menuToggle = osdBlock("MenuToggle", Vector2.new(0, 0), UDim2.fromOffset(20, 110), Vector2.new(250, 48))
+	menuToggle.Visible = false
+	local toggleHolder = UI.apply(Instance.new("Frame"), {
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor3 = Color3.new(0, 0, 0),
+		BackgroundTransparency = 0.45,
+		BorderSizePixel = 0,
+		Parent = menuToggle,
+	})
+	UI.stroke(toggleHolder, OSD_GREEN, 2)
+	menuToggleText = osdText(toggleHolder, { Position = UDim2.fromOffset(16, 0), Size = UDim2.new(1, -16, 1, 0), Text = "≡ MENU ▼", TextSize = 24 }, "TextButton")
+	menuToggleText.Activated:Connect(function()
+		menuOpen = not menuOpen
+		Sfx.play("UI_ChannelClick")
+		applyMenuState()
+	end)
+	applyMenuState = function()
+		menuToggle.Visible = phoneMenu
+		list.Visible = not phoneMenu or menuOpen
+		local badge = if readyQuests > 0 then ` ·{readyQuests}` else ""
+		menuToggleText.Text = if menuOpen then "≡ MENU ▲" else `≡ MENU ▼{badge}`
+	end
+
 	-- Right: daily quests as volume bars.
 	dailyPanel = osdBlock("Daily", Vector2.new(1, 0), UDim2.new(1, -28, 0, 150), Vector2.new(400, 176), 0.6)
 	tutorialTargets.Daily = dailyPanel
@@ -2271,6 +2310,64 @@ function LobbyController.Start()
 		end
 	end)
 	playStateLabel = osdText(play, { Position = UDim2.fromOffset(0, 134), Size = UDim2.fromOffset(440, 20), Text = "", TextSize = 16, TextXAlignment = Enum.TextXAlignment.Right })
+
+	-- Phone layout of the play block: everything centred, role and mode as big boxed
+	-- buttons side by side above PLAY. layoutPlayBlock(false) restores the PC layout.
+	local roleHolder = roleButton.Parent :: Frame
+	local modeHolder = modeButton.Parent :: Frame
+	local inviteHolder = invite.Parent :: Frame
+	local stateHolder = playStateLabel.Parent :: Frame
+	local roleStroke = UI.stroke(roleHolder, OSD_WHITE, 2)
+	local modeStroke = UI.stroke(modeHolder, OSD_WHITE, 2)
+	local function setText(holder: Frame, size: number, align: Enum.TextXAlignment)
+		for _, child in holder:GetChildren() do
+			if child:IsA("TextLabel") or child:IsA("TextButton") then
+				child.TextSize = size
+				child.TextXAlignment = align
+			end
+		end
+	end
+	local function boxed(holder: Frame, stroke: UIStroke, on: boolean)
+		holder.BackgroundColor3 = Color3.new(0, 0, 0)
+		holder.BackgroundTransparency = if on then 0.45 else 1
+		stroke.Enabled = on
+	end
+	local function layoutPlayBlock(phone: boolean)
+		local center = Enum.TextXAlignment.Center
+		if phone then
+			play.Size = UDim2.fromOffset(440, 178)
+			inviteHolder.Position = UDim2.fromOffset(0, 0)
+			setText(inviteHolder, 15, center)
+			roleHolder.Position = UDim2.fromOffset(12, 26)
+			roleHolder.Size = UDim2.fromOffset(204, 52)
+			setText(roleHolder, 25, center)
+			modeHolder.Position = UDim2.fromOffset(224, 26)
+			modeHolder.Size = UDim2.fromOffset(204, 52)
+			setText(modeHolder, 25, center)
+			playBox.AnchorPoint = Vector2.new(0.5, 0)
+			playBox.Position = UDim2.fromOffset(220, 88)
+			playBox.Size = UDim2.fromOffset(300, 62)
+			stateHolder.Position = UDim2.fromOffset(0, 156)
+			setText(stateHolder, 16, center)
+		else
+			play.Size = UDim2.fromOffset(440, 158)
+			inviteHolder.Position = UDim2.fromOffset(0, 0)
+			setText(inviteHolder, 14, Enum.TextXAlignment.Right)
+			roleHolder.Position = UDim2.fromOffset(0, 28)
+			roleHolder.Size = UDim2.fromOffset(300, 24)
+			setText(roleHolder, 20, Enum.TextXAlignment.Right)
+			modeHolder.Position = UDim2.fromOffset(306, 28)
+			modeHolder.Size = UDim2.fromOffset(134, 24)
+			setText(modeHolder, 20, Enum.TextXAlignment.Left)
+			playBox.AnchorPoint = Vector2.new(1, 0)
+			playBox.Position = UDim2.fromOffset(440, 62)
+			playBox.Size = UDim2.fromOffset(250, 60)
+			stateHolder.Position = UDim2.fromOffset(0, 134)
+			setText(stateHolder, 16, Enum.TextXAlignment.Right)
+		end
+		boxed(roleHolder, roleStroke, phone)
+		boxed(modeHolder, modeStroke, phone)
+	end
 
 	-- Bottom-left: station hint (the stations use the Custom prompt style).
 	hintFrame = osdBlock("Hint", Vector2.new(0, 1), UDim2.new(0, 28, 1, -30), Vector2.new(420, 40), 0.55)
@@ -3154,8 +3251,28 @@ function LobbyController.Start()
 		local chBottom = 64 + (if compactOSD then 40 else 118) * s
 		list.AnchorPoint = if compactOSD then Vector2.new(0, 0) else Vector2.new(0, 0.5)
 		list.Position = if compactOSD then UDim2.fromOffset(20, chBottom + 6) else UDim2.new(0, 28, 0.5, 20)
+		-- Phones: the list hangs under a MENU toggle; the play block goes centred and bigger.
+		local wasPhone = phoneMenu
+		phoneMenu = TouchLayout.IsTouch()
+		if phoneMenu then
+			local menuToggle = topStrip:FindFirstChild("MenuToggle") :: Frame
+			local top = if compactOSD then chBottom + 6 else 64 + 118 * s + 10
+			menuToggle.Position = UDim2.fromOffset(20, top)
+			list.AnchorPoint = Vector2.new(0, 0)
+			list.Position = UDim2.fromOffset(20, top + 56 * s)
+			if not wasPhone then
+				menuOpen = false
+			end
+		end
+		applyMenuState()
+		layoutPlayBlock(phoneMenu)
+		local playScale = play:FindFirstChildOfClass("UIScale")
+		if playScale ~= nil and phoneMenu then
+			playScale.Scale = math.min(s * 1.15, 1.2)
+		end
+		refreshOSD()
 		lapBlock.Position = UDim2.new(0.5, 0, 0, if compactOSD then 60 + 58 * s else 64)
-		if UserInputService.TouchEnabled then
+		if UserInputService.TouchEnabled or phoneMenu then
 			play.AnchorPoint = Vector2.new(0.5, 1)
 			play.Position = UDim2.new(0.5, 0, 1, -10)
 			hintFrame.AnchorPoint = Vector2.new(1, 0.5)
@@ -3176,6 +3293,8 @@ function LobbyController.Start()
 	end
 	layoutForScreen()
 	workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(layoutForScreen)
+	UserInputService:GetPropertyChangedSignal("PreferredInput"):Connect(layoutForScreen)
+	player:GetAttributeChangedSignal("ForceTouchUI"):Connect(layoutForScreen)
 
 	refreshTopStrip()
 	refreshPlayBlock(nil)
