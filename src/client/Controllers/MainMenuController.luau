@@ -24,6 +24,7 @@ local TeleportService = game:GetService("TeleportService")
 local UserInputService = game:GetService("UserInputService")
 
 local GameConfigs = require(ReplicatedStorage.Shared.Configs.GameConfigs)
+local Locale = require(ReplicatedStorage.Shared.Util.Locale)
 local UI = require(script.Parent.Parent.Util.UI)
 local Sfx = require(script.Parent.Parent.Util.Sfx)
 local MenuRoom = require(script.Parent.Parent.Util.MenuRoom)
@@ -74,9 +75,10 @@ local GUIDE_CARDS: { { Title: string, Accent: Color3, Body: string, TouchBody: s
 }
 
 local MENU_ITEMS = {
-	{ Id = "Play", Text = "PLAY" },
-	{ Id = "Guide", Text = "HOW TO PLAY" },
-	{ Id = "Settings", Text = "SETTINGS" },
+	{ Id = "Play", Key = "Menu.Play" },
+	{ Id = "Guide", Key = "Menu.Guide" },
+	{ Id = "Settings", Key = "Menu.Settings" },
+	{ Id = "Language", Key = "Menu.Language" },
 }
 
 type TvGui = {
@@ -193,6 +195,7 @@ local function buildTvGui(screen: BasePart): TvGui
 		PixelsPerStud = 140,
 		LightInfluence = 0,
 		Brightness = 1.6,
+		ClipsDescendants = true,
 		ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
 		ResetOnSpawn = false,
 		Parent = UI.getPlayerGui(),
@@ -270,15 +273,15 @@ local function buildTvGui(screen: BasePart): TvGui
 		local row = UI.apply(Instance.new("TextButton"), {
 			Name = item.Id,
 			AnchorPoint = Vector2.new(0.5, 0),
-			Position = UDim2.new(0.5, 0, 0, 236 + (index - 1) * 62),
-			Size = UDim2.fromOffset(440, 50),
+			Position = UDim2.new(0.5, 0, 0, 222 + (index - 1) * 56),
+			Size = UDim2.fromOffset(480, 46),
 			BackgroundColor3 = Color3.fromRGB(240, 240, 245),
 			BackgroundTransparency = 1,
 			BorderSizePixel = 0,
 			AutoButtonColor = false,
 			Font = ARCADE,
-			Text = item.Text,
-			TextSize = 30,
+			Text = Locale.T(item.Key),
+			TextSize = 28,
 			TextColor3 = Color3.fromRGB(235, 235, 245),
 			ZIndex = 3,
 			Parent = main,
@@ -459,11 +462,16 @@ local function refreshRows()
 	if handle == nil then
 		return
 	end
+	local f = Locale.ArcadeFont()
+	handle.Blink.Font = f
+	handle.Blink.Text = Locale.T("Menu.PressPlay")
 	for index, row in handle.Rows do
 		local isSelected = index == selected
+		local labelText = Locale.T(MENU_ITEMS[index].Key)
+		row.Font = f
 		row.BackgroundTransparency = if isSelected then 0 else 1
 		row.TextColor3 = if isSelected then SCREEN_BG else Color3.fromRGB(235, 235, 245)
-		row.Text = if isSelected then "> " .. MENU_ITEMS[index].Text .. " <" else MENU_ITEMS[index].Text
+		row.Text = if isSelected then "> " .. labelText .. " <" else labelText
 	end
 end
 
@@ -485,10 +493,21 @@ local function showGuideCard()
 		return
 	end
 	local card = GUIDE_CARDS[guideIndex]
-	handle.GuideTitle.Text = card.Title
+	local titleKey = `Menu.GuideTitle{guideIndex}`
+	local bodyKey = if TouchLayout.IsTouch() and card.TouchBody ~= nil
+		then `Menu.GuideTouch{guideIndex}`
+		else `Menu.GuideBody{guideIndex}`
+	local f = Locale.ArcadeFont()
+	handle.GuideTitle.Font = f
+	handle.GuideTitle.Text = Locale.T(titleKey)
 	handle.GuideTitle.TextColor3 = card.Accent
-	handle.GuideBody.Text = if TouchLayout.IsTouch() and card.TouchBody ~= nil then card.TouchBody else card.Body
+	handle.GuideBody.Text = Locale.T(bodyKey)
 	handle.GuideCounter.Text = `{guideIndex}/{#GUIDE_CARDS}`
+	local backBtn = handle.GuidePage:FindFirstChild("Back")
+	if backBtn ~= nil and backBtn:IsA("TextButton") then
+		backBtn.Font = f
+		backBtn.Text = Locale.T("Common.Back")
+	end
 end
 
 local function setPage(name: string)
@@ -620,6 +639,12 @@ local function activate(id: string)
 	elseif id == "Settings" then
 		Sfx.play("UI_Click", 0.9)
 		SettingsController.Open()
+	elseif id == "Language" then
+		Sfx.play("UI_ChannelClick", 0.9)
+		staticBurst(0.15)
+		SettingsController.ToggleLanguage()
+		refreshRows()
+		showGuideCard()
 	end
 end
 
@@ -997,6 +1022,12 @@ function MainMenuController.Start()
 	end))
 
 	-- Room ambience.
+	Locale.OnChanged(function()
+		if active then
+			refreshRows()
+			showGuideCard()
+		end
+	end)
 	local hum = Sfx.loop("AMB_MenuCRTHum", current.SoundAnchor, 1, 1.5)
 	if hum ~= nil then
 		table.insert(ambience, hum)

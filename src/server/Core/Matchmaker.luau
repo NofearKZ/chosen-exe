@@ -141,12 +141,61 @@ local joinCounter = 0
 local joinOrder: { [Player]: number } = {}
 
 -- Lobby
+export type LobbyPrivacy = "Open" | "Friends" | "Closed"
 local selectedRoles: { [Player]: Role } = {}
+local selectedModes: { [Player]: MatchMode } = {}
+local lobbyReady: { [Player]: boolean } = {}
+local lobbyHost: Player? = nil
+local lobbyPrivacy: LobbyPrivacy = "Open"
+local friendCache: { [string]: boolean } = {}
 local states: { [Player]: QueueState } = {}
 local queue: { [Player]: QueueEntry } = {}
 local lastRemoteCall: { [Player]: { [string]: number } } = {}
 local localMatches: { [string]: MatchInfo } = {}
 local playerLocalMatch: { [Player]: string } = {}
+local allReadySince: number? = nil
+local ALL_READY_COUNTDOWN = 5
+
+local function refreshLobbyHost()
+	if lobbyHost ~= nil and lobbyHost.Parent ~= nil then
+		return
+	end
+	lobbyHost = nil
+	local bestOrder = math.huge
+	for _, p in Players:GetPlayers() do
+		local ord = joinOrder[p] or math.huge
+		if ord < bestOrder then
+			bestOrder = ord
+			lobbyHost = p
+		end
+	end
+end
+
+local function canJoinLobbyMatch(player: Player): (boolean, string?)
+	refreshLobbyHost()
+	local host = lobbyHost
+	if host == nil or player == host then
+		return true, nil
+	end
+	if lobbyPrivacy == "Closed" then
+		return false, "LobbyClosed"
+	end
+	if lobbyPrivacy == "Friends" then
+		local cacheKey = `{player.UserId}:{host.UserId}`
+		local cached = friendCache[cacheKey]
+		if cached == nil then
+			local ok, isFriend = pcall(function()
+				return player:IsFriendsWith(host.UserId)
+			end)
+			cached = ok and isFriend == true
+			friendCache[cacheKey] = cached
+		end
+		if not cached then
+			return false, "LobbyFriendsOnly"
+		end
+	end
+	return true, nil
+end
 
 -- Match server
 local currentMatch: MatchInfo? = nil
@@ -226,7 +275,84 @@ end
 local function setIdle(player: Player, errorCode: string?)
 	states[player] = "Idle"
 	queue[player] = nil
+	lobbyReady[player] = false
+	player:SetAttribute("LobbyReady", false)
 	sendStatus(player, { State = "Idle", Role = selectedRoles[player], Error = errorCode })
+end
+
+local function buildLobbyRoomSnapshot(now: number): { [string]: any }
+	local settings = getSettings()
+	local maxPlayers = 1 + settings.MaxSurvivors
+	local minToStart = if settings.AllowSoloSurvivor then 1 else (1 + settings.MinSurvivors)
+	local roster: { { [string]: any } } = {}
+	local readyCount = 0
+	local launching = false
+
+	local allPlayers = Players:GetPlayers()
+	table.sort(allPlayers, function(a: Player, b: Player): boolean
+		return (joinOrder[a] or 0) < (joinOrder[b] or 0)
+	end)
+
+	local oldestWait = 0
+	for _, p in allPlayers do
+		local st = states[p] or "Idle"
+		local isReady = lobbyReady[p] == true or st == "Queued" or st == "MatchFound" or st == "Teleporting"
+		if isReady then
+			readyCount += 1
+		end
+		if st == "MatchFound" or st == "Teleporting" then
+			launching = true
+		end
+		local qEntry = queue[p]
+		if qEntry ~= nil then
+			oldestWait = math.max(oldestWait, now - qEntry.JoinedAt)
+		end
+		table.insert(roster, {
+			UserId = p.UserId,
+			Name = p.Name,
+			DisplayName = p.DisplayName,
+			Role = selectedRoles[p] or "Survivor",
+			Mode = selectedModes[p] or "Casual",
+			Ready = isReady,
+			QueueState = st,
+			EquippedStyle = tostring(p:GetAttribute("EquippedStyle") or "Speedster_Default"),
+			EquippedKiller = tostring(p:GetAttribute("EquippedKiller") or "Random"),
+			SurvivorRank = tostring(p:GetAttribute("SurvivorRank") or "C"),
+			KillerRank = tostring(p:GetAttribute("KillerRank") or "C"),
+		})
+	end
+
+	local totalCount = #roster
+	local allReady = totalCount >= minToStart and readyCount == totalCount and not launching
+	local countdownSeconds: number? = nil
+	if allReady and allReadySince ~= nil then
+		countdownSeconds = math.max(0, math.ceil(ALL_READY_COUNTDOWN - (now - allReadySince)))
+	elseif readyCount >= minToStart and not launching and oldestWait > 0 then
+		countdownSeconds = math.max(0, math.ceil(settings.FillWaitSeconds - oldestWait))
+	end
+
+	refreshLobbyHost()
+	return {
+		Players = roster,
+		ReadyCount = readyCount,
+		TotalCount = totalCount,
+		MinToStart = minToStart,
+		MaxPlayers = maxPlayers,
+		AllReady = allReady,
+		CountdownSeconds = countdownSeconds,
+		Launching = launching,
+		StudioPreview = localTestMode and not arenaPresent(),
+		Privacy = lobbyPrivacy,
+		HostUserId = if lobbyHost ~= nil then lobbyHost.UserId else 0,
+	}
+end
+
+local function broadcastLobbyRoom()
+	if Matchmaker.IsMatchServer() then
+		return
+	end
+	local snapshot = buildLobbyRoomSnapshot(os.clock())
+	Remotes.Events.LobbyRoomUpdate:FireAllClients(snapshot)
 end
 
 local function passesCooldown(player: Player, action: string): boolean
@@ -396,6 +522,10 @@ function Matchmaker.JoinQueue(player: Player, mode: MatchMode): (boolean, string
 	if not PlayerDataManager.IsLoaded(player) then
 		return false, "DataNotLoaded"
 	end
+	local allowed, privacyErr = canJoinLobbyMatch(player)
+	if not allowed then
+		return false, privacyErr
+	end
 
 	local role = selectedRoles[player] or "Survivor"
 	local rank: RankId? = nil
@@ -414,8 +544,12 @@ function Matchmaker.JoinQueue(player: Player, mode: MatchMode): (boolean, string
 		Rank = rank,
 		JoinedAt = os.clock(),
 	}
+	selectedModes[player] = mode
+	lobbyReady[player] = true
+	player:SetAttribute("LobbyReady", true)
 	states[player] = "Queued"
 	sendStatus(player, { State = "Queued", Mode = mode, Role = role, Rank = rank, WaitSeconds = 0 })
+	broadcastLobbyRoom()
 	Analytics.Onboarding(player, Analytics.OnboardingSteps.FirstQueue)
 	Analytics.FunnelStart(player, "Queue")
 	Analytics.FunnelStep(player, "Queue", 1, "Queued", Analytics.Fields(`Mode - {mode}`, `Role - {role}`))
@@ -423,10 +557,11 @@ function Matchmaker.JoinQueue(player: Player, mode: MatchMode): (boolean, string
 end
 
 function Matchmaker.LeaveQueue(player: Player): boolean
-	if states[player] ~= "Queued" then
+	if states[player] ~= "Queued" and lobbyReady[player] ~= true then
 		return false
 	end
 	setIdle(player)
+	broadcastLobbyRoom()
 	Analytics.FunnelEnd(player, "Queue")
 	return true
 end
@@ -704,6 +839,27 @@ end
 local function lobbyTick()
 	local settings = getSettings()
 	local now = os.clock()
+
+	-- Track accelerated 5-second countdown when EVERY player in the lobby is Ready!
+	local allPlayers = Players:GetPlayers()
+	local minToStart = if settings.AllowSoloSurvivor then 1 else (1 + settings.MinSurvivors)
+	local readyInServer = 0
+	for _, p in allPlayers do
+		if lobbyReady[p] == true or states[p] == "Queued" then
+			readyInServer += 1
+		end
+	end
+	if #allPlayers >= minToStart and readyInServer == #allPlayers then
+		allReadySince = allReadySince or now
+		if now - (allReadySince :: number) >= ALL_READY_COUNTDOWN then
+			-- Accelerate FillWaitSeconds so the all-ready group launches immediately!
+			settings.FillWaitSeconds = 0
+			settings.QueueSettleSeconds = 0
+		end
+	else
+		allReadySince = nil
+	end
+
 	fillRoles(settings, now)
 
 	local entries: { QueueEntry } = {}
@@ -714,6 +870,7 @@ local function lobbyTick()
 	end
 
 	for _, group in Matchmaker.FindMatches(entries, now, settings) do
+		allReadySince = nil
 		for _, entry in entriesOf(group) do
 			queue[entry.Player] = nil
 			states[entry.Player] = "MatchFound"
@@ -726,6 +883,7 @@ local function lobbyTick()
 		table.insert(remaining, entry)
 	end
 	sendQueuedStatuses(remaining, settings, now)
+	broadcastLobbyRoom()
 end
 
 --------------------------------------------------------------------------------
@@ -886,8 +1044,13 @@ local function startLobby()
 		joinCounter += 1
 		joinOrder[player] = joinCounter
 		selectedRoles[player] = "Survivor"
+		selectedModes[player] = "Casual"
+		lobbyReady[player] = false
 		player:SetAttribute("SelectedRole", "Survivor")
+		player:SetAttribute("LobbyReady", false)
+		refreshLobbyHost()
 		setIdle(player)
+		broadcastLobbyRoom()
 	end
 
 	Players.PlayerAdded:Connect(onPlayerAdded)
@@ -899,13 +1062,47 @@ local function startLobby()
 		queue[player] = nil
 		states[player] = nil
 		selectedRoles[player] = nil
+		selectedModes[player] = nil
+		lobbyReady[player] = nil
 		lastRemoteCall[player] = nil
 		joinOrder[player] = nil
+		if lobbyHost == player then
+			lobbyHost = nil
+			refreshLobbyHost()
+		end
 		local matchId = playerLocalMatch[player]
 		playerLocalMatch[player] = nil
 		if matchId ~= nil then
 			releaseLocalMatchIfEmpty(matchId)
 		end
+		broadcastLobbyRoom()
+	end)
+
+	Remotes.Events.SetLobbyPrivacy.OnServerEvent:Connect(function(player: Player, privacy: unknown)
+		if not passesCooldown(player, "SetLobbyPrivacy") then
+			return
+		end
+		refreshLobbyHost()
+		if player ~= lobbyHost then
+			sendStatus(player, { State = states[player] or "Idle", Role = selectedRoles[player], Error = "NotHost" })
+			return
+		end
+		if privacy ~= "Open" and privacy ~= "Friends" and privacy ~= "Closed" then
+			return
+		end
+		lobbyPrivacy = privacy :: LobbyPrivacy
+		-- If host switches to Closed or Friends, unready any non-permitted players cleanly
+		if lobbyPrivacy ~= "Open" then
+			for _, other in Players:GetPlayers() do
+				if other ~= lobbyHost then
+					local allowed = canJoinLobbyMatch(other)
+					if not allowed and (lobbyReady[other] == true or states[other] == "Queued") then
+						Matchmaker.LeaveQueue(other)
+					end
+				end
+			end
+		end
+		broadcastLobbyRoom()
 	end)
 
 	Remotes.Events.SelectRole.OnServerEvent:Connect(function(player: Player, role: unknown)
@@ -915,8 +1112,43 @@ local function startLobby()
 		local ok, err = Matchmaker.SelectRole(player, if role == "Killer" then "Killer" else "Survivor")
 		if ok then
 			sendStatus(player, { State = "Idle", Role = selectedRoles[player] })
+			broadcastLobbyRoom()
 		else
 			sendStatus(player, { State = states[player] or "Idle", Role = selectedRoles[player], Error = err })
+		end
+	end)
+
+	Remotes.Events.ToggleLobbyReady.OnServerEvent:Connect(function(player: Player, ready: unknown, mode: unknown, role: unknown)
+		if not passesCooldown(player, "ToggleLobbyReady") or type(ready) ~= "boolean" then
+			return
+		end
+		local chosenMode: MatchMode = if mode == "Ranked" then "Ranked" else "Casual"
+		selectedModes[player] = chosenMode
+		if ready then
+			local allowed, privacyErr = canJoinLobbyMatch(player)
+			if not allowed then
+				sendStatus(player, { State = states[player] or "Idle", Role = selectedRoles[player], Error = privacyErr })
+				broadcastLobbyRoom()
+				return
+			end
+			if (role == "Survivor" or role == "Killer") and (states[player] or "Idle") == "Idle" then
+				Matchmaker.SelectRole(player, if role == "Killer" then "Killer" else "Survivor")
+			end
+			-- In Studio lobby place (where Arena map isn't present), allow visual Ready preview!
+			if localTestMode and not arenaPresent() then
+				lobbyReady[player] = true
+				player:SetAttribute("LobbyReady", true)
+				sendStatus(player, { State = "Queued", Mode = chosenMode, Role = selectedRoles[player], WaitSeconds = 0 })
+				broadcastLobbyRoom()
+				return
+			end
+			local ok, err = Matchmaker.JoinQueue(player, chosenMode)
+			if not ok then
+				sendStatus(player, { State = states[player] or "Idle", Role = selectedRoles[player], Error = err })
+			end
+			broadcastLobbyRoom()
+		else
+			Matchmaker.LeaveQueue(player)
 		end
 	end)
 

@@ -51,6 +51,29 @@ export type RoleStats = {
 	Draws: number,
 }
 
+export type CharacterMasteryEntry = {
+	Level: number,
+	XP: number,
+}
+
+export type CharacterMasteryResult = {
+	CharacterId: string,
+	PrevLevel: number,
+	PrevXP: number,
+	NewLevel: number,
+	NewXP: number,
+	MaxXP: number,
+	LeveledUp: boolean,
+}
+
+export type MatchMMRResult = {
+	PrevMMR: number,
+	NewMMR: number,
+	Delta: number,
+	OldRank: RankTier,
+	NewRank: RankTier,
+}
+
 export type GachaData = {
 	NormalSpins: number,
 	LuckySpins: number,
@@ -96,7 +119,7 @@ export type OnboardingData = {
 }
 
 -- Saved client settings (keys and kinds in GameConfigs.ClientSettings).
-export type SettingsData = { [string]: number | boolean }
+export type SettingsData = { [string]: number | boolean | string }
 
 export type PurchasesData = {
 	-- PurchaseIds of granted developer-product receipts (newest last, bounded), so a
@@ -107,6 +130,8 @@ export type PurchasesData = {
 export type PlayerData = {
 	SchemaVersion: number,
 	Coins: number,
+	MMR: number,
+	Mastery: { [string]: CharacterMasteryEntry },
 	Gacha: GachaData,
 	OwnedStyles: { [string]: boolean },
 	StyleSlots: { string }, -- style id per slot, "" = empty
@@ -266,6 +291,8 @@ local function createTemplate(): PlayerData
 	return {
 		SchemaVersion = DataConfig.SchemaVersion,
 		Coins = DataConfig.StartingCoins,
+		MMR = GameConfigs.Ranked.StartingMMR,
+		Mastery = {},
 		Gacha = {
 			NormalSpins = DataConfig.StartingNormalSpins,
 			LuckySpins = DataConfig.StartingLuckySpins,
@@ -337,6 +364,7 @@ local LEGACY_STYLE_MIGRATION: { [string]: string } = {
 
 -- Repairs values that reconcileData cannot (ranges, references to removed styles).
 local function sanitizeData(data: PlayerData)
+	local prevSchema = if isValidNumber(data.SchemaVersion) then math.floor(data.SchemaVersion) else 1
 	-- Migrate any removed legacy duplicate-rarity style IDs cleanly to their hero's single canonical style.
 	data.SchemaVersion = DataConfig.SchemaVersion
 	for oldId, newId in LEGACY_STYLE_MIGRATION do
@@ -385,8 +413,33 @@ local function sanitizeData(data: PlayerData)
 		data.EquippedKiller = "Random" -- a killer that was removed from the game
 	end
 
+	if not isValidNumber(data.MMR) then
+		data.MMR = GameConfigs.Ranked.StartingMMR
+	end
+	if prevSchema < 2 and data.MMR < GameConfigs.Ranked.StartingMMR then
+		data.MMR = GameConfigs.Ranked.StartingMMR
+	end
+	data.MMR = math.max(GameConfigs.Ranked.MinMMR, math.floor(data.MMR))
+
+	if type(data.Mastery) ~= "table" then
+		data.Mastery = {}
+	end
+	for charId, entry in table.clone(data.Mastery) do
+		if type(charId) ~= "string" or type(entry) ~= "table" then
+			data.Mastery[charId] = nil
+		else
+			local lvl = if isValidNumber(entry.Level) and entry.Level >= 1 then math.floor(entry.Level) else 1
+			local xp = if isValidNumber(entry.XP) and entry.XP >= 0 then math.floor(entry.XP) else 0
+			entry.Level = lvl
+			entry.XP = xp
+		end
+	end
+
 	for _, stats in { data.Ranked.Survivor, data.Ranked.Killer } do
 		if not isValidNumber(stats.MMR) then
+			stats.MMR = GameConfigs.Ranked.StartingMMR
+		end
+		if prevSchema < 2 and stats.MMR < GameConfigs.Ranked.StartingMMR then
 			stats.MMR = GameConfigs.Ranked.StartingMMR
 		end
 		stats.MMR = math.max(GameConfigs.Ranked.MinMMR, stats.MMR)
@@ -489,6 +542,7 @@ end
 
 local function syncAttributes(player: Player, data: PlayerData)
 	player:SetAttribute("Coins", data.Coins)
+	player:SetAttribute("MMR", data.MMR)
 	player:SetAttribute("NormalSpins", data.Gacha.NormalSpins)
 	player:SetAttribute("LuckySpins", data.Gacha.LuckySpins)
 	player:SetAttribute("MythicPityCounter", data.Gacha.PityCounter)
@@ -1237,6 +1291,7 @@ function PlayerDataManager.ApplyRankedResult(
 	PlayerDataManager.Update(player, function(data)
 		local stats = getRoleStats(data, role)
 		stats.MMR = newMMR
+		data.MMR = newMMR
 		if outcome == "Win" then
 			stats.Wins += 1
 		elseif outcome == "Loss" then
@@ -1251,6 +1306,149 @@ function PlayerDataManager.ApplyRankedResult(
 		NewMMR = newMMR,
 		OldRank = getRankForMMR(oldMMR),
 		NewRank = getRankForMMR(newMMR),
+	}
+end
+
+-- Applies a direct Ranked MMR delta (clamped >= MinMMR = 0) and updates both RoleStats and top-level MMR.
+function PlayerDataManager.ApplyMatchMMRDelta(
+	player: Player,
+	role: Role,
+	outcome: MatchOutcome,
+	delta: number
+): MatchMMRResult?
+	assert(isValidNumber(delta), "[PlayerDataManager] delta must be finite")
+	local profile = PlayerDataManager.GetProfile(player)
+	if profile == nil then
+		return nil
+	end
+
+	local minMMR = GameConfigs.Ranked.MinMMR
+	local prevMMR = getRoleStats(profile, role).MMR
+	local newMMR = math.max(minMMR, math.round(prevMMR + delta))
+	local actualDelta = newMMR - prevMMR
+
+	PlayerDataManager.Update(player, function(data)
+		local stats = getRoleStats(data, role)
+		stats.MMR = newMMR
+		data.MMR = newMMR
+		if outcome == "Win" then
+			stats.Wins += 1
+		elseif outcome == "Loss" then
+			stats.Losses += 1
+		else
+			stats.Draws += 1
+		end
+	end)
+
+	return {
+		PrevMMR = prevMMR,
+		NewMMR = newMMR,
+		Delta = actualDelta,
+		OldRank = getRankForMMR(prevMMR),
+		NewRank = getRankForMMR(newMMR),
+	}
+end
+
+-- Deducts Ranked disconnect penalty (-25 MMR, clamped >= 0). Safe to call inside PlayerRemoving
+-- even if the session has already begun releasing for final save.
+function PlayerDataManager.ApplyRankedDisconnectPenalty(
+	player: Player,
+	role: Role,
+	penalty: number
+): MatchMMRResult?
+	assert(isValidNumber(penalty) and penalty >= 0, "[PlayerDataManager] penalty must be non-negative")
+	local session = sessions[player]
+	if session == nil or session.Lost or session.HandedOff then
+		return nil
+	end
+
+	local minMMR = GameConfigs.Ranked.MinMMR
+	local stats = getRoleStats(session.Data, role)
+	local prevMMR = stats.MMR
+	local newMMR = math.max(minMMR, math.round(prevMMR - penalty))
+	local actualDelta = newMMR - prevMMR
+
+	stats.MMR = newMMR
+	stats.Losses += 1
+	session.Data.MMR = newMMR
+
+	if player.Parent ~= nil then
+		syncAttributes(player, session.Data)
+	end
+	PlayerDataManager.SyncGlobalMMR(player)
+	if not session.Releasing then
+		task.spawn(PlayerDataManager.SaveNow, player)
+	end
+
+	return {
+		PrevMMR = prevMMR,
+		NewMMR = newMMR,
+		Delta = actualDelta,
+		OldRank = getRankForMMR(prevMMR),
+		NewRank = getRankForMMR(newMMR),
+	}
+end
+
+--------------------------------------------------------------------------------
+-- Public API: per-character Mastery (Level + XP stored in profile.Mastery)
+--------------------------------------------------------------------------------
+
+function PlayerDataManager.GetMaxMasteryXP(level: number): number
+	local clamped = math.max(1, math.floor(level))
+	return 100 + (clamped - 1) * 50
+end
+
+function PlayerDataManager.GetCharacterMastery(player: Player, characterId: string): (number, number, number)
+	local profile = PlayerDataManager.GetProfile(player)
+	if profile == nil then
+		return 1, 0, PlayerDataManager.GetMaxMasteryXP(1)
+	end
+	local entry = profile.Mastery[characterId]
+	if entry == nil then
+		return 1, 0, PlayerDataManager.GetMaxMasteryXP(1)
+	end
+	local lvl = math.max(1, math.floor(entry.Level))
+	local xp = math.max(0, math.floor(entry.XP))
+	return lvl, xp, PlayerDataManager.GetMaxMasteryXP(lvl)
+end
+
+function PlayerDataManager.AddCharacterMasteryXP(
+	player: Player,
+	characterId: string,
+	xpGain: number
+): CharacterMasteryResult?
+	assert(isValidNumber(xpGain) and xpGain >= 0, "[PlayerDataManager] xpGain must be non-negative")
+	local profile = PlayerDataManager.GetProfile(player)
+	if profile == nil then
+		return nil
+	end
+
+	local prevLevel, prevXP = PlayerDataManager.GetCharacterMastery(player, characterId)
+	local newLevel = prevLevel
+	local newXP = prevXP + math.floor(xpGain)
+	local maxXP = PlayerDataManager.GetMaxMasteryXP(newLevel)
+
+	while newXP >= maxXP do
+		newXP -= maxXP
+		newLevel += 1
+		maxXP = PlayerDataManager.GetMaxMasteryXP(newLevel)
+	end
+
+	PlayerDataManager.Update(player, function(data)
+		data.Mastery[characterId] = {
+			Level = newLevel,
+			XP = newXP,
+		}
+	end)
+
+	return {
+		CharacterId = characterId,
+		PrevLevel = prevLevel,
+		PrevXP = prevXP,
+		NewLevel = newLevel,
+		NewXP = newXP,
+		MaxXP = maxXP,
+		LeveledUp = newLevel > prevLevel,
 	}
 end
 
@@ -1527,7 +1725,7 @@ function PlayerDataManager.GetGlobalTopMMR(limit: number?): { GlobalMMREntry }
 		local s = sessions[plr]
 		if s ~= nil and plr.UserId > 0 then
 			local best = math.max(s.Data.Ranked.Survivor.MMR, s.Data.Ranked.Killer.MMR)
-			mergedByUid[plr.UserId] = math.max(mergedByUid[plr.UserId] or 0, best)
+			mergedByUid[plr.UserId] = best
 		end
 	end
 
@@ -1625,6 +1823,160 @@ end
 -- Lifecycle
 --------------------------------------------------------------------------------
 
+local MMR_BACKFILL_MARKER_KEY = "__Migration_MMR1000_v2"
+
+-- One-time universe-wide backfill for legacy testers who played when StartingMMR was 500:
+-- raises every offline PlayerData profile (< 1000 MMR, SchemaVersion < 2) and ChosenBestMMR_v1
+-- OrderedDataStore entry (< 1000) cleanly up to StartingMMR (1000). Runs strictly once.
+local function runLegacyMMR1000Backfill()
+	if not getBackend().Persistent then
+		return
+	end
+	local targetMMR = GameConfigs.Ranked.StartingMMR
+	local okStore, store = pcall(function()
+		return DataStoreService:GetDataStore(DataConfig.StoreName)
+	end)
+	if not okStore or store == nil then
+		return
+	end
+	local okDone, alreadyDone = pcall(function()
+		return store:GetAsync(MMR_BACKFILL_MARKER_KEY)
+	end)
+	if okDone and alreadyDone == true then
+		return
+	end
+
+	print(`[PlayerDataManager] Running one-time MMR -> {targetMMR} backfill for legacy testers...`)
+	local updatedProfiles = 0
+	local profilesScanOk = false
+	local okList, pages = pcall(function()
+		return store:ListKeysAsync(DataConfig.KeyPrefix, 100)
+	end)
+	if okList and pages ~= nil then
+		profilesScanOk = true
+		while true do
+			local okPage, items = pcall(function()
+				return pages:GetCurrentPage()
+			end)
+			if not okPage or type(items) ~= "table" then
+				profilesScanOk = false
+				break
+			end
+			for _, keyInfo in items do
+				local keyName = keyInfo.KeyName
+				if type(keyName) == "string" then
+					local changed = false
+					pcall(function()
+						store:UpdateAsync(keyName, function(raw: any): any
+							changed = false
+							if type(raw) ~= "table" or type(raw.Data) ~= "table" then
+								return nil
+							end
+							-- Skip active session-locked profiles; sanitizeData migrates them on load.
+							if raw.Lock ~= nil and type(raw.Lock.Timestamp) == "number"
+								and (os.time() - raw.Lock.Timestamp) < DataConfig.SessionLockStaleSeconds
+							then
+								return nil
+							end
+							local d = raw.Data
+							local prevSchema = if type(d.SchemaVersion) == "number" then d.SchemaVersion else 1
+							if prevSchema >= 2 then
+								return nil
+							end
+							if type(d.MMR) == "number" and d.MMR < targetMMR then
+								d.MMR = targetMMR
+								changed = true
+							end
+							if type(d.Ranked) == "table" then
+								for _, rKey in { "Survivor", "Killer" } do
+									local rs = d.Ranked[rKey]
+									if type(rs) == "table" and type(rs.MMR) == "number" and rs.MMR < targetMMR then
+										rs.MMR = targetMMR
+										changed = true
+									end
+								end
+							end
+							d.SchemaVersion = DataConfig.SchemaVersion
+							if not changed then
+								return nil
+							end
+							return raw
+						end)
+					end)
+					if changed then
+						updatedProfiles += 1
+						task.wait(0.2)
+					end
+				end
+			end
+			if pages.IsFinished then
+				break
+			end
+			local okNext = pcall(function()
+				pages:AdvanceToNextPageAsync()
+			end)
+			if not okNext then
+				profilesScanOk = false
+				break
+			end
+		end
+	end
+
+	-- Also bump any legacy < 1000 entries on the global ChosenBestMMR_v1 Hall of Fame OrderedDataStore!
+	local updatedBoard = 0
+	local boardScanOk = true
+	local ordered = getGlobalMMRStore()
+	if ordered ~= nil then
+		boardScanOk = false
+		local okBoard, bPages = pcall(function()
+			return ordered:GetSortedAsync(true, 100)
+		end)
+		if okBoard and bPages ~= nil then
+			boardScanOk = true
+			while true do
+				local okP, entries = pcall(function()
+					return bPages:GetCurrentPage()
+				end)
+				if not okP or type(entries) ~= "table" then
+					boardScanOk = false
+					break
+				end
+				local hitCeiling = false
+				for _, entry in entries do
+					local val = tonumber(entry.value)
+					if val ~= nil and val < targetMMR then
+						pcall(function()
+							ordered:SetAsync(tostring(entry.key), math.floor(targetMMR))
+						end)
+						updatedBoard += 1
+						task.wait(0.15)
+					elseif val ~= nil and val >= targetMMR then
+						hitCeiling = true
+						break
+					end
+				end
+				if hitCeiling or bPages.IsFinished then
+					break
+				end
+				local okN = pcall(function()
+					bPages:AdvanceToNextPageAsync()
+				end)
+				if not okN then
+					boardScanOk = false
+					break
+				end
+			end
+		end
+	end
+
+	if profilesScanOk and boardScanOk then
+		pcall(function()
+			store:SetAsync(MMR_BACKFILL_MARKER_KEY, true)
+		end)
+	end
+	print(`[PlayerDataManager] MMR backfill complete (marker={profilesScanOk and boardScanOk}): {updatedProfiles} profile(s), {updatedBoard} leaderboard entry(s) bumped to {targetMMR}.`)
+end
+
 function PlayerDataManager.Start()
 	if started then
 		return
@@ -1644,6 +1996,7 @@ function PlayerDataManager.Start()
 	game:BindToClose(onServerClose)
 	bindRemotes()
 	task.spawn(runAutosave)
+	task.spawn(runLegacyMMR1000Backfill)
 end
 
 return PlayerDataManager

@@ -325,8 +325,11 @@ local function onRender(dt: number)
 	local screen = findFirst("PortalScreen")
 	if screen ~= nil then
 		local gui = screen:FindFirstChild("PortalGui")
-		if gui ~= nil then
-			local static = gui:FindFirstChild("Static")
+		if gui ~= nil and gui:IsA("SurfaceGui") then
+			if not gui.ClipsDescendants then
+				gui.ClipsDescendants = true
+			end
+			local static = gui:FindFirstChild("Static", true)
 			-- CRT noise steps at ~12 fps in small hops (per-frame jumps read as a shaking screen).
 			if static ~= nil and static:IsA("ImageLabel") and now - lastStaticStep > 0.085 then
 				lastStaticStep = now

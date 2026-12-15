@@ -79,6 +79,9 @@ local Remotes = {
 		JoinQueue = event("JoinQueue"), -- C->S (mode: "Casual" | "Ranked")
 		LeaveQueue = event("LeaveQueue"), -- C->S ()
 		QueueStatus = event("QueueStatus"), -- S->C (status table)
+		ToggleLobbyReady = event("ToggleLobbyReady"), -- C->S (ready: boolean, mode: "Casual" | "Ranked", role: "Survivor" | "Killer"?)
+		SetLobbyPrivacy = event("SetLobbyPrivacy"), -- C->S (privacy: "Open" | "Friends" | "Closed") Host only
+		LobbyRoomUpdate = event("LobbyRoomUpdate"), -- S->C (room snapshot: players, ready flags, privacy, host, countdown)
 		OpenLobbyModal = event("OpenLobbyModal"), -- S->C (tab: "Play" | "Gacha" | "Wardrobe" | "Mastery" | "Quests")
 		QuestProgressUpdated = event("QuestProgressUpdated"), -- S->C (dailyQuests table)
 
@@ -95,6 +98,12 @@ local Remotes = {
 		MatchStateChanged = event("MatchStateChanged"), -- S->C (state table; never contains the Chosen)
 		TimerSync = event("TimerSync"), -- S->C (remainingSeconds: number, limitSeconds: number)
 		MatchResults = event("MatchResults"), -- S->C (results table: outcome, medals, rank changes)
+		PlayVictoryScene = event("PlayVictoryScene"), -- S->C (killerId, skinId, resultsData) play victory cutscene or fallback darken
+		ResetVictoryScene = event("ResetVictoryScene"), -- S->C () clean up victory scene & overlays
+		FadeVictoryText = event("FadeVictoryText"), -- S->C () smoothly fade out victory scene overlay text
+		ShowMatchSummary = event("ShowMatchSummary"), -- S->C (personal match summary & rewards payload)
+		CloseMatchSummary = event("CloseMatchSummary"), -- S->C () close match summary UI & cancel animations
+		RequestReturnToLobby = event("RequestReturnToLobby"), -- C->S () player clicked "Return to Lobby" early
 
 		-- Hidden Chosen: fired ONLY to alive survivors, never to the Killer
 		UpdateChosenUI = event("UpdateChosenUI"), -- S->C (chosenUserId: number?)

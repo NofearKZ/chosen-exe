@@ -97,6 +97,26 @@ local SKINNED_BONE_ALIAS: { [string]: string } = {
 	Antenna = "Antenna",
 	EarL = "EarL",
 	EarR = "EarR",
+	LeftEar = "EarL",
+	RightEar = "EarR",
+	-- OriginalX HQ 57-bone facial, quill & finger bones
+	LeftEye = "LeftEye",
+	RightEye = "RightEye",
+	LeftPupil = "LeftPupil",
+	RightPupil = "RightPupil",
+	TopQuill = "TopQuill",
+	MidQuill = "MidQuill",
+	LowQuill = "LowQuill",
+	LeftThumb1 = "LeftThumb1", LeftThumb2 = "LeftThumb2", LeftThumb3 = "LeftThumb3",
+	LeftIndex1 = "LeftIndex1", LeftIndex2 = "LeftIndex2", LeftIndex3 = "LeftIndex3",
+	LeftMiddle1 = "LeftMiddle1", LeftMiddle2 = "LeftMiddle2", LeftMiddle3 = "LeftMiddle3",
+	LeftRing1 = "LeftRing1", LeftRing2 = "LeftRing2", LeftRing3 = "LeftRing3",
+	LeftPinky1 = "LeftPinky1", LeftPinky2 = "LeftPinky2", LeftPinky3 = "LeftPinky3",
+	RightThumb1 = "RightThumb1", RightThumb2 = "RightThumb2", RightThumb3 = "RightThumb3",
+	RightIndex1 = "RightIndex1", RightIndex2 = "RightIndex2", RightIndex3 = "RightIndex3",
+	RightMiddle1 = "RightMiddle1", RightMiddle2 = "RightMiddle2", RightMiddle3 = "RightMiddle3",
+	RightRing1 = "RightRing1", RightRing2 = "RightRing2", RightRing3 = "RightRing3",
+	RightPinky1 = "RightPinky1", RightPinky2 = "RightPinky2", RightPinky3 = "RightPinky3",
 }
 
 -- Local one-shot procedural action timers
@@ -139,12 +159,41 @@ local remotePrevPos: { [Player]: Vector3 } = {}
 local remoteSmoothSpeed: { [Player]: number } = {}
 -- Remote Downed blend: crawl weight, last seen HealthState and knockdown start time.
 local remoteCrawlW: { [Player]: number } = {}
+local remoteOrigXFlightW: { [Player]: number } = {}
+local remoteOrigXRunFlight: { [Player]: number } = {}
+local origXJawAngle: { [Player]: number } = {}
 local remotePrevState: { [Player]: string? } = {}
 local remoteFallAt: { [Player]: number } = {}
 local REMOTE_FALL_SECONDS = 0.55
 
 -- Smooth local procedural blend weights
 local superFlightWeight = 0
+local origXFlightWeight = 0
+local origXRunFlightBlend = 0
+local ORIGINALX_FLIGHT_START_SPEED = 36.0
+local ORIGINALX_FLIGHT_FULL_SPEED = 40.5
+
+-- OriginalX dynamic jaw proximity & live tracking eyes
+local ORIGINALX_JAW_PROX_FAR = 52
+local ORIGINALX_JAW_PROX_CLOSE = 6
+local ORIGINALX_EYE_TRACK_RANGE = 65
+local ORIGINALX_LEFT_EYE_BASE = Vector3.new(-0.327, 0.613, 0.789)
+local ORIGINALX_RIGHT_EYE_BASE = Vector3.new(0.301, 0.613, 0.789)
+
+type OriginalXEyeRig = {
+	Owner: Player,
+	Morph: Model,
+	HeadBone: Bone,
+	Model: Model,
+	LeftSclera: Part,
+	RightSclera: Part,
+	LeftPupil: Part,
+	RightPupil: Part,
+	CurDX: number,
+	CurDY: number,
+}
+local origXEyeRigs: { [Model]: OriginalXEyeRig } = {}
+local origXEyesFolder: Folder? = nil
 local sprintWeight = 0
 local jumpAirWeight = 0
 local idleStanceWeight = 0
@@ -181,7 +230,7 @@ local function clearCharacterCache(character: Model)
 	end
 end
 
-local function computeBoneRestInRootPart(bone: Bone): CFrame
+local function computeBoneRestInRootPart(bone: Bone, rootPart: BasePart?): CFrame
 	local chain: { CFrame } = {}
 	local cur: Instance? = bone
 	while cur ~= nil and cur:IsA("Bone") do
@@ -189,6 +238,32 @@ local function computeBoneRestInRootPart(bone: Bone): CFrame
 		cur = cur.Parent
 	end
 	local acc = CFrame.identity
+	if rootPart ~= nil and cur ~= nil and cur:IsA("BasePart") and cur ~= rootPart then
+		local m6d: Motor6D? = nil
+		for _, ch in cur:GetChildren() do
+			if ch:IsA("Motor6D") and ((ch.Part0 == rootPart and ch.Part1 == cur) or (ch.Part0 == cur and ch.Part1 == rootPart)) then
+				m6d = ch
+				break
+			end
+		end
+		if m6d == nil then
+			for _, ch in rootPart:GetChildren() do
+				if ch:IsA("Motor6D") and ((ch.Part0 == rootPart and ch.Part1 == cur) or (ch.Part0 == cur and ch.Part1 == rootPart)) then
+					m6d = ch
+					break
+				end
+			end
+		end
+		if m6d ~= nil then
+			if m6d.Part0 == rootPart then
+				acc = m6d.C0 * m6d.C1:Inverse()
+			else
+				acc = m6d.C1 * m6d.C0:Inverse()
+			end
+		else
+			acc = rootPart.CFrame:ToObjectSpace(cur.CFrame)
+		end
+	end
 	for i = #chain, 1, -1 do
 		acc = acc * chain[i]
 	end
@@ -221,7 +296,7 @@ local function calibrateSkinnedBones(character: Model, skinnedMorph: Instance?, 
 	-- Pass 1: compute rest rotation Q in character-forward space for every bone
 	local qByBone: { [Bone]: CFrame } = {}
 	for _, b in bones do
-		local restInRoot = computeBoneRestInRootPart(b)
+		local restInRoot = computeBoneRestInRootPart(b, rootPart)
 		qByBone[b] = (rootToCharRot * restInRoot).Rotation
 	end
 
@@ -268,9 +343,17 @@ local function calibrateSkinnedBones(character: Model, skinnedMorph: Instance?, 
 			neutral = leftArmNeutral
 		elseif alias == "RightShoulder" then
 			neutral = rightArmNeutral
-		elseif alias == "LeftElbow" or alias == "LeftWrist" then
+		elseif
+			alias == "LeftElbow"
+			or alias == "LeftWrist"
+			or (alias ~= nil and (string.sub(alias, 1, 9) == "LeftThumb" or string.sub(alias, 1, 9) == "LeftIndex" or string.sub(alias, 1, 10) == "LeftMiddle" or string.sub(alias, 1, 8) == "LeftRing" or string.sub(alias, 1, 9) == "LeftPinky"))
+		then
 			parentNeutral = leftArmNeutral
-		elseif alias == "RightElbow" or alias == "RightWrist" then
+		elseif
+			alias == "RightElbow"
+			or alias == "RightWrist"
+			or (alias ~= nil and (string.sub(alias, 1, 10) == "RightThumb" or string.sub(alias, 1, 10) == "RightIndex" or string.sub(alias, 1, 11) == "RightMiddle" or string.sub(alias, 1, 9) == "RightRing" or string.sub(alias, 1, 10) == "RightPinky"))
+		then
 			parentNeutral = rightArmNeutral
 		end
 		local parentNeutralInv = parentNeutral:Inverse()
@@ -845,6 +928,18 @@ local function applyExtraCastPose(joints: JointMap, style: string, a: number, en
 		B(joints, "LeftElbow", A(1.55 * join + 0.15 * rise, 0, 0), 0.94 * env)
 		B(joints, "RightShoulder", A(1.05 * join + 2.80 * rise, 0, -0.55 * join), 0.96 * env)
 		B(joints, "RightElbow", A(1.55 * join + 0.15 * rise, 0, 0), 0.94 * env)
+	elseif style == "GodsTrickeryAscend" then
+		-- Sinister levitation liftoff: rises smoothly off the floor, chest arched, clawed arms flung wide!
+		local lift = easeOutCubic(a)
+		local flare = math.sin(a * math.pi)
+		B(joints, "Root", CFrame.new(0, 1.15 * lift, 0) * A(0.18 * flare - 0.10 * lift, 0, 0), 0.96 * env)
+		B(joints, "Waist", A(0.24 * flare, 0, 0), 0.92 * env)
+		B(joints, "Neck", A(0.28 * flare, 0, 0.16 * lift), 0.92 * env)
+		B(joints, "Jaw", A(0.48 * flare, 0, 0), 0.95 * env)
+		B(joints, "LeftShoulder", A(0.35 * flare, 0, -0.95 * flare - 0.35 * lift), 0.96 * env)
+		B(joints, "LeftElbow", A(0.42 * flare + 0.35 * lift, 0, 0), 0.92 * env)
+		B(joints, "RightShoulder", A(0.35 * flare, 0, 0.95 * flare + 0.35 * lift), 0.96 * env)
+		B(joints, "RightElbow", A(0.42 * flare + 0.35 * lift, 0, 0), 0.92 * env)
 	elseif style == "MockBow" then
 		-- Theatrical mocking bow: one arm sweeps across the body, the other flares behind.
 		B(joints, "Root", CFrame.new(0, -0.12 * env, 0), 0.90 * env)
@@ -1245,13 +1340,14 @@ local function applySkillCastPose(joints: JointMap, style: string, a: number)
 end
 
 -- Phase 2 Dedicated Continuous Poses
-local function applyCrimsonPursuitPose(joints: JointMap, phase: string, t: number)
+local function applyCrimsonPursuitPose(joints: JointMap, phase: string, t: number, archetype: string?)
+	local jawSign = if archetype == "OriginalX" then -1 else 1
 	if phase == "Telegraph" then
 		local tremble = math.sin(t * 58) * 0.08
 		blendJoint(joints, "Root", CFrame.new(0, -0.35, 0) * CFrame.Angles(-0.28, tremble, 0), 1)
 		blendJoint(joints, "Waist", CFrame.Angles(-0.42, 0, tremble * 0.5), 1)
 		blendJoint(joints, "Neck", CFrame.Angles(0.45, 0, -tremble), 1)
-		blendJoint(joints, "Jaw", CFrame.Angles(0.55 + math.sin(t * 32) * 0.10, 0, 0), 1)
+		blendJoint(joints, "Jaw", CFrame.Angles((0.55 + math.sin(t * 32) * 0.10) * jawSign, 0, 0), 1)
 		blendJoint(joints, "RightShoulder", CFrame.Angles(1.38, -0.15, 0.28), 1)
 		blendJoint(joints, "RightElbow", CFrame.Angles(0.35, 0, 0), 1)
 		blendJoint(joints, "LeftShoulder", CFrame.Angles(-0.85, 0, -0.45), 1)
@@ -1265,7 +1361,7 @@ local function applyCrimsonPursuitPose(joints: JointMap, phase: string, t: numbe
 		blendJoint(joints, "Root", CFrame.new(0, 0.38 + wave, 0) * CFrame.Angles(-0.74, 0, wave * 0.7), 1)
 		blendJoint(joints, "Waist", CFrame.Angles(-0.22, -0.26, 0), 1)
 		blendJoint(joints, "Neck", CFrame.Angles(0.78, 0.20, 0), 1)
-		blendJoint(joints, "Jaw", CFrame.Angles(0.65 + math.sin(t * 22) * 0.08, 0, 0), 1)
+		blendJoint(joints, "Jaw", CFrame.Angles((0.65 + math.sin(t * 22) * 0.08) * jawSign, 0, 0), 1)
 		blendJoint(joints, "RightShoulder", CFrame.Angles(2.18, -0.12, 0.10), 1)
 		blendJoint(joints, "RightElbow", CFrame.Angles(0.12, 0, 0), 1)
 		blendJoint(joints, "LeftShoulder", CFrame.Angles(-1.20, 0.18, -0.44), 1)
@@ -1275,6 +1371,36 @@ local function applyCrimsonPursuitPose(joints: JointMap, phase: string, t: numbe
 		blendJoint(joints, "RightHip", CFrame.Angles(0.28 - wave, 0, 0.12), 1)
 		blendJoint(joints, "RightKnee", CFrame.Angles(-0.55, 0, 0), 1)
 	end
+end
+
+local function applyOriginalXStealthFlightPose(joints: JointMap, t: number, hSpeed: number, weight: number)
+	if weight <= 0.005 then
+		return
+	end
+	local moveT = math.clamp((hSpeed - 2.5) / 36, 0, 1)
+	local bob = math.sin(t * 3.1) * 0.22
+	local bank = math.sin(t * 2.1) * (0.07 + moveT * 0.05)
+	local pitch = -0.10 - moveT * 0.66
+	local liftY = 1.15 + bob + moveT * 0.20
+
+	local armPitch = 0.22 * (1 - moveT) - 0.96 * moveT
+	local armSpread = 0.42 + moveT * 0.16
+	local elbowBend = 0.56 * (1 - moveT) + 0.26 * moveT
+	local headRoll = (0.16 + math.sin(t * 2.3) * 0.07) * (1 - moveT * 0.45)
+
+	blendJoint(joints, "Root", CFrame.new(0, liftY, 0) * CFrame.Angles(pitch, 0, bank), weight)
+	blendJoint(joints, "Waist", CFrame.Angles(-0.08 - moveT * 0.14, 0, -bank * 0.45), weight)
+	blendJoint(joints, "Neck", CFrame.Angles(-pitch * 0.80 + 0.10, 0, headRoll), weight)
+	blendJoint(joints, "LeftShoulder", CFrame.Angles(armPitch + math.sin(t * 3.1) * 0.06, -0.12 * moveT, -armSpread), weight)
+	blendJoint(joints, "LeftElbow", CFrame.Angles(elbowBend, 0, 0), weight)
+	blendJoint(joints, "RightShoulder", CFrame.Angles(armPitch - math.sin(t * 3.1) * 0.06, 0.12 * moveT, armSpread), weight)
+	blendJoint(joints, "RightElbow", CFrame.Angles(elbowBend, 0, 0), weight)
+
+	local legFlutter = math.sin(t * 3.6) * 0.08
+	blendJoint(joints, "RightHip", CFrame.Angles(0.46 * (1 - moveT) + 0.14 * moveT + legFlutter, 0, 0.10), weight)
+	blendJoint(joints, "RightKnee", CFrame.Angles(-0.88 * (1 - moveT) - 0.62 * moveT, 0, 0), weight)
+	blendJoint(joints, "LeftHip", CFrame.Angles(-0.14 * (1 - moveT) - 0.52 * moveT - legFlutter, 0, -0.10), weight)
+	blendJoint(joints, "LeftKnee", CFrame.Angles(-0.34 - moveT * 0.18, 0, 0), weight)
 end
 
 local function applyMimicTransformPose(joints: JointMap, t: number)
@@ -1433,6 +1559,341 @@ end
 -- Live Secondary Bones (Jaw, Tail, Twin Tails Rotor, Rabbit Ears Glide, Antenna!)
 --------------------------------------------------------------------------------
 
+-- Finds the closest active Survivor (or live StudioTestDummy bot) for OriginalX jaw widening & eye tracking.
+local function findOriginalXNearestPrey(killerOwner: Player, origin: Vector3, maxRange: number): (Vector3?, number)
+	local bestPos: Vector3? = nil
+	local bestDist = maxRange
+
+	for _, other in Players:GetPlayers() do
+		if other ~= killerOwner and other:GetAttribute("MatchRole") == "Survivor" then
+			local hs = other:GetAttribute("HealthState")
+			if hs ~= "Eliminated" and hs ~= "Escaped" then
+				local ch = other.Character
+				if ch ~= nil then
+					local head = ch:FindFirstChild("Head")
+					local hrp = ch:FindFirstChild("HumanoidRootPart")
+					local pos: Vector3? = nil
+					if head ~= nil and head:IsA("BasePart") then
+						pos = head.Position
+					elseif hrp ~= nil and hrp:IsA("BasePart") then
+						pos = hrp.Position + Vector3.new(0, 1.5, 0)
+					end
+					if pos ~= nil then
+						local d = (pos - origin).Magnitude
+						if d < bestDist then
+							bestDist = d
+							bestPos = pos
+						end
+					end
+				end
+			end
+		end
+	end
+
+	-- Studio / admin solo bot support
+	local dummy = workspace:FindFirstChild("StudioTestDummy")
+	if dummy ~= nil and dummy:IsA("Model") then
+		local dHum = dummy:FindFirstChildOfClass("Humanoid")
+		if dHum ~= nil and dHum.Health > 0 then
+			local dHead = dummy:FindFirstChild("Head")
+			local dRoot = dummy:FindFirstChild("HumanoidRootPart")
+			local pos: Vector3? = nil
+			if dHead ~= nil and dHead:IsA("BasePart") then
+				pos = dHead.Position
+			elseif dRoot ~= nil and dRoot:IsA("BasePart") then
+				pos = dRoot.Position + Vector3.new(0, 1.5, 0)
+			end
+			if pos ~= nil then
+				local d = (pos - origin).Magnitude
+				if d < bestDist then
+					bestDist = d
+					bestPos = pos
+				end
+			end
+		end
+	end
+
+	return bestPos, bestDist
+end
+
+local function getOriginalXEyesFolder(): Folder
+	if origXEyesFolder ~= nil and origXEyesFolder.Parent ~= nil then
+		return origXEyesFolder
+	end
+	local existing = workspace:FindFirstChild("OriginalXDynamicEyes")
+	if existing ~= nil and existing:IsA("Folder") then
+		origXEyesFolder = existing
+		return existing
+	end
+	local folder = Instance.new("Folder")
+	folder.Name = "OriginalXDynamicEyes"
+	folder.Parent = workspace
+	origXEyesFolder = folder
+	return folder
+end
+
+local function makeEyeBall(name: string, color: Color3, parent: Instance): Part
+	local p = Instance.new("Part")
+	p.Name = name
+	p.Shape = Enum.PartType.Ball
+	p.Material = Enum.Material.Neon
+	p.Color = color
+	p.Transparency = 0
+	p.Anchored = true
+	p.CanCollide = false
+	p.CanTouch = false
+	p.CanQuery = false
+	p.CastShadow = false
+	p.Parent = parent
+	return p
+end
+
+local function getOrCreateOriginalXEyeRig(owner: Player, morph: Model): OriginalXEyeRig?
+	local existing = origXEyeRigs[morph]
+	if existing ~= nil and existing.Model.Parent ~= nil and existing.HeadBone.Parent ~= nil then
+		return existing
+	end
+	if existing ~= nil then
+		existing.Model:Destroy()
+		origXEyeRigs[morph] = nil
+	end
+
+	local headBone = morph:FindFirstChild("Head", true)
+	if headBone == nil or not headBone:IsA("Bone") then
+		return nil
+	end
+
+	local eyeModel = Instance.new("Model")
+	eyeModel.Name = `OriginalXEyes_{owner.UserId}`
+	eyeModel.Parent = getOriginalXEyesFolder()
+
+	local scleraColor = Color3.new(0, 0, 0)
+	local pupilColor = Color3.fromRGB(255, 22, 34)
+
+	local rig: OriginalXEyeRig = {
+		Owner = owner,
+		Morph = morph,
+		HeadBone = headBone,
+		Model = eyeModel,
+		LeftSclera = makeEyeBall("LeftSclera", scleraColor, eyeModel),
+		RightSclera = makeEyeBall("RightSclera", scleraColor, eyeModel),
+		LeftPupil = makeEyeBall("LeftPupil", pupilColor, eyeModel),
+		RightPupil = makeEyeBall("RightPupil", pupilColor, eyeModel),
+		CurDX = 0,
+		CurDY = 0,
+	}
+	origXEyeRigs[morph] = rig
+	return rig
+end
+
+local origXNativeEyeState: { [Model]: { CurYaw: number, CurPitch: number } } = {}
+
+local function updateOriginalXDynamicEyes(dt: number)
+	local activeMorphs: { [Model]: boolean } = {}
+	local alpha = expAlpha(14, dt)
+
+	for _, plr in Players:GetPlayers() do
+		local ch = plr.Character
+		if ch == nil or ch:GetAttribute("MorphArchetype") ~= "OriginalX" then
+			continue
+		end
+		local morph = ch:FindFirstChild("SkinnedMorph")
+		local charRoot = ch:FindFirstChild("HumanoidRootPart")
+		if morph == nil or not morph:IsA("Model") or charRoot == nil or not charRoot:IsA("BasePart") then
+			continue
+		end
+
+		-- If the upgraded 57-bone HQ rig has native 3D LeftEye/RightEye bones, animate them directly
+		-- instead of spawning external floating sclera/pupil overlay Parts!
+		local entry = jointCache[ch]
+		if entry ~= nil and entry.Joints.LeftEye ~= nil and entry.Joints.RightEye ~= nil then
+			activeMorphs[morph] = true
+			local headBone = entry.Joints.Head or entry.Joints.Neck
+			if headBone ~= nil and headBone:IsA("Bone") then
+				local headWorldCF = headBone.TransformedWorldCFrame
+				local preyPos = findOriginalXNearestPrey(plr, headWorldCF.Position, ORIGINALX_EYE_TRACK_RANGE)
+				local desiredWorldDir: Vector3
+				if preyPos ~= nil then
+					local diff = preyPos - headWorldCF.Position
+					desiredWorldDir = if diff.Magnitude > 0.05 then diff.Unit else charRoot.CFrame.LookVector
+				else
+					local look = charRoot.CFrame.LookVector
+					local flatLook = Vector3.new(look.X, 0, look.Z)
+					desiredWorldDir = if flatLook.Magnitude > 0.05 then flatLook.Unit else Vector3.new(0, 0, -1)
+				end
+				-- Express desired look direction in character-forward space relative to head
+				local relDir = charRoot.CFrame:VectorToObjectSpace(desiredWorldDir)
+				local targetYaw = math.clamp(math.atan2(-relDir.X, -relDir.Z), -0.42, 0.42)
+				local targetPitch = math.clamp(math.asin(math.clamp(relDir.Y, -1, 1)), -0.32, 0.35)
+				if preyPos == nil then
+					local t = os.clock() + (plr.UserId % 7) * 0.6
+					targetYaw += math.sin(t * 1.1) * 0.14
+				end
+				local st = origXNativeEyeState[morph]
+				if st == nil then
+					st = { CurYaw = targetYaw, CurPitch = targetPitch }
+					origXNativeEyeState[morph] = st
+				else
+					st.CurYaw += (targetYaw - st.CurYaw) * alpha
+					st.CurPitch += (targetPitch - st.CurPitch) * alpha
+				end
+				local eyeRot = CFrame.Angles(st.CurPitch, st.CurYaw, 0)
+				local pupilRot = CFrame.Angles(st.CurPitch * 0.35, st.CurYaw * 0.35, 0)
+				blendJoint(entry.Joints, "LeftEye", eyeRot, 1)
+				blendJoint(entry.Joints, "RightEye", eyeRot, 1)
+				blendJoint(entry.Joints, "LeftPupil", pupilRot, 1)
+				blendJoint(entry.Joints, "RightPupil", pupilRot, 1)
+			end
+			continue
+		end
+
+		activeMorphs[morph] = true
+
+		local rig = getOrCreateOriginalXEyeRig(plr, morph)
+		if rig == nil then
+			continue
+		end
+
+		local scale = morph:GetScale()
+		local headWorldCF = rig.HeadBone.TransformedWorldCFrame
+		local eyeMidWorld = headWorldCF:PointToWorldSpace(Vector3.new(0, ORIGINALX_LEFT_EYE_BASE.Y, ORIGINALX_LEFT_EYE_BASE.Z) * scale)
+
+		-- In chase: track nearest survivor (or StudioTestDummy). In idle: stare horizontally forward (never down at the ground!).
+		local preyPos = findOriginalXNearestPrey(plr, eyeMidWorld, ORIGINALX_EYE_TRACK_RANGE)
+		local desiredWorldDir: Vector3
+		if preyPos ~= nil then
+			local diff = preyPos - eyeMidWorld
+			desiredWorldDir = if diff.Magnitude > 0.05 then diff.Unit else charRoot.CFrame.LookVector
+		else
+			local look = charRoot.CFrame.LookVector
+			local flatLook = Vector3.new(look.X, 0, look.Z)
+			desiredWorldDir = if flatLook.Magnitude > 0.05 then flatLook.Unit else Vector3.new(0, 0, -1)
+		end
+
+		local localDir = headWorldCF:VectorToObjectSpace(desiredWorldDir)
+		-- When prey passes behind OriginalX, glance cleanly to the corresponding edge of the socket
+		local rawX = if localDir.Z >= -0.20 then localDir.X else (if localDir.X >= 0 then 0.85 else -0.85)
+		local targetDX = math.clamp(rawX * 0.16, -0.095, 0.095)
+		local idleLift = if preyPos == nil then 0.04 else 0
+		local targetDY = math.clamp(localDir.Y * 0.34 + idleLift, -0.14, 0.21)
+
+		rig.CurDX += (targetDX - rig.CurDX) * alpha
+		rig.CurDY += (targetDY - rig.CurDY) * alpha
+
+		local dx = rig.CurDX
+		local dy = rig.CurDY
+		local zHug = 0.044 - (dx * dx + dy * dy) * 0.25
+
+		local leftScleraPos = (ORIGINALX_LEFT_EYE_BASE + Vector3.new(0, 0.02, 0.006)) * scale
+		local rightScleraPos = (ORIGINALX_RIGHT_EYE_BASE + Vector3.new(0, 0.02, 0.006)) * scale
+		local leftPupilPos = (ORIGINALX_LEFT_EYE_BASE + Vector3.new(dx, dy, zHug)) * scale
+		local rightPupilPos = (ORIGINALX_RIGHT_EYE_BASE + Vector3.new(dx, dy, zHug)) * scale
+
+		local scleraSize = Vector3.new(0.28, 0.48, 0.08) * scale
+		local pupilSize = Vector3.new(0.115, 0.145, 0.080) * scale
+
+		rig.LeftSclera.Size = scleraSize
+		rig.RightSclera.Size = scleraSize
+		rig.LeftPupil.Size = pupilSize
+		rig.RightPupil.Size = pupilSize
+
+		rig.LeftSclera.CFrame = headWorldCF * CFrame.new(leftScleraPos)
+		rig.RightSclera.CFrame = headWorldCF * CFrame.new(rightScleraPos)
+		rig.LeftPupil.CFrame = headWorldCF * CFrame.new(leftPupilPos)
+		rig.RightPupil.CFrame = headWorldCF * CFrame.new(rightPupilPos)
+
+		local stealthed = plr:GetAttribute("KillerStealth") == true
+		local scleraTrans = if stealthed then 0.72 else 0
+		local pupilTrans = if stealthed then 0.32 else 0
+		rig.LeftSclera.Transparency = scleraTrans
+		rig.RightSclera.Transparency = scleraTrans
+		rig.LeftPupil.Transparency = pupilTrans
+		rig.RightPupil.Transparency = pupilTrans
+	end
+
+	for morph, rig in origXEyeRigs do
+		if not activeMorphs[morph] or morph.Parent == nil then
+			if rig.Model.Parent ~= nil then
+				rig.Model:Destroy()
+			end
+			origXEyeRigs[morph] = nil
+		end
+	end
+	for morph in origXNativeEyeState do
+		if not activeMorphs[morph] or morph.Parent == nil then
+			origXNativeEyeState[morph] = nil
+		end
+	end
+end
+
+local ORIGINALX_FINGER_GROUPS = { "Index", "Middle", "Ring", "Pinky" }
+
+local function applyOriginalXFingerAndQuillRig(joints: JointMap, owner: Player, t: number, hSpeed: number)
+	local speedNorm = math.clamp(hSpeed / 36, 0, 1.4)
+	local runFlight = if owner == player then origXRunFlightBlend else (remoteOrigXRunFlight[owner] or 0)
+	local now = os.clock()
+	local isSwinging = (owner == player and now < swingUntil)
+		or (playerMeleeSwings[owner] ~= nil and (now - playerMeleeSwings[owner].StartedAt) < playerMeleeSwings[owner].Duration)
+
+	-- 1. 30-bone articulated predatory claws (fingers)
+	if joints.LeftIndex1 ~= nil or joints.RightIndex1 ~= nil then
+		-- Idle: eerie flexing claw curve; Run/Flight/Swing: razor-wide predator claw splay!
+		local baseCurlDeg: number
+		local spreadDeg: number
+		if isSwinging then
+			baseCurlDeg = -32
+			spreadDeg = 18
+		elseif runFlight > 0.25 or speedNorm > 0.65 then
+			baseCurlDeg = -4 - runFlight * 22
+			spreadDeg = 12 + runFlight * 7
+		else
+			baseCurlDeg = 8 + math.sin(t * 2.4) * 6
+			spreadDeg = 7 + math.sin(t * 1.7) * 3
+		end
+
+		for sideIdx = 1, 2 do
+			local side = if sideIdx == 1 then "Left" else "Right"
+			-- In char-forward space (-Z forward, +X right, +Y up): Left hand is -X, curls inward toward +X via +Z rotation!
+			local curlSign = if sideIdx == 1 then 1 else -1
+			local phaseOff = if sideIdx == 1 then 0 else 1.35
+
+			local thumbCurl = math.rad(baseCurlDeg * 0.7) * curlSign
+			blendJoint(joints, `{side}Thumb1`, CFrame.Angles(math.rad(-8), 0, thumbCurl * 0.7), 0.92)
+			blendJoint(joints, `{side}Thumb2`, CFrame.Angles(0, 0, thumbCurl * 0.8), 0.92)
+			blendJoint(joints, `{side}Thumb3`, CFrame.Angles(0, 0, thumbCurl * 0.7), 0.92)
+
+			for fi, fname in ORIGINALX_FINGER_GROUPS do
+				local wave = if isSwinging then 0 else math.sin(t * 3.2 + fi * 0.75 + phaseOff) * 9
+				local c = math.rad(baseCurlDeg + wave) * curlSign
+				local sp = math.rad(spreadDeg * ((fi - 2.5) * 0.65))
+				blendJoint(joints, `{side}{fname}1`, CFrame.Angles(sp, 0, c * 0.65), 0.92)
+				blendJoint(joints, `{side}{fname}2`, CFrame.Angles(0, 0, c * 0.85), 0.92)
+				blendJoint(joints, `{side}{fname}3`, CFrame.Angles(0, 0, c * 0.75), 0.92)
+			end
+		end
+	end
+
+	-- 2. Swept-back reactive predator quills (TopQuill / MidQuill / LowQuill)
+	-- In char-forward space (-Z forward, +Z backward): +X rotation sweeps backward-pointing quills smoothly down/back!
+	if joints.TopQuill ~= nil or joints.MidQuill ~= nil or joints.LowQuill ~= nil then
+		local lateralLag = 0
+		local vertLag = 0
+		local ownerChar = owner.Character
+		local ownerRoot = if ownerChar then ownerChar:FindFirstChild("HumanoidRootPart") else nil
+		if ownerRoot ~= nil and ownerRoot:IsA("BasePart") then
+			local vel = ownerRoot.AssemblyLinearVelocity
+			local rightVel = vel:Dot(ownerRoot.CFrame.RightVector)
+			lateralLag = math.clamp(-rightVel / 42, -0.22, 0.22)
+			vertLag = math.clamp(vel.Y / 65, -0.24, 0.24)
+		end
+		local quillSweep = (0.08 + speedNorm * 0.22 + runFlight * 0.18) + vertLag
+		local quillWave = math.sin(t * (3.0 + speedNorm * 6.0)) * (0.035 + speedNorm * 0.045)
+		blendJoint(joints, "TopQuill", CFrame.Angles(quillSweep + quillWave, lateralLag, 0), 0.90)
+		blendJoint(joints, "MidQuill", CFrame.Angles(quillSweep * 0.85 + quillWave * 0.8, lateralLag * 0.85, 0), 0.90)
+		blendJoint(joints, "LowQuill", CFrame.Angles(quillSweep * 0.70 + quillWave * 0.6, lateralLag * 0.70, 0), 0.90)
+	end
+end
+
 local function applySecondaryBones(joints: JointMap, owner: Player, archetype: string, t: number, hSpeed: number)
 	local sNow = workspace:GetServerTimeNow()
 	local levUntil = owner:GetAttribute("LevitateUntil")
@@ -1467,11 +1928,21 @@ local function applySecondaryBones(joints: JointMap, owner: Player, archetype: s
 			local flap = math.sin(t * 21.0) * 0.68
 			blendJoint(joints, "EarL", CFrame.Angles(0.15, 0, -0.95 + flap), 1)
 			blendJoint(joints, "EarR", CFrame.Angles(0.15, 0, 0.95 - flap), 1)
+		elseif archetype == "OriginalX" then
+			local runFlight = if owner == player then origXRunFlightBlend else (remoteOrigXRunFlight[owner] or 0)
+			local earPin = -(0.06 + speedNorm * 0.22 + runFlight * 0.34)
+			local earTwitch = math.sin(t * 2.9) * 0.05
+			blendJoint(joints, "EarL", CFrame.Angles(earPin + earTwitch, 0, -0.05), 0.92)
+			blendJoint(joints, "EarR", CFrame.Angles(earPin - earTwitch * 0.6, 0, 0.05), 0.92)
 		else
 			local bob = math.sin(t * (4.2 + speedNorm * 7.5)) * (0.14 + speedNorm * 0.18)
 			blendJoint(joints, "EarL", CFrame.Angles(-0.16 * speedNorm, 0, -0.10 + bob), 0.92)
 			blendJoint(joints, "EarR", CFrame.Angles(-0.16 * speedNorm, 0, 0.10 - bob), 0.92)
 		end
+	end
+
+	if archetype == "OriginalX" then
+		applyOriginalXFingerAndQuillRig(joints, owner, t, hSpeed)
 	end
 
 	if joints.Antenna ~= nil then
@@ -1481,11 +1952,45 @@ local function applySecondaryBones(joints: JointMap, owner: Player, archetype: s
 	if joints.Jaw ~= nil then
 		local pursuitState = owner:GetAttribute("CrimsonPursuitState")
 		if pursuitState == nil then
-			local breath = if archetype == "Mimic_TrueForm"
-				then 0.20 + math.abs(math.sin(t * 4.5)) * 0.24
-				elseif archetype == "OriginalX" then 0.09 + math.abs(math.sin(t * 3.0)) * 0.13
-				else 0.05 + math.abs(math.sin(t * 2.4)) * 0.07
-			blendJoint(joints, "Jaw", CFrame.Angles(breath, 0, 0), 0.72)
+			if archetype == "OriginalX" then
+				local runFlight = if owner == player then origXRunFlightBlend else (remoteOrigXRunFlight[owner] or 0)
+				-- 1) Periodic slow eerie idle mouth open & close every ~4.5s
+				local cycle = (t + (owner.UserId % 7) * 0.37) % 4.5
+				local idleJaw = 0.02 + math.abs(math.sin(t * 2.2)) * 0.04
+				if cycle < 1.35 then
+					local pulse = math.sin((cycle / 1.35) * math.pi) ^ 1.4
+					idleJaw = math.max(idleJaw, 0.03 + pulse * 0.44)
+				end
+				-- 2) Proximity mouth widening: opens progressively wider as OriginalX closes in on a survivor (or bot)
+				local proxJaw = 0
+				local ownerChar = owner.Character
+				local ownerRoot = if ownerChar then ownerChar:FindFirstChild("HumanoidRootPart") else nil
+				if ownerRoot ~= nil and ownerRoot:IsA("BasePart") then
+					local preyPos, dist = findOriginalXNearestPrey(owner, ownerRoot.Position, ORIGINALX_JAW_PROX_FAR)
+					if preyPos ~= nil then
+						local prox = math.clamp(
+							(ORIGINALX_JAW_PROX_FAR - dist) / math.max(1, ORIGINALX_JAW_PROX_FAR - ORIGINALX_JAW_PROX_CLOSE),
+							0,
+							1
+						)
+						local shapedProx = prox ^ 1.1
+						proxJaw = shapedProx * 0.88 + shapedProx * math.sin(t * 19) * 0.05
+					end
+				end
+				-- 3) High-speed Q-style flight snarl
+				local flightJaw = runFlight * (0.48 + math.sin(t * 18) * 0.06)
+
+				local targetJaw = math.max(idleJaw, proxJaw, flightJaw)
+				local prevJaw = origXJawAngle[owner] or targetJaw
+				local smoothJaw = prevJaw + (targetJaw - prevJaw) * 0.16
+				origXJawAngle[owner] = smoothJaw
+				blendJoint(joints, "Jaw", CFrame.Angles(-smoothJaw, 0, 0), 0.94)
+			else
+				local breath = if archetype == "Mimic_TrueForm"
+					then 0.20 + math.abs(math.sin(t * 4.5)) * 0.24
+					else 0.05 + math.abs(math.sin(t * 2.4)) * 0.07
+				blendJoint(joints, "Jaw", CFrame.Angles(breath, 0, 0), 0.72)
+			end
 		end
 	end
 end
@@ -1521,7 +2026,7 @@ local SKILL_CAST_POSES: { [string]: { any } } = {
 	EmeraldLink = { "EmeraldLink", 0.70 },
 	TelekineticPush = { "WavePush", 0.48 },
 	-- Killer kits (Crimson Pursuit and Black Sun Awakening have their own continuous poses)
-	GodsTrickery = { "MockBow", 0.70 },
+	GodsTrickery = { "GodsTrickeryAscend", 0.50 },
 	CrimsonSpin = { "SpinDash", 0.46 },
 	StaticMirage = { "GlitchTwitch", 0.60 },
 	VoidShockwave = { "VoidStomp", 0.60 },
@@ -1600,16 +2105,30 @@ local function applyMorphStance(joints: JointMap, archetype: string, t: number, 
 		blendJoint(joints, "LeftKnee", CFrame.Angles(-0.34 - moveT * 0.22, 0, 0), weight)
 		blendJoint(joints, "RightHip", CFrame.Angles(legTrail - 0.08 - math.sin(t * 2.2) * 0.12, 0, 0.08), weight)
 		blendJoint(joints, "RightKnee", CFrame.Angles(-0.42 - moveT * 0.16, 0, 0), weight)
-	elseif archetype == "OriginalX" or archetype == "ClassicX" or archetype == "Mimic_TrueForm" or archetype == "AncientX" then
+	elseif archetype == "OriginalX" then
+		-- OriginalX idle stance: arms lowered straight down at sides, head bowed forward/down
+		-- (dynamic eyes look straight forward out from under the bowed brow!)
+		local breathe = math.sin(t * 2.3) * 0.036
+		local headRoll = 0.07 + math.sin(t * 1.45) * 0.04
+		blendJoint(joints, "Root", CFrame.new(0, -0.06 + breathe * 0.45, 0), weight)
+		blendJoint(joints, "Waist", CFrame.Angles(-0.14 - breathe * 0.75, 0, 0), weight)
+		blendJoint(joints, "Neck", CFrame.Angles(-0.34 - breathe * 0.55, 0, headRoll), weight)
+		blendJoint(joints, "LeftShoulder", CFrame.Angles(-0.06 + breathe * 0.55, 0, -0.24), weight)
+		blendJoint(joints, "LeftElbow", CFrame.Angles(0.10 + breathe * 0.30, 0, 0), weight)
+		blendJoint(joints, "RightShoulder", CFrame.Angles(-0.06 - breathe * 0.55, 0, 0.24), weight)
+		blendJoint(joints, "RightElbow", CFrame.Angles(0.10 - breathe * 0.30, 0, 0), weight)
+		blendJoint(joints, "LeftHip", CFrame.Angles(0.06, 0, -0.10), weight)
+		blendJoint(joints, "LeftKnee", CFrame.Angles(-0.12, 0, 0), weight)
+		blendJoint(joints, "RightHip", CFrame.Angles(-0.04, 0, 0.10), weight)
+		blendJoint(joints, "RightKnee", CFrame.Angles(-0.10, 0, 0), weight)
+	elseif archetype == "ClassicX" or archetype == "Mimic_TrueForm" or archetype == "AncientX" then
 		local breathe = math.sin(t * 2.5) * 0.042
 		local isBeast = archetype == "Mimic_TrueForm" or archetype == "AncientX"
-		local hunch = if isBeast then -0.26 elseif archetype == "OriginalX" then -0.18 else -0.12
+		local hunch = if isBeast then -0.26 else -0.12
 		local armSpread = if isBeast then 0.34 else 0.20
-		-- Uncanny horror head twitch (ClassicX 16-bit snap / OriginalX creepy head cock!)
+		-- Uncanny horror head twitch (ClassicX 16-bit snap!)
 		local headRoll = math.sin(t * 1.1) * 0.07
-		if archetype == "OriginalX" then
-			headRoll = 0.14 + math.sin(t * 1.7) * 0.06
-		elseif archetype == "ClassicX" and (t % 3.1) < 0.08 then
+		if archetype == "ClassicX" and (t % 3.1) < 0.08 then
 			headRoll = math.sin(t * 90) * 0.28
 		end
 		blendJoint(joints, "Root", CFrame.new(0, -0.08 + breathe * 0.6, 0), weight)
@@ -1792,6 +2311,74 @@ local function strideScale(character: Model): number
 		return 1
 	end
 	return scale ^ 0.6
+end
+
+-- OriginalX 2-stage locomotion:
+--   1) Stalking walk (< 37.5 st/s): wide-spread arms & slightly wide-stanced heavy steps
+--   2) High-speed flight (37.5 -> 41.8+ st/s): smooth transition into Q-style predatory dive-flight!
+local function updateOriginalXRunFlight(cur: number, hSpeed: number, active: boolean, dt: number): number
+	local target = if active
+		then math.clamp(
+			(hSpeed - ORIGINALX_FLIGHT_START_SPEED)
+				/ math.max(0.5, ORIGINALX_FLIGHT_FULL_SPEED - ORIGINALX_FLIGHT_START_SPEED),
+			0,
+			1
+		)
+		else 0
+	-- Smoothstep for silky takeoff/landing; clean liftoff (5.2) into full Q-flight, crisp touchdown (8.5)
+	local shaped = target * target * (3 - 2 * target)
+	local rate = if shaped > cur then 5.2 else 8.5
+	return cur + (shaped - cur) * expAlpha(rate, dt)
+end
+
+local function applyOriginalXLocomotion(joints: JointMap, phase: number, t: number, weight: number, flightBlend: number)
+	if weight <= 0.005 then
+		return
+	end
+	local s = math.sin(phase)
+	local c = math.cos(phase)
+
+	-- Stage 1: Unsettling wide-armed, slightly wide-stanced stalking horror walk
+	local lift = math.abs(c) ^ 1.6
+	local walkRootY = -0.16 + lift * 0.24
+	local sway = s * 0.10
+	local headRoll = 0.17 + math.sin(t * 1.9) * 0.05
+
+	blendJoint(joints, "Root", CFrame.new(0, walkRootY, 0) * CFrame.Angles(-0.14, -s * 0.09, sway), weight)
+	blendJoint(joints, "Waist", CFrame.Angles(-0.16, s * 0.20, -sway * 0.55), weight)
+	blendJoint(joints, "Neck", CFrame.Angles(0.24, -s * 0.10, headRoll), weight)
+
+	-- Arms held spread wide outward with menacing curved claws swaying gently with each step
+	blendJoint(joints, "LeftShoulder", CFrame.Angles(0.24 - s * 0.26, -0.10, -0.82 - math.abs(c) * 0.06), weight)
+	blendJoint(joints, "LeftElbow", CFrame.Angles(0.50 + math.max(0, s) * 0.16, 0, 0), weight)
+	blendJoint(joints, "RightShoulder", CFrame.Angles(0.24 + s * 0.26, 0.10, 0.82 + math.abs(c) * 0.06), weight)
+	blendJoint(joints, "RightElbow", CFrame.Angles(0.50 + math.max(0, -s) * 0.16, 0, 0), weight)
+
+	-- Slightly spread legs taking deliberate predatory strides
+	local stride = 0.64
+	local kneeL = -math.max(0, s) * 0.78 - 0.14
+	local kneeR = -math.max(0, -s) * 0.78 - 0.14
+	blendJoint(joints, "LeftHip", CFrame.Angles(s * stride + 0.06, 0, -0.24), weight)
+	blendJoint(joints, "LeftKnee", CFrame.Angles(kneeL, 0, 0), weight)
+	blendJoint(joints, "RightHip", CFrame.Angles(-s * stride + 0.06, 0, 0.24), weight)
+	blendJoint(joints, "RightKnee", CFrame.Angles(kneeR, 0, 0), weight)
+
+	-- Stage 2: Smooth blend into Q-skill Crimson Pursuit predatory dive-flight above threshold speed
+	local fw = weight * math.clamp(flightBlend, 0, 1)
+	if fw > 0.005 then
+		local wave = math.sin(t * 14) * 0.06
+		blendJoint(joints, "Root", CFrame.new(0, 0.85 + wave, 0) * CFrame.Angles(-0.88, 0, wave * 0.8), fw)
+		blendJoint(joints, "Waist", CFrame.Angles(-0.22, -0.26, 0), fw)
+		blendJoint(joints, "Neck", CFrame.Angles(0.86, 0.20, 0), fw)
+		blendJoint(joints, "RightShoulder", CFrame.Angles(2.22, -0.12, 0.10), fw)
+		blendJoint(joints, "RightElbow", CFrame.Angles(0.12, 0, 0), fw)
+		blendJoint(joints, "LeftShoulder", CFrame.Angles(-1.28, 0.18, -0.44), fw)
+		blendJoint(joints, "LeftElbow", CFrame.Angles(0.36, 0, 0), fw)
+		blendJoint(joints, "LeftHip", CFrame.Angles(-0.48 + wave, 0, -0.12), fw)
+		blendJoint(joints, "LeftKnee", CFrame.Angles(-0.72, 0, 0), fw)
+		blendJoint(joints, "RightHip", CFrame.Angles(0.18 - wave, 0, 0.12), fw)
+		blendJoint(joints, "RightKnee", CFrame.Angles(-0.58, 0, 0), fw)
+	end
 end
 
 local function applyLocomotion(joints: JointMap, archetype: string, phase: number, weight: number, isSuper: boolean, ringBoostOn: boolean, hSpeed: number)
@@ -2019,9 +2606,10 @@ local function applyKillerSwing(joints: JointMap, alpha: number, archetype: stri
 		lPitch = 0.56 * (1 - p)
 	end
 
+	local jawSign = if archetype == "OriginalX" then -1 else 1
 	blendJoint(joints, "Waist", CFrame.Angles(-0.24 * w, twist, 0), w)
 	blendJoint(joints, "Neck", CFrame.Angles(0.14 * w, -twist * 0.65, 0), w)
-	blendJoint(joints, "Jaw", CFrame.Angles(0.46 * w, 0, 0), w)
+	blendJoint(joints, "Jaw", CFrame.Angles(0.46 * w * jawSign, 0, 0), w)
 	blendJoint(joints, "RightShoulder", CFrame.Angles(rPitch, twist * 0.4, rRoll), w)
 	blendJoint(joints, "RightElbow", CFrame.Angles(0.56, 0, 0), w)
 	blendJoint(joints, "LeftShoulder", CFrame.Angles(lPitch, 0, -0.34), w)
@@ -2104,6 +2692,8 @@ function AnimationController.Start()
 		idleStanceWeight = 0
 		crawlWeight = 0
 		channelWeight = 0
+		origXFlightWeight = 0
+		origXRunFlightBlend = 0
 		task.spawn(loadTracksForCharacter, character)
 	end)
 
@@ -2231,6 +2821,9 @@ function AnimationController.Start()
 				remotePrevPos[other] = nil
 				remoteSmoothSpeed[other] = nil
 				remoteCrawlW[other] = nil
+				remoteOrigXFlightW[other] = nil
+				remoteOrigXRunFlight[other] = nil
+				origXJawAngle[other] = nil
 				remotePrevState[other] = nil
 				remoteFallAt[other] = nil
 				continue
@@ -2300,7 +2893,7 @@ function AnimationController.Start()
 			local stunnedUntil = other:GetAttribute("StunnedUntil")
 
 			if pursuitState == "Telegraph" or pursuitState == "Flying" then
-				applyCrimsonPursuitPose(oJoints, pursuitState :: string, elapsedTime)
+				applyCrimsonPursuitPose(oJoints, pursuitState :: string, elapsedTime, arch)
 			elseif type(mimicTrans) == "number" and sNow < mimicTrans then
 				applyMimicTransformPose(oJoints, elapsedTime)
 			elseif (type(spinJump) == "number" and sNow < spinJump) or (type(spinDash) == "number" and sNow < spinDash) then
@@ -2315,7 +2908,12 @@ function AnimationController.Start()
 					applySurvivorFall(oJoints, fallAlpha, true)
 				end
 			else
-				if not oGrounded and arch ~= "CursedPlush" then
+				local wantRemoteOrigXFlight = arch == "OriginalX" and other:GetAttribute("KillerStealth") == true
+				local rOrigXW = remoteOrigXFlightW[other] or 0
+				rOrigXW += ((if wantRemoteOrigXFlight then 1 else 0) - rOrigXW) * expAlpha(8, safeDt)
+				remoteOrigXFlightW[other] = rOrigXW
+
+				if not oGrounded and arch ~= "CursedPlush" and rOrigXW < 0.5 then
 					if oSuper and (oVel.Y > 2 or arch == "Overdrive") then
 						applySuperFlightPose(oJoints, arch, elapsedTime, oVel.Y, oSpeed, 0.98)
 					else
@@ -2329,18 +2927,34 @@ function AnimationController.Start()
 							applyMorphStance(oJoints, arch, elapsedTime, oSpeed, baseW)
 						end
 					end
-					if oEntry.HasBones and oSpeed > 2.2 and arch ~= "CursedPlush" then
+					if oEntry.HasBones and oSpeed > 2.2 and arch ~= "CursedPlush" and rOrigXW < 0.85 then
 						local cadence = math.clamp(oSpeed * (if oRingBoost then 0.56 else 0.44), 8.5, 28.0) / strideScale(otherChar)
 						local rp = (remoteRunPhase[other] or 0) + cadence * safeDt
 						remoteRunPhase[other] = rp
-						applyLocomotion(oJoints, arch, rp, math.clamp((oSpeed - 1.4) / 10, 0, 1), oSuper, oRingBoost, oSpeed)
+						local moveW = math.clamp((oSpeed - 1.4) / 10, 0, 1) * (1 - rOrigXW)
+						if arch == "OriginalX" then
+							local rf = updateOriginalXRunFlight(remoteOrigXRunFlight[other] or 0, oSpeed, true, safeDt)
+							remoteOrigXRunFlight[other] = rf
+							applyOriginalXLocomotion(oJoints, rp, elapsedTime, moveW, rf)
+						else
+							remoteOrigXRunFlight[other] = nil
+							applyLocomotion(oJoints, arch, rp, moveW, oSuper, oRingBoost, oSpeed)
+						end
 						if oState == "Injured" and not oSuper then
 							applyInjuredLimpOverlay(oJoints, elapsedTime, oSpeed)
 						end
-					elseif oState == "Injured" and not oSuper and oSpeed > 2.2 then
-						-- Plain avatars: limp on top of Animate's run (the InjuredRun track is local only).
-						applyInjuredLimpOverlay(oJoints, elapsedTime, oSpeed)
+					else
+						if arch == "OriginalX" then
+							remoteOrigXRunFlight[other] = updateOriginalXRunFlight(remoteOrigXRunFlight[other] or 0, 0, false, safeDt)
+						end
+						if oState == "Injured" and not oSuper and oSpeed > 2.2 then
+							-- Plain avatars: limp on top of Animate's run (the InjuredRun track is local only).
+							applyInjuredLimpOverlay(oJoints, elapsedTime, oSpeed)
+						end
 					end
+				end
+				if rOrigXW > 0.01 then
+					applyOriginalXStealthFlightPose(oJoints, elapsedTime, oSpeed, rOrigXW)
 				end
 				-- Getting up after a rescue: the crawl fades out over the normal pose.
 				if crawlW > 0.01 then
@@ -2411,7 +3025,7 @@ function AnimationController.Start()
 		-- Full-body priority overrides
 		local myPursuit = player:GetAttribute("CrimsonPursuitState")
 		if myPursuit == "Telegraph" or myPursuit == "Flying" then
-			applyCrimsonPursuitPose(joints, myPursuit :: string, elapsedTime)
+			applyCrimsonPursuitPose(joints, myPursuit :: string, elapsedTime, archetype)
 			return
 		end
 		local myMimicTrans = player:GetAttribute("MimicTransformingUntil")
@@ -2486,12 +3100,20 @@ function AnimationController.Start()
 			applyMorphStance(joints, archetype, elapsedTime, hSpeed, idleStanceWeight * (if isPlush then 0.96 else 0.94))
 		end
 
+		-- OriginalX [E] God's Trickery: continuous hovering/gliding flight pose during 6s stealth
+		local wantOrigXFlight = not locked
+			and archetype == "OriginalX"
+			and player:GetAttribute("KillerStealth") == true
+			and not isLooping
+		origXFlightWeight += ((if wantOrigXFlight then 1 else 0) - origXFlightWeight) * expAlpha(8, safeDt)
+
 		-- Character-Distinct Locomotion (Air-Shoe Skate / Hover Glide / Jet Sprint / Heavy Charge!)
 		local ringBoostOn = player:GetAttribute("RingBoostActive") == true
 		local wantMove = not locked
 			and state ~= "Downed"
 			and not isPlush
 			and not isHovering
+			and not wantOrigXFlight
 			and (grounded or isLooping)
 			and (
 				MovementController.IsSprinting()
@@ -2503,10 +3125,19 @@ function AnimationController.Start()
 				or hSpeed > GameConfigs.Movement.SurvivorWalkSpeed * (if sprintWeight > 0.5 then 1.04 else 1.12)
 			)
 		sprintWeight += ((if wantMove then 1 else 0) - sprintWeight) * expAlpha(14, safeDt)
+		if archetype == "OriginalX" then
+			origXRunFlightBlend = updateOriginalXRunFlight(origXRunFlightBlend, hSpeed, wantMove, safeDt)
+		else
+			origXRunFlightBlend = 0
+		end
 		if sprintWeight > 0.01 then
 			local cadence = math.clamp(hSpeed * (if ringBoostOn then 0.56 else 0.44), 8.5, 28.0) / strideScale(char)
 			runPhase += cadence * safeDt
-			applyLocomotion(joints, archetype, runPhase, sprintWeight, isSuper, ringBoostOn, hSpeed)
+			if archetype == "OriginalX" then
+				applyOriginalXLocomotion(joints, runPhase, elapsedTime, sprintWeight, origXRunFlightBlend)
+			else
+				applyLocomotion(joints, archetype, runPhase, sprintWeight, isSuper, ringBoostOn, hSpeed)
+			end
 		end
 		if state == "Injured" and not isSuper and hSpeed > 2 and grounded and not locked then
 			applyInjuredLimpOverlay(joints, elapsedTime, hSpeed)
@@ -2527,12 +3158,17 @@ function AnimationController.Start()
 		local wantJumpAir = not locked
 			and state ~= "Downed"
 			and not isPlush
+			and not wantOrigXFlight
 			and not grounded
 			and not isLooping
 			and not wantFlight
 		jumpAirWeight += ((if wantJumpAir then 1 else 0) - jumpAirWeight) * expAlpha(13, safeDt)
 		if jumpAirWeight > 0.01 then
 			applyJumpAir(joints, root.AssemblyLinearVelocity.Y, jumpAirWeight)
+		end
+
+		if origXFlightWeight > 0.01 then
+			applyOriginalXStealthFlightPose(joints, elapsedTime, hSpeed, origXFlightWeight)
 		end
 
 		-- Guardian Counter Guard active parry stance
@@ -2571,6 +3207,11 @@ function AnimationController.Start()
 
 		-- Secondary Live Bones (Tail, Twin Tails rotor, Rabbit Ears glide, Antenna bob, Jaw!)
 		applySecondaryBones(joints, player, archetype, elapsedTime, hSpeed)
+	end)
+
+	-- Live post-skinning eye tracking for OriginalX (stares horizontally forward in bowed idle; tracks nearest prey in chase)
+	RunService.RenderStepped:Connect(function(dt: number)
+		updateOriginalXDynamicEyes(math.clamp(dt, 0.001, 0.05))
 	end)
 end
 

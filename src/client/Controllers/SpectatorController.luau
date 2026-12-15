@@ -46,8 +46,12 @@ local function getAliveTargets(): { Player }
 end
 
 local function restoreOwnCamera()
+	local wasSpectating = spectating
 	spectating = false
 	bar.Visible = false
+	if not wasSpectating or player:GetAttribute("VictorySceneActive") == true then
+		return
+	end
 	local cam = workspace.CurrentCamera
 	local char = player.Character
 	local hum = if char then char:FindFirstChildOfClass("Humanoid") else nil

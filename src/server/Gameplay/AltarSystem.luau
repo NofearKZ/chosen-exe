@@ -2,7 +2,7 @@
 --[[
 	AltarSystem (server, one instance per match)
 
-	Workspace.Altars holds 9-10 altars (Models with a PrimaryPart, or single BaseParts).
+	Workspace.Altars holds 7 altars (Models with a PrimaryPart, or single BaseParts).
 	Restoring 7 of them (GameConfigs.Match.EmeraldsRequired) starts the final phase.
 
 	Charging: survivors hold the interaction (AltarInteract) within range.
@@ -181,6 +181,7 @@ function AltarSystem.new(context: AltarContext): AltarSystem
 		_destroyed = false,
 	} :: AltarFields, AltarSystem)
 
+	workspace:SetAttribute("EmeraldsClaimed", false)
 	for _, altar in altars do
 		altar.Instance:SetAttribute("AltarId", altar.Id)
 		altar.Instance:SetAttribute("Completed", false)
@@ -237,8 +238,11 @@ function AltarSystem._complete(self: AltarSystem, altar: Altar)
 
 	local visual = altar.VisualPart
 	if visual ~= nil then
-		visual.Color = Color3.fromRGB(40, 255, 120)
-		visual.Material = Enum.Material.Neon
+		local emColorAttr = altar.Instance:GetAttribute("EmeraldColor")
+		visual.Color = if typeof(emColorAttr) == "Color3" then emColorAttr else Color3.fromRGB(40, 255, 120)
+		visual.Material = Enum.Material.Glass
+		visual.Transparency = 0.08
+		visual.Reflectance = 0.3
 	end
 
 	for player, altarId in table.clone(self._chargers) do
@@ -542,6 +546,7 @@ function AltarSystem.Destroy(self: AltarSystem)
 	end
 	self:Stop()
 	self._destroyed = true
+	workspace:SetAttribute("EmeraldsClaimed", false)
 	for _, altar in self._altars do
 		local visual = altar.VisualPart
 		if visual ~= nil then
@@ -551,6 +556,8 @@ function AltarSystem.Destroy(self: AltarSystem)
 			if altar.OriginalMaterial ~= nil then
 				visual.Material = altar.OriginalMaterial
 			end
+			visual.Transparency = 0
+			visual.Reflectance = 0.14
 		end
 		for _, name in ATTRIBUTES do
 			altar.Instance:SetAttribute(name, nil)

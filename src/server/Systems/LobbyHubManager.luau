@@ -79,7 +79,21 @@ local function placeStatue(rank: number, userId: number?, displayName: string?, 
 		return
 	end
 	local uid = userId or 0
-	if statueOwners[rank] == uid or statueBusy[rank] then
+	if statueOwners[rank] == uid then
+		-- Same player still holds this Hall of Fame rank: refresh their live MMR on the nameplate!
+		if uid > 0 then
+			local existingPlate = spot:FindFirstChild("NamePlate")
+			local existingLabel = if existingPlate then existingPlate:FindFirstChildOfClass("TextLabel") else nil
+			if existingLabel ~= nil then
+				local labelName = displayName or resolveDisplayName(uid)
+				existingLabel.Text = if bestMMR ~= nil and bestMMR > 0
+					then `#{rank} {labelName} ({bestMMR})`
+					else `#{rank} {labelName}`
+			end
+		end
+		return
+	end
+	if statueBusy[rank] then
 		return
 	end
 	statueBusy[rank] = true

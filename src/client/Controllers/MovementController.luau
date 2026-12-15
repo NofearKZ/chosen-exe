@@ -84,13 +84,13 @@ local SPRING_COOLDOWN_SECONDS = 0.55
 local BOOST_COOLDOWN_SECONDS = 0.45
 local BOOST_PAD_STAND_SLACK = 1.5 -- studs above standing height that still count as on the pad
 local BOOST_TAPER_SECONDS = 0.3
-local LOOP_COOLDOWN_SECONDS = 0.55
-local LOOP_ENTER_MIN_SPEED = 28
-local LOOP_ENTRY_WINDOW = 0.9 -- radians from the loop's foot where a ride may start (never on top of the arch)
+local LOOP_COOLDOWN_SECONDS = 0.65
+local LOOP_ENTER_MIN_SPEED = 35 -- requires sprint (39), boost pad (70+) or killer speed; walking (26) won't engage
+local LOOP_DEFAULT_DURATION = 1.32
+local LOOP_DEFAULT_EXIT_SPEED = 84
+local LAUNCH_RAMP_COOLDOWN_SECONDS = 0.55
 local SPRING_FORWARD_MIN_SPEED = 12 -- tilted springs with more forward speed than this hold it briefly
 local SPRING_FORWARD_HOLD_SECONDS = 0.25
-local LOOP_STALL_MIN_SPEED = 22
-local LOOP_JUMP_OFF_IMPULSE = 48
 
 -- Physics feel tuning (run build-up rates live in GameConfigs.Movement)
 local SPEED_DECEL_RATE = 9.0 -- smooth natural deceleration
@@ -130,6 +130,7 @@ local flightProfileKey = ""
 local airSpeedMultiplier = 1 -- horizontal speed factor while flying (Aerial Supers)
 local lastSpringAt = 0
 local lastBoostAt = 0
+local lastLaunchRampAt = 0
 local lastLoopAt = 0
 local looping = false
 local loopProgress = -1
@@ -151,25 +152,23 @@ local ringBoostKeyHeld = false
 local hoverAttachment: Attachment? = nil
 local hoverForce: VectorForce? = nil
 
--- Free-physics 360° helical loop adhesion state (zero scripted rail!)
+-- Automatic scripted 360° helical loop ride state
 local activeLoopModel: Model? = nil
 local loopBaseCF = CFrame.identity
 local loopRadius = 30
 local loopLateralShift = 18
+local loopEntryLength = 24
 local loopDir = 1
-local loopTheta = 0
-local loopStartTheta = 0
+local loopDuration = LOOP_DEFAULT_DURATION
+local loopExitSpeed = LOOP_DEFAULT_EXIT_SPEED
+local loopStartedAt = 0
+local loopStartLocalPos = Vector3.zero
 local loopEntryForward = Vector3.new(0, 0, -1)
 local loopNormal = Vector3.yAxis
 local loopTangent = Vector3.new(0, 0, -1)
 local loopSpeed = 0
-local loopAngleAccum = 0
-local loopLostSurfaceAt = 0
 local loopAttachment: Attachment? = nil
 local loopForce: VectorForce? = nil
-local loopRayParams = RaycastParams.new()
-loopRayParams.FilterType = Enum.RaycastFilterType.Include
-loopRayParams.IgnoreWater = true
 
 -- Smooth physics, slope, coyote/buffer, and landing state
 local smoothedWalkSpeed = MovementConfig.SurvivorWalkSpeed * MovementConfig.RunStartFraction
@@ -741,22 +740,44 @@ end
 -- Vaulting
 --------------------------------------------------------------------------------
 
-local function findVaultTarget(root: BasePart, range: number?): (BasePart?, Vector3?)
+local function findVaultTarget(humanoid: Humanoid, root: BasePart, range: number?): (BasePart?, Vector3?)
 	local look = flat(root.CFrame.LookVector)
 	if look.Magnitude < 0.01 then
 		return nil, nil
 	end
 	look = look.Unit
+	local folder = workspace:FindFirstChild(GameConfigs.World.Barriers)
+	if folder == nil then
+		return nil, nil
+	end
+	local feetY = root.Position.Y - (humanoid.HipHeight + root.Size.Y * 0.5)
 	local best: BasePart? = nil
 	local bestPoint: Vector3? = nil
 	local bestDistance = range or MovementConfig.VaultRange
-	for _, part in partsIn(GameConfigs.World.Barriers) do
+	for _, child in folder:GetChildren() do
+		local part: BasePart? = if child:IsA("BasePart")
+			then child
+			elseif child:IsA("Model") then child.PrimaryPart or child:FindFirstChildWhichIsA("BasePart")
+			else nil
+		if part == nil or not part.CanCollide or part.Size.Y < 1.2 then
+			continue
+		end
+		-- Strict vertical plane check: barrier must sit on the SAME floor plane as the player's feet!
+		-- Prevents triggering vault when jumping on a bridge, deck, or rock above/below the barrier.
+		local halfY = part.Size.Y * 0.5
+		local bottom = part.Position.Y - halfY
+		local top = part.Position.Y + halfY
+		if feetY < bottom - 2.2 or feetY > top - 0.65 or (top - feetY) > 5.5 then
+			continue
+		end
 		local point = closestPointOnPart(part, root.Position)
+		if math.abs(point.Y - root.Position.Y) > 4.5 then
+			continue
+		end
 		local offset = flat(point - root.Position)
 		local distance = offset.Magnitude
-		local top = part.Position.Y + part.Size.Y / 2
 		local facing = distance < 0.5 or look:Dot(offset.Unit) > 0.5
-		if distance <= bestDistance and facing and top - (root.Position.Y - 3) < 6 then
+		if distance <= bestDistance and facing then
 			best = part
 			bestPoint = point
 			bestDistance = distance
@@ -823,38 +844,14 @@ local function onVaultAction(_name: string, inputState: Enum.UserInputState, _in
 		return Enum.ContextActionResult.Pass
 	end
 
-	-- 0. Free Jump-Off while riding a physics 360° loop!
+	-- 0. Scripted 360° loop runs automatically to completion (prevent accidental mid-loop drops)
 	if looping then
-		looping = false
-		activeLoopModel = nil
-		loopProgress = -1
-		lastLoopAt = os.clock()
-		if loopForce ~= nil then
-			loopForce.Enabled = false
-		end
-		humanoid.PlatformStand = false
-		humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
-		local jumpVel = loopNormal * LOOP_JUMP_OFF_IMPULSE + loopTangent * math.max(loopSpeed * 0.85, 22)
-		local flatLook = flat(loopTangent)
-		local uprightLook = if flatLook.Magnitude > 0.05 then flatLook.Unit else Vector3.new(0, 0, -1)
-		root.CFrame = CFrame.lookAt(root.Position + loopNormal * 0.5, root.Position + loopNormal * 0.5 + uprightLook)
-		root.AssemblyLinearVelocity = jumpVel
-		root.AssemblyAngularVelocity = Vector3.zero
-		jumpedSinceGrounded = true
-		jumpCutUntil = 0
-		emitMovementEvent("Jump", { Position = root.Position })
-		emitMovementEvent("LoopExit", {
-			Position = root.Position,
-			Speed = jumpVel.Magnitude,
-			Direction = uprightLook,
-			Reason = "Jump",
-		})
 		return Enum.ContextActionResult.Sink
 	end
 
-	-- 1. Try Vault first if Survivor & grounded next to a barrier
+	-- 1. Try Vault first if Survivor & grounded next to a barrier on the same floor plane
 	if not vaulting and not looping and not isSuper() and isSurvivorRole() and humanoid.FloorMaterial ~= Enum.Material.Air then
-		local barrier, closest = findVaultTarget(root)
+		local barrier, closest = findVaultTarget(humanoid, root)
 		if barrier ~= nil and closest ~= nil then
 			vault(root, barrier, closest)
 			return Enum.ContextActionResult.Sink
@@ -917,7 +914,18 @@ local function updateSprings(humanoid: Humanoid, root: BasePart)
 				local speed = numberAttribute(spring, "LaunchSpeed", MovementConfig.SpringLaunchSpeed)
 					* MovementConfig.SpringLaunchMultiplier
 				humanoid:ChangeState(Enum.HumanoidStateType.Freefall)
-				local launchDir = springDirection(spring)
+				local baseDir = springDirection(spring)
+				local lookFlat = flat(root.CFrame.LookVector)
+				local launchDir: Vector3
+				if lookFlat.Magnitude > 0.05 then
+					local facing = lookFlat.Unit
+					local baseHoriz = flat(baseDir).Magnitude
+					local horizRatio = math.max(baseHoriz, 0.42)
+					local upRatio = math.clamp(baseDir.Y, 0.65, 0.91)
+					launchDir = (Vector3.new(0, upRatio, 0) + facing * horizRatio).Unit
+				else
+					launchDir = baseDir
+				end
 				root.AssemblyLinearVelocity = launchDir * speed
 				-- Tilted spring: hold the forward part of the launch briefly, or Humanoid air
 				-- control eats it at once and the spring feels weak.
@@ -1002,6 +1010,73 @@ local function updateBoostPads(humanoid: Humanoid, root: BasePart)
 	end
 end
 
+local function updateLaunchRamps(humanoid: Humanoid, root: BasePart)
+	local clock = os.clock()
+	if clock - lastLaunchRampAt < LAUNCH_RAMP_COOLDOWN_SECONDS then
+		return
+	end
+	local vert = workspace:FindFirstChild("ArenaVerticality")
+	if vert == nil then
+		return
+	end
+	local vel = root.AssemblyLinearVelocity
+	local flatVel = flat(vel)
+	local effSpeed = flatVel.Magnitude
+	if boostVelocity ~= nil and clock < boostTaperUntil then
+		effSpeed = math.max(effSpeed, flat(boostVelocity).Magnitude)
+	end
+	if effSpeed < 22 then
+		return
+	end
+	for _, model in vert:GetChildren() do
+		if model:IsA("Model") and string.sub(model.Name, 1, 11) == "LaunchRamp_" then
+			local lip = model:FindFirstChild("LaunchLip")
+			if lip ~= nil and lip:IsA("BasePart") then
+				local localPos = lip.CFrame:PointToObjectSpace(root.Position)
+				local half = lip.Size * 0.5
+				if
+					math.abs(localPos.X) <= half.X + 1.2
+					and math.abs(localPos.Z) <= half.Z + 3.2
+					and localPos.Y >= -2.5
+					and localPos.Y <= 7.5
+				then
+					local rb = model:FindFirstChild("RampBody")
+					local launchFlat = if rb ~= nil and rb:IsA("BasePart")
+						then flat(-rb.CFrame.LookVector)
+						else flat(-lip.CFrame.LookVector)
+					if launchFlat.Magnitude < 0.05 then
+						continue
+					end
+					launchFlat = launchFlat.Unit
+					-- Only launch when running UP the ramp (toward the lip), not walking backward off it!
+					local runDir = if flatVel.Magnitude > 4 then flatVel.Unit else flat(root.CFrame.LookVector)
+					if runDir.Magnitude > 0.05 and runDir.Unit:Dot(launchFlat) < 0.2 then
+						continue
+					end
+
+					lastLaunchRampAt = clock
+					jumpCutUntil = 0
+					jumpedSinceGrounded = true
+
+					local upSpeed = numberAttribute(lip, "LaunchUpSpeed", 96)
+					local fwdSpeed = numberAttribute(lip, "LaunchForwardSpeed", 78)
+					humanoid:ChangeState(Enum.HumanoidStateType.Freefall)
+					root.AssemblyLinearVelocity = launchFlat * fwdSpeed + Vector3.new(0, upSpeed, 0)
+					boostVelocity = launchFlat * fwdSpeed
+					boostHoldUntil = clock + 0.32
+					boostTaperUntil = boostHoldUntil + BOOST_TAPER_SECONDS
+					emitMovementEvent("SpringLaunch", {
+						Position = lip.Position,
+						Speed = math.sqrt(upSpeed * upSpeed + fwdSpeed * fwdSpeed),
+						Direction = (launchFlat * fwdSpeed + Vector3.new(0, upSpeed, 0)).Unit,
+					})
+					return
+				end
+			end
+		end
+	end
+end
+
 local function ensureLoopForce(root: BasePart): VectorForce
 	local att = loopAttachment
 	local vf = loopForce
@@ -1025,7 +1100,26 @@ local function ensureLoopForce(root: BasePart): VectorForce
 	return vf :: VectorForce
 end
 
-local function exitPhysicsLoop(humanoid: Humanoid, root: BasePart, reason: string)
+local function computeLocalHelixPoint(theta: number, R: number, S: number): (Vector3, Vector3, Vector3)
+	local frac = theta / (2 * math.pi)
+	local surf = Vector3.new(-S * 0.5 + S * frac, R * (1 - math.cos(theta)), -R * math.sin(theta))
+	local norm = Vector3.new(0, math.cos(theta), math.sin(theta))
+	local tan = Vector3.new(S / (2 * math.pi), R * math.sin(theta), -R * math.cos(theta)).Unit
+	return surf, norm, tan
+end
+
+local function exitScriptedLoop(humanoid: Humanoid, root: BasePart, reason: string)
+	local savedExitDir = flat(loopBaseCF.LookVector * loopDir)
+	if savedExitDir.Magnitude < 0.05 then
+		savedExitDir = flat(loopEntryForward)
+	end
+	if savedExitDir.Magnitude < 0.05 then
+		savedExitDir = Vector3.new(0, 0, -1)
+	else
+		savedExitDir = savedExitDir.Unit
+	end
+	local savedExitSpeed = loopExitSpeed
+
 	looping = false
 	activeLoopModel = nil
 	loopProgress = -1
@@ -1034,362 +1128,196 @@ local function exitPhysicsLoop(humanoid: Humanoid, root: BasePart, reason: strin
 		loopForce.Enabled = false
 	end
 	humanoid.PlatformStand = false
-	local exitVel = loopTangent * loopSpeed
-	local flatDir = flat(loopTangent)
-	local uprightLook = if flatDir.Magnitude > 0.05 then flatDir.Unit else flat(loopEntryForward)
-	if uprightLook.Magnitude < 0.05 then
-		uprightLook = Vector3.new(0, 0, -1)
-	else
-		uprightLook = uprightLook.Unit
-	end
-
-	root.CFrame = CFrame.lookAt(root.Position + Vector3.new(0, 0.4, 0), root.Position + Vector3.new(0, 0.4, 0) + uprightLook)
 	root.AssemblyAngularVelocity = Vector3.zero
 
-	if reason == "Stall" then
-		-- Natural gravity fall-off when player lost too much speed upside-down
-		humanoid:ChangeState(Enum.HumanoidStateType.Freefall)
-		root.AssemblyLinearVelocity = Vector3.new(exitVel.X * 0.7, math.min(exitVel.Y, -4), exitVel.Z * 0.7)
+	if reason == "Completed" then
+		local riderH = humanoid.HipHeight + root.Size.Y * 0.5 + 0.35
+		local exitX = if loopDir == 1 then loopLateralShift * 0.5 else -loopLateralShift * 0.5
+		local exitZ = if loopDir == 1 then -4.5 else 4.5
+		local exitPos = loopBaseCF:PointToWorldSpace(Vector3.new(exitX, riderH, exitZ))
+		root.CFrame = CFrame.lookAt(exitPos, exitPos + savedExitDir)
+		boostVelocity = savedExitDir * savedExitSpeed
+		boostHoldUntil = os.clock() + 0.38
+		boostTaperUntil = boostHoldUntil + BOOST_TAPER_SECONDS
+		root.AssemblyLinearVelocity = savedExitDir * savedExitSpeed
 	else
-		-- Clean momentum carry-through on natural track exit
-		local carrySpeed = math.max(loopSpeed, 42)
-		if loopSpeed >= 46 and loopAngleAccum > math.pi * 0.85 then
-			boostVelocity = uprightLook * math.min(carrySpeed, 86)
-			boostHoldUntil = os.clock() + 0.35
-			boostTaperUntil = boostHoldUntil + BOOST_TAPER_SECONDS
-			root.AssemblyLinearVelocity = uprightLook * math.min(carrySpeed, 86)
-		else
-			root.AssemblyLinearVelocity = exitVel
-		end
+		root.CFrame = CFrame.lookAt(root.Position + Vector3.new(0, 0.4, 0), root.Position + Vector3.new(0, 0.4, 0) + savedExitDir)
+		humanoid:ChangeState(Enum.HumanoidStateType.Freefall)
 	end
 
 	emitMovementEvent("LoopExit", {
 		Position = root.Position,
-		Speed = loopSpeed,
-		Direction = uprightLook,
+		Speed = savedExitSpeed,
+		Direction = savedExitDir,
 		Reason = reason,
 	})
-end
-
-local function isValidLoopRoadPart(inst: Instance, onlyArch: boolean): boolean
-	if not inst:IsA("BasePart") or not inst.CanCollide then
-		return false
-	end
-	if inst.Name == "Buttress" then
-		return false
-	end
-	if onlyArch then
-		return string.sub(inst.Name, 1, 5) == "Arch_"
-	end
-	return string.sub(inst.Name, 1, 5) == "Arch_" or inst.Name == "EntryA" or inst.Name == "EntryB"
-end
-
-local function findOwningLoopModel(loopsFolder: Instance, part: Instance): Model?
-	local cur: Instance? = part
-	while cur ~= nil and cur ~= loopsFolder do
-		if cur:IsA("Model") and cur.Parent == loopsFolder then
-			return cur
-		end
-		cur = cur.Parent
-	end
-	return nil
-end
-
-local function probeLoopSurface(
-	loopsFolder: Instance,
-	root: BasePart,
-	normalHint: Vector3,
-	fwdHint: Vector3,
-	riderH: number,
-	onlyArch: boolean
-): RaycastResult?
-	loopRayParams.FilterDescendantsInstances = { loopsFolder }
-	-- Primary probe directly toward current loop floor along -normalHint
-	local downHit = workspace:Raycast(root.Position + normalHint * 0.8, -normalHint * (riderH + 4.4), loopRayParams)
-	if downHit ~= nil and isValidLoopRoadPart(downHit.Instance, onlyArch) then
-		return downHit
-	end
-	-- Secondary lookahead probe slightly ahead along movement tangent (bridges segment seams cleanly)
-	local aheadOrigin = root.Position + fwdHint * 2.4 + normalHint * 1.0
-	local aheadDir = (-normalHint * 0.80 + fwdHint * 0.20).Unit
-	local aheadHit = workspace:Raycast(aheadOrigin, aheadDir * (riderH + 5.2), loopRayParams)
-	if aheadHit ~= nil and isValidLoopRoadPart(aheadHit.Instance, onlyArch) then
-		return aheadHit
-	end
-	-- Tertiary curved-ahead probe when already riding the arch
-	if not onlyArch then
-		local curveOrigin = root.Position + fwdHint * 4.2 + normalHint * 1.6
-		local curveDir = (-normalHint * 0.68 + fwdHint * 0.32).Unit
-		local curveHit = workspace:Raycast(curveOrigin, curveDir * (riderH + 6.0), loopRayParams)
-		if curveHit ~= nil and isValidLoopRoadPart(curveHit.Instance, false) then
-			return curveHit
-		end
-	end
-	return nil
-end
-
-local function computeLocalHelixTangent(theta: number, R: number, S: number, dir: number): Vector3
-	local t = Vector3.new(S / (2 * math.pi), R * math.sin(theta), -R * math.cos(theta))
-	return t.Unit * dir
 end
 
 local function updatePhysicsLoop(humanoid: Humanoid, root: BasePart, dt: number)
 	local folder = workspace:FindFirstChild((GameConfigs.World :: any).Loops or "Loops")
 	if folder == nil then
 		if looping then
-			exitPhysicsLoop(humanoid, root, "NoFolder")
+			exitScriptedLoop(humanoid, root, "NoFolder")
 		end
 		return
 	end
 
 	local clock = os.clock()
-	local riderH = humanoid.HipHeight + root.Size.Y * 0.5 + 0.12
+	local riderH = humanoid.HipHeight + root.Size.Y * 0.5 + 0.16
 
 	if not looping then
 		if clock - lastLoopAt < LOOP_COOLDOWN_SECONDS then
 			return
 		end
-		-- Check real speed (including active boost momentum & sprint WalkSpeed build-up)
+		if not canAct() or numberAttribute(player, "StunnedUntil", 0) > serverNow() then
+			return
+		end
+
 		local vel = root.AssemblyLinearVelocity
-		local effSpeed = vel.Magnitude
+		local flatVel = flat(vel)
+		local moveFlat = flat(humanoid.MoveDirection)
+		local effSpeed = flatVel.Magnitude
 		if boostVelocity ~= nil and clock < boostTaperUntil then
-			effSpeed = math.max(effSpeed, boostVelocity.Magnitude)
+			effSpeed = math.max(effSpeed, flat(boostVelocity).Magnitude)
 		end
 		if effSpeed < LOOP_ENTER_MIN_SPEED then
 			return
 		end
 
-		local fwd = flat(if vel.Magnitude > 4 then vel else root.CFrame.LookVector)
+		local fwd = if flatVel.Magnitude > 4
+			then flatVel.Unit
+			elseif moveFlat.Magnitude > 0.1 then moveFlat.Unit
+			else flat(root.CFrame.LookVector)
 		if fwd.Magnitude < 0.05 then
 			return
 		end
 		fwd = fwd.Unit
 
-		-- Only engage on actual curved Arch_* track segments so flat ground/buttresses never trigger
-		local hit = probeLoopSurface(folder, root, Vector3.yAxis, fwd, riderH, true)
-		if hit == nil then
-			return
-		end
+		-- Automatic scripted entry check on all loops (EntryA -> dir=+1, EntryB -> dir=-1)
+		for _, loopModel in folder:GetChildren() do
+			if not loopModel:IsA("Model") or loopModel.PrimaryPart == nil then
+				continue
+			end
+			local baseCF = loopModel.PrimaryPart.CFrame
+			local R = numberAttribute(loopModel, "Radius", 30)
+			local S = numberAttribute(loopModel, "LateralShift", 18)
+			local entryLen = numberAttribute(loopModel, "EntryLength", 24)
+			local lp = baseCF:PointToObjectSpace(root.Position)
 
-		local loopModel = findOwningLoopModel(folder, hit.Instance)
-		if loopModel == nil or loopModel.PrimaryPart == nil then
-			return
-		end
+			-- Must be near ground level of the loop entrance (never trigger while flying over the arch!)
+			if lp.Y < -2.5 or lp.Y > 8.5 then
+				continue
+			end
 
-		local baseCF = loopModel.PrimaryPart.CFrame
-		local R = numberAttribute(loopModel, "Radius", 30)
-		local S = numberAttribute(loopModel, "LateralShift", 18)
+			local halfShift = S * 0.5
+			local fwdDot = fwd:Dot(flat(baseCF.LookVector).Unit)
+			local dir = 0
 
-		local fwdDot = fwd:Dot(baseCF.LookVector)
-		if math.abs(fwdDot) < 0.45 then
-			return
-		end
-		local dir = if fwdDot >= 0 then 1 else -1
+			-- EntryA sits at local X = -halfShift, Z in [0..entryLen]; player runs toward -Z (fwdDot > 0.35)
+			local entryHalfW = math.max(7.8, halfShift * 0.92)
+			if
+				fwdDot > 0.35
+				and math.abs(lp.X + halfShift) <= entryHalfW
+				and lp.Z >= -4.5
+				and lp.Z <= math.min(entryLen * 0.72, 16)
+			then
+				dir = 1
+			-- EntryB sits at local X = +halfShift, Z in [-entryLen..0]; player runs toward +Z (fwdDot < -0.35)
+			elseif
+				fwdDot < -0.35
+				and math.abs(lp.X - halfShift) <= entryHalfW
+				and lp.Z <= 4.5
+				and lp.Z >= -math.min(entryLen * 0.72, 16)
+			then
+				dir = -1
+			end
 
-		local lp = baseCF:PointToObjectSpace(root.Position)
-		local rawTheta = math.atan2(-lp.Z, R - lp.Y)
-		if rawTheta < 0 then
-			rawTheta += 2 * math.pi
+			if dir ~= 0 then
+				looping = true
+				activeLoopModel = loopModel
+				loopBaseCF = baseCF
+				loopRadius = R
+				loopLateralShift = S
+				loopEntryLength = entryLen
+				loopDir = dir
+				loopDuration = math.clamp(numberAttribute(loopModel, "Duration", LOOP_DEFAULT_DURATION) * 1.12, 1.05, 1.75)
+				loopExitSpeed = math.max(numberAttribute(loopModel, "ExitSpeed", LOOP_DEFAULT_EXIT_SPEED), effSpeed, 78)
+				loopStartedAt = clock
+				loopStartLocalPos = lp
+				loopEntryForward = (flat(baseCF.LookVector).Unit * dir).Unit
+				loopNormal = Vector3.yAxis
+				loopTangent = loopEntryForward
+				loopSpeed = math.max(effSpeed, (2 * math.pi * R) / loopDuration)
+				loopProgress = 0
+				peakFallSpeed = 0
+				boostVelocity = nil
+				boostHoldUntil = 0
+				boostTaperUntil = 0
+				jumpCutUntil = 0
+				humanoid.PlatformStand = true
+				emitMovementEvent("LoopEnter", {
+					Position = root.Position,
+					Speed = loopSpeed,
+					LoopName = loopModel.Name,
+				})
+				return
+			end
 		end
-		if dir == 1 and rawTheta > math.pi * 1.5 then
-			rawTheta -= 2 * math.pi
-		elseif dir == -1 and rawTheta < math.pi * 0.5 then
-			rawTheta += 2 * math.pi
-		end
-		-- Only start the ride at the loop's foot, never on the outside or the top of the arch.
-		if
-			(dir == 1 and math.abs(rawTheta) > LOOP_ENTRY_WINDOW)
-			or (dir == -1 and math.abs(rawTheta - 2 * math.pi) > LOOP_ENTRY_WINDOW)
-		then
-			return
-		end
-
-		local worldHelixTan = baseCF:VectorToWorldSpace(computeLocalHelixTangent(math.clamp(rawTheta, 0, 2 * math.pi), R, S, dir))
-		local tan = worldHelixTan - worldHelixTan:Dot(hit.Normal) * hit.Normal
-		if tan.Magnitude < 0.05 then
-			tan = fwd - fwd:Dot(hit.Normal) * hit.Normal
-		end
-		if tan.Magnitude < 0.05 then
-			return
-		end
-
-		looping = true
-		activeLoopModel = loopModel
-		loopBaseCF = baseCF
-		loopRadius = R
-		loopLateralShift = S
-		loopDir = dir
-		loopTheta = rawTheta
-		loopStartTheta = rawTheta
-		loopEntryForward = (baseCF.LookVector * dir).Unit
-		loopNormal = hit.Normal.Unit
-		loopTangent = tan.Unit
-		loopSpeed = math.clamp(effSpeed, LOOP_ENTER_MIN_SPEED, 115)
-		loopAngleAccum = 0
-		loopProgress = 0
-		loopLostSurfaceAt = 0
-		peakFallSpeed = 0
-		boostVelocity = nil
-		boostHoldUntil = 0
-		boostTaperUntil = 0
-		humanoid.PlatformStand = true
-		emitMovementEvent("LoopEnter", {
-			Position = root.Position,
-			Speed = loopSpeed,
-			LoopName = loopModel.Name,
-		})
 		return
 	end
 
-	-- Active free-physics helical loop surface-adhesion step!
-	local hit = probeLoopSurface(folder, root, loopNormal, loopTangent, riderH, false)
-	if hit == nil then
-		if loopLostSurfaceAt == 0 then
-			loopLostSurfaceAt = clock
-		elseif clock - loopLostSurfaceAt > 0.16 then
-			exitPhysicsLoop(humanoid, root, "LeftSurface")
-			return
-		end
-	else
-		loopLostSurfaceAt = 0
-		local prevNormal = loopNormal
-		local targetNormal = hit.Normal.Unit
-		-- Reject impossible > 85° opposite-side snaps (e.g., hitting the underside from outside)
-		if prevNormal:Dot(targetNormal) > 0.15 then
-			loopNormal = prevNormal:Lerp(targetNormal, expAlpha(28, dt)).Unit
-		end
-	end
-
-	-- Track continuous helical loop angle from real world position
-	local lp = loopBaseCF:PointToObjectSpace(root.Position)
-	local rawTheta = math.atan2(-lp.Z, loopRadius - lp.Y)
-	if rawTheta < 0 then
-		rawTheta += 2 * math.pi
-	end
-	local dTheta = ((rawTheta - loopTheta + math.pi) % (2 * math.pi)) - math.pi
-	dTheta = math.clamp(dTheta, -0.8, 0.8)
-	loopTheta += dTheta
-	loopAngleAccum = math.abs(loopTheta - loopStartTheta)
-	loopProgress = math.clamp(loopAngleAccum / (2 * math.pi), 0, 1)
-
-	-- Seamless exit once the full 360° helical loop reaches the exit ramp!
-	local reachedExitRamp = hit ~= nil and (hit.Instance.Name == "EntryA" or hit.Instance.Name == "EntryB")
-	local reachedEndAngle = (loopDir == 1 and loopTheta >= 2 * math.pi - 0.08) or (loopDir == -1 and loopTheta <= 0.08)
-	if loopAngleAccum > math.pi * 1.68 and (reachedExitRamp or reachedEndAngle) then
-		exitPhysicsLoop(humanoid, root, "Completed")
+	-- Safety abort if player died / downed / stunned mid-loop
+	if not canAct() or humanoid.Health <= 0 then
+		exitScriptedLoop(humanoid, root, "Interrupted")
 		return
 	end
 
-	-- Camera-relative / keyboard / thumbstick FREE throttle & brake (W stays accelerate even upside down!)
-	local moveDir = humanoid.MoveDirection
-	local cam = workspace.CurrentCamera
-	local camFwd = if cam ~= nil then flat(cam.CFrame.LookVector) else loopEntryForward
-	if camFwd.Magnitude > 0.05 then
-		camFwd = camFwd.Unit
-	else
-		camFwd = loopEntryForward
-	end
-	local camRight = camFwd:Cross(Vector3.yAxis)
-	if camRight.Magnitude > 0.05 then
-		camRight = camRight.Unit
-	else
-		camRight = loopBaseCF.RightVector
-	end
+	local rawAlpha = math.clamp((clock - loopStartedAt) / loopDuration, 0, 1)
+	loopProgress = rawAlpha
 
-	local forwardInput = 0
-	if UserInputService:IsKeyDown(Enum.KeyCode.W) or UserInputService:IsKeyDown(Enum.KeyCode.Up) then
-		forwardInput = 1
-	elseif UserInputService:IsKeyDown(Enum.KeyCode.S) or UserInputService:IsKeyDown(Enum.KeyCode.Down) then
-		forwardInput = -1
-	elseif moveDir.Magnitude > 0.1 then
-		local camDot = moveDir:Dot(camFwd)
-		local entryDot = moveDir:Dot(loopEntryForward)
-		if camDot > 0.25 or entryDot > 0.35 then
-			forwardInput = math.max(camDot, entryDot)
-		elseif camDot < -0.25 then
-			forwardInput = camDot
-		end
-	end
-	local strafeInput = if moveDir.Magnitude > 0.1 then math.clamp(moveDir:Dot(camRight), -1, 1) else 0
-
-	if forwardInput > 0.25 then
-		local maxDrive = if isSuper() then 98 else 78
-		if loopSpeed < maxDrive then
-			loopSpeed = math.min(maxDrive, loopSpeed + 64 * dt)
-		end
-	elseif forwardInput < -0.25 then
-		-- Active player braking!
-		loopSpeed = math.max(0, loopSpeed - 62 * dt)
-	else
-		-- Natural rolling/aerodynamic drag when coasting without pressing W
-		loopSpeed = math.max(0, loopSpeed - 12 * dt)
-	end
-
-	-- Exact helical roadway direction + gentle lateral banking guide so LateralShift = 18 tracks naturally
-	local thetaClamped = math.clamp(loopTheta, 0, 2 * math.pi)
-	local worldHelixTan = loopBaseCF:VectorToWorldSpace(
-		computeLocalHelixTangent(thetaClamped, loopRadius, loopLateralShift, loopDir)
-	)
-	local centerX = -loopLateralShift * 0.5 + loopLateralShift * (thetaClamped / (2 * math.pi))
-	local latErr = lp.X - centerX
-	local latAxis = loopBaseCF.RightVector
-	local centerPull = -latAxis * math.clamp(latErr * 0.16, -0.48, 0.48)
-	local userStrafe = latAxis * (strafeInput * 0.14 * loopDir)
-	local steerVec = worldHelixTan + centerPull + userStrafe
-	local steerTan = steerVec - steerVec:Dot(loopNormal) * loopNormal
-	if steerTan.Magnitude > 0.02 then
-		loopTangent = loopTangent:Lerp(steerTan.Unit, expAlpha(16, dt))
-		local proj = loopTangent - loopTangent:Dot(loopNormal) * loopNormal
-		if proj.Magnitude > 0.02 then
-			loopTangent = proj.Unit
-		end
-	end
-
-	-- Natural gravity component along the loop tangent (slows down going UP, speeds up coming DOWN!)
-	local gravVec = Vector3.new(0, -workspace.Gravity * 0.24, 0)
-	local gravAlongTan = gravVec:Dot(loopTangent)
-	loopSpeed = math.clamp(loopSpeed + gravAlongTan * dt, 0, 125)
-
-	-- Natural stall if speed drops below minimum while climbing/inverted on the loop!
-	if loopNormal.Y < 0.25 and loopSpeed < LOOP_STALL_MIN_SPEED then
-		exitPhysicsLoop(humanoid, root, "Stall")
-		return
-	end
-	-- Clean exit if player braked to a slow crawl near the flat bottom
-	if loopNormal.Y > 0.88 and loopSpeed < 18 then
-		exitPhysicsLoop(humanoid, root, "SlowExit")
+	if rawAlpha >= 1 then
+		exitScriptedLoop(humanoid, root, "Completed")
 		return
 	end
 
-	-- Apply real centripetal + gravity-cancelling VectorForce adhesion
-	local mass = root.AssemblyMass
+	-- Smooth dynamic speed profile: energetic climb, slight dramatic hang near apex, exhilarating plunge!
+	local u = rawAlpha - 0.035 * math.sin(2 * math.pi * rawAlpha)
+	u = math.clamp(u, 0, 1)
+	local theta = if loopDir == 1 then u * (2 * math.pi) else (1 - u) * (2 * math.pi)
+
+	local surfLocal, normLocal, tanLocalRaw = computeLocalHelixPoint(theta, loopRadius, loopLateralShift)
+	local tanLocal = tanLocalRaw * loopDir
+	local idealLocalPos = surfLocal + normLocal * riderH
+
+	-- Smooth entry blend over the first 12% so there is zero snap from EntryA/EntryB onto the helix!
+	local blendIn = math.clamp(rawAlpha / 0.12, 0, 1)
+	local smoothIn = blendIn * blendIn * (3 - 2 * blendIn)
+	local entryLocalPos = Vector3.new(loopStartLocalPos.X, math.max(loopStartLocalPos.Y, riderH), loopStartLocalPos.Z)
+	local finalLocalPos = entryLocalPos:Lerp(idealLocalPos, smoothIn)
+
+	local worldPos = loopBaseCF:PointToWorldSpace(finalLocalPos)
+	local worldNorm = loopBaseCF:VectorToWorldSpace(normLocal).Unit
+	local worldTan = loopBaseCF:VectorToWorldSpace(tanLocal).Unit
+	loopNormal = worldNorm
+	loopTangent = worldTan
+
+	local speedScale = 1 - 0.035 * 2 * math.pi * math.cos(2 * math.pi * rawAlpha)
+	local helixArcLen = math.sqrt((2 * math.pi * loopRadius) ^ 2 + loopLateralShift ^ 2)
+	loopSpeed = (helixArcLen / loopDuration) * speedScale
+
 	local vf = ensureLoopForce(root)
-	local antiGravity = Vector3.new(0, mass * workspace.Gravity, 0)
-	local centripetal = -loopNormal * mass * (24 + (loopSpeed * loopSpeed) / 28)
-	vf.Force = antiGravity + centripetal
+	vf.Force = Vector3.new(0, root.AssemblyMass * workspace.Gravity, 0)
 	vf.Enabled = true
 
-	-- Drive tangential velocity + smoothly maintain surface clearance & soft lateral road boundary
-	local desiredVel = loopTangent * loopSpeed
-	local targetPos = root.Position
-	if hit ~= nil then
-		local desiredHeight = hit.Position + loopNormal * riderH
-		local normalErr = (desiredHeight - root.Position):Dot(loopNormal)
-		targetPos = root.Position + loopNormal * (normalErr * expAlpha(32, dt))
+	local worldRight = worldTan:Cross(worldNorm)
+	if worldRight.Magnitude > 0.01 then
+		worldRight = worldRight.Unit
+		local orthoTan = worldNorm:Cross(worldRight).Unit
+		root.CFrame = CFrame.fromMatrix(worldPos, worldRight, worldNorm, -orthoTan)
+	else
+		root.CFrame = CFrame.new(worldPos)
 	end
-	if math.abs(latErr) > 4.8 then
-		local excess = latErr - math.sign(latErr) * 4.8
-		targetPos -= latAxis * (excess * expAlpha(14, dt))
-	end
-	local right = loopTangent:Cross(loopNormal)
-	if right.Magnitude > 0.01 then
-		right = right.Unit
-		local orthoTan = loopNormal:Cross(right).Unit
-		local targetCF = CFrame.fromMatrix(targetPos, right, loopNormal, -orthoTan)
-		local blended = root.CFrame:Lerp(targetCF, expAlpha(24, dt))
-		root.CFrame = blended.Rotation + targetPos
-	end
-	root.AssemblyLinearVelocity = desiredVel
+	root.AssemblyLinearVelocity = worldTan * loopSpeed
 	root.AssemblyAngularVelocity = Vector3.zero
 end
 
@@ -1567,8 +1495,9 @@ local function isSuperFlightInputHeld(): boolean
 		or UserInputService:IsKeyDown(Enum.KeyCode.ButtonA)
 end
 
-local function flightLockedOut(now: number): boolean
-	return numberAttribute(player, "SuperFlightLockedUntil", 0) > now or numberAttribute(player, "FlightLockedUntil", 0) > now
+local function flightLockedOut(_now: number): boolean
+	-- Flight lockouts removed: flyers are never locked out or teleported to the ground.
+	return false
 end
 
 local function updateHover(humanoid: Humanoid, root: BasePart, dt: number)
@@ -1642,26 +1571,22 @@ local function updateHover(humanoid: Humanoid, root: BasePart, dt: number)
 					humanoid:ChangeState(Enum.HumanoidStateType.Freefall)
 					root.AssemblyLinearVelocity = Vector3.new(vel.X, math.max(vel.Y, 18), vel.Z)
 				else
-					local maxAlt = if profile ~= nil then profile.MaxAltitude else MovementConfig.SuperFlightMaxAltitude
-					-- No ground in reach counts as being at the cap: hold height, never climb.
-					local altitude = flightAltitude(root, maxAlt + FLIGHT_GROUND_PROBE_EXTRA) or maxAlt
-					local gap = maxAlt - altitude
-					if gap < -FLIGHT_CAP_SETTLE_STUDS then
-						-- Well above the cap (e.g. after leaving a high deck): no lift, drop back to it.
-						force.Enabled = false
+					-- Universal world-Y ceiling (independent of valleys/cliffs below — never drops or locks over gaps!)
+					local maxWorldY = if profile ~= nil then profile.MaxWorldY else MovementConfig.FlightMaxWorldY
+					local gap = maxWorldY - root.Position.Y
+					-- Cancel gravity and smoothly climb up to the global ceiling, or gently hold/settle at it.
+					force.Force = Vector3.new(0, root.AssemblyMass * workspace.Gravity, 0)
+					force.Enabled = true
+					thrusting = true
+					local climbSpeed = if profile ~= nil then profile.ClimbSpeed else MovementConfig.SuperFlightClimbSpeed
+					local targetVY: number
+					if gap > 0 then
+						targetVY = climbSpeed * math.clamp(gap / 8, 0.15, 1)
 					else
-						-- Cancel gravity and ease the vertical speed toward a climb below the cap,
-						-- or toward a slow settle just above it.
-						force.Force = Vector3.new(0, root.AssemblyMass * workspace.Gravity, 0)
-						force.Enabled = true
-						thrusting = true
-						local climbSpeed = if profile ~= nil then profile.ClimbSpeed else MovementConfig.SuperFlightClimbSpeed
-						local targetVY = if gap > 0
-							then climbSpeed * math.clamp(gap / 8, 0.25, 1)
-							else climbSpeed * gap / 8
-						local newY = vel.Y + (targetVY - vel.Y) * expAlpha(MovementConfig.SuperFlightAccelRate, dt)
-						root.AssemblyLinearVelocity = Vector3.new(vel.X, newY, vel.Z)
+						targetVY = math.clamp(gap * 2.5, -14, 0)
 					end
+					local newY = vel.Y + (targetVY - vel.Y) * expAlpha(MovementConfig.SuperFlightAccelRate, dt)
+					root.AssemblyLinearVelocity = Vector3.new(vel.X, newY, vel.Z)
 				end
 				jumpCutUntil = 0
 			else
@@ -1920,7 +1845,7 @@ function MovementController.TriggerVault(): boolean
 	if vaulting or isSuper() or not canAct() or humanoid.FloorMaterial == Enum.Material.Air then
 		return false
 	end
-	local barrier, closest = findVaultTarget(root)
+	local barrier, closest = findVaultTarget(humanoid, root)
 	if barrier == nil or closest == nil then
 		return false
 	end
@@ -2047,7 +1972,10 @@ function MovementController.Start()
 		else
 			if input.KeyCode == Enum.KeyCode.Q then
 				MovementController.TriggerKillerAbility("Primary")
-			elseif input.KeyCode == Enum.KeyCode.R then
+			elseif
+				input.KeyCode == Enum.KeyCode.R
+				or (input.KeyCode == Enum.KeyCode.E and player:GetAttribute("KillerId") == "OriginalX")
+			then
 				MovementController.TriggerKillerAbility("Secondary")
 			elseif input.KeyCode == Enum.KeyCode.V and player:GetAttribute("KillerId") == "ClassicX" then
 				MovementController.TriggerPassiveSpinJump()
@@ -2123,8 +2051,7 @@ function MovementController.Start()
 		loopAttachment = nil
 		loopForce = nil
 		loopNormal = Vector3.yAxis
-		loopAngleAccum = 0
-		loopLostSurfaceAt = 0
+		loopStartedAt = 0
 		stamina = MovementConfig.StaminaMax
 		exhaustedUntil = 0
 		smoothedWalkSpeed = MovementConfig.SurvivorWalkSpeed * MovementConfig.RunStartFraction
@@ -2144,6 +2071,18 @@ function MovementController.Start()
 	RunService.Heartbeat:Connect(function(dt: number)
 		local character, humanoid, root = getCharacterParts()
 		if character == nil or humanoid == nil or root == nil or humanoid.Health <= 0 then
+			return
+		end
+		if player:GetAttribute("VictoryFrozen") == true or player:GetAttribute("VictorySceneActive") == true then
+			humanoid.WalkSpeed = 0
+			humanoid.JumpPower = 0
+			humanoid.JumpHeight = 0
+			if loopForce ~= nil then
+				loopForce.Enabled = false
+			end
+			if hoverForce ~= nil then
+				hoverForce.Enabled = false
+			end
 			return
 		end
 		if player:GetAttribute("SuperTransforming") == true then
@@ -2166,6 +2105,7 @@ function MovementController.Start()
 			updatePhysicsLoop(humanoid, root, math.clamp(dt, 0.001, 0.05))
 			if not looping then
 				updateBoostPads(humanoid, root)
+				updateLaunchRamps(humanoid, root)
 				updateSprings(humanoid, root)
 				updateForcedVelocity(humanoid, root, math.clamp(dt, 0.001, 0.05))
 			end

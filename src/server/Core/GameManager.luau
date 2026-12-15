@@ -43,6 +43,7 @@ local HealthSystem = require(Gameplay.HealthSystem)
 local MatchEventsManager = require(Gameplay.MatchEventsManager)
 local MatchTimer = require(Gameplay.MatchTimer)
 local RingField = require(Gameplay.RingField)
+local RingMonitorSystem = require(Gameplay.RingMonitorSystem)
 local ShowdownCombat = require(Gameplay.ShowdownCombat)
 local StyleApplier = require(Gameplay.StyleApplier)
 
@@ -63,6 +64,7 @@ type ActiveMatch = {
 	OnHeroAbility: (Player, unknown) -> (),
 	OnKillerAbility: (Player, unknown) -> (),
 	OnPassiveAction: (Player, unknown) -> (),
+	OnRequestReturnToLobby: (Player) -> (),
 	AbortForStudio: () -> (),
 	AdminAbort: (keepPlayers: boolean) -> (),
 	StudioSpawnDummy: (Player) -> (),
@@ -99,6 +101,11 @@ local ATTACK_MAX_REWIND_STUDS = 10
 local ATTACK_POINT_BLANK = 5 -- inside this horizontal distance any facing counts
 local ATTACK_MAX_DY = 9
 local ATTACK_KILLER_LEAD = 0.3 -- seconds: the server sees the Killer this far behind its own screen
+local SUMMARY_TEXT_SECONDS_CASUAL = 7.7
+local SUMMARY_TEXT_SECONDS_RANKED = 11.1
+local SUMMARY_LOBBY_SECONDS = 10
+local RANKED_LEAVE_PENALTY = 25
+local RANKED_SUPER_LMS_BONUS = 15
 
 local GameManager = {}
 
@@ -206,10 +213,16 @@ local function runMatch(info: MatchInfo)
 
 	local state: MatchState = "Waiting"
 	local ended = false
+	local victoryCutscenePlaying = false
+	local cleanedUp = false
+	local matchMode: "Casual" | "Ranked" = if info.IsRanked then "Ranked" else "Casual"
 	local emeraldsRestored = 0
 	local extraState: { [string]: any } = {}
 	local connections: { RBXScriptConnection } = {}
 	local expectRespawn: { [Player]: boolean } = {}
+	local altarPercentByPlayer: { [Player]: number } = {}
+	local superFormPlayers: { [Player]: boolean } = {}
+	local returnedPlayers: { [Player]: boolean } = {}
 	-- Admin restart: the next match starts on this server, so nobody is sent to the lobby.
 	local keepPlayers = false
 
@@ -361,6 +374,9 @@ local function runMatch(info: MatchInfo)
 		if workspace:GetAttribute(WorldMoods.CorruptionAttribute) ~= value then
 			workspace:SetAttribute(WorldMoods.CorruptionAttribute, value)
 		end
+		if workspace:GetAttribute("RestoredAltars") ~= emeraldsRestored then
+			workspace:SetAttribute("RestoredAltars", emeraldsRestored)
+		end
 	end
 	local lastElapsed = 0
 	publishCorruption(0)
@@ -389,6 +405,28 @@ local function runMatch(info: MatchInfo)
 			health:AddRings(player, amount)
 		end
 	end)
+
+	local ringMonitors = RingMonitorSystem.new({
+		CanBreak = function(player: Player): boolean
+			if state ~= "InProgress" and state ~= "Showdown" then
+				return false
+			end
+			local currentShowdown = showdown
+			if currentShowdown ~= nil and currentShowdown:IsSuper(player) then
+				return true
+			end
+			return health:IsActive(player)
+		end,
+		GrantRings = function(player: Player, amount: number, pos: Vector3)
+			local currentShowdown = showdown
+			if currentShowdown ~= nil and currentShowdown:GetSuper() ~= nil then
+				currentShowdown:AddSuperRings(amount)
+			else
+				health:AddRings(player, amount)
+			end
+			broadcastVFX("MonitorBreak", pos, { UserId = player.UserId, Rings = amount })
+		end,
+	})
 
 	local altars = AltarSystem.new({
 		Survivors = survivors,
@@ -419,7 +457,7 @@ local function runMatch(info: MatchInfo)
 			return currentShowdown ~= nil and currentShowdown:IsSuper(player)
 		end,
 		CanUseAbilities = function(): boolean
-			return not ended and (state == "InProgress" or state == "Showdown")
+			return not ended and not victoryCutscenePlaying and (state == "InProgress" or state == "Showdown")
 		end,
 		AurasEnabled = function(): boolean
 			return events:GetModifier("AuraRevealEnabled", 1) ~= 0
@@ -552,8 +590,6 @@ local function runMatch(info: MatchInfo)
 	local endMatch: (EndReason, Verdict) -> ()
 	local startShowdown: () -> ()
 
-	local victoryCutscenePlaying = false
-
 	local function finishMatch(reason: EndReason, verdict: Verdict)
 		if verdict == "Killer" and killer ~= nil then
 			if victoryCutscenePlaying or ended then
@@ -597,7 +633,21 @@ local function runMatch(info: MatchInfo)
 		end
 	end
 
+	local function isPlayerStayingLocally(player: Player): boolean
+		return keepPlayers
+			or not Matchmaker.IsMatchServer()
+			or (info.AdminTest == true and AdminAccess.IsAdmin(player))
+	end
+
 	local function cleanup()
+		if cleanedUp then
+			return
+		end
+		cleanedUp = true
+
+		state = "Intermission"
+		broadcastState({ State = "Intermission" })
+
 		MatchVictoryHandler.CleanupClients()
 		for _, connection in connections do
 			connection:Disconnect()
@@ -610,6 +660,7 @@ local function runMatch(info: MatchInfo)
 			currentShowdown:Destroy()
 		end
 		abilities:Destroy()
+		ringMonitors:Destroy()
 		rings:Destroy()
 		altars:Destroy()
 		health:Destroy()
@@ -618,6 +669,7 @@ local function runMatch(info: MatchInfo)
 		events:Destroy()
 		timer:Destroy()
 		workspace:SetAttribute(WorldMoods.CorruptionAttribute, 0)
+		workspace:SetAttribute("RestoredAltars", 0)
 		local oldDummy = workspace:FindFirstChild("StudioTestDummy")
 		if oldDummy ~= nil then
 			oldDummy:Destroy()
@@ -625,13 +677,12 @@ local function runMatch(info: MatchInfo)
 
 		local returning: { Player } = {}
 		for _, player in participants do
-			if player.Parent ~= nil then
+			if player.Parent ~= nil and not returnedPlayers[player] then
+				returnedPlayers[player] = true
 				clearMatchAttributes(player)
 				-- Studio test mode, admin restarts and admins after an admin test stay here
 				-- (back to the spawn with the normal avatar); everyone else goes to the lobby.
-				local stays = keepPlayers
-					or not Matchmaker.IsMatchServer()
-					or (info.AdminTest == true and AdminAccess.IsAdmin(player))
+				local stays = isPlayerStayingLocally(player)
 				if stays then
 					pcall(function()
 						player:LoadCharacter()
@@ -649,6 +700,42 @@ local function runMatch(info: MatchInfo)
 		end
 		if #returning > 0 then
 			Matchmaker.ReturnToLobby(returning)
+		end
+	end
+
+	local function onRequestReturnToLobby(player: Player)
+		if not ended or cleanedUp or returnedPlayers[player] then
+			return
+		end
+		if table.find(participants, player) == nil then
+			return
+		end
+
+		returnedPlayers[player] = true
+		MatchVictoryHandler.CleanupClient(player)
+		clearMatchAttributes(player)
+
+		local stays = isPlayerStayingLocally(player)
+		if stays then
+			pcall(function()
+				player:LoadCharacter()
+			end)
+		elseif not keepPlayers then
+			task.spawn(function()
+				Matchmaker.ReturnToLobby({ player })
+			end)
+		end
+
+		-- If every connected participant has already returned early, finish cleanup & enter Intermission now.
+		local anyRemaining = false
+		for _, participant in participants do
+			if participant.Parent ~= nil and not returnedPlayers[participant] then
+				anyRemaining = true
+				break
+			end
+		end
+		if not anyRemaining then
+			cleanup()
 		end
 	end
 
@@ -703,27 +790,123 @@ local function runMatch(info: MatchInfo)
 			local outcome = outcomes[player]
 			if player.Parent ~= nil and outcome ~= nil then
 				local role: Role = if player == killer then "Killer" else "Survivor"
-				local rankChange: { [string]: any }? = nil
-				if info.IsRanked then
-					local ranked = GameConfigs.Ranked
-					local base = if outcome == "Win"
-						then ranked.BaseDeltaWin
-						elseif outcome == "Loss" then ranked.BaseDeltaLoss
-						else ranked.BaseDeltaDraw
-					local result =
-						PlayerDataManager.ApplyRankedResult(player, role, outcome, base, impact:GetMMRModifier(player))
-					if result ~= nil then
-						PlayerDataManager.SyncGlobalMMR(player)
-						rankChange = {
-							OldMMR = result.OldMMR,
-							NewMMR = result.NewMMR,
-							OldRank = result.OldRank.Id,
-							NewRank = result.NewRank.Id,
-						}
+				local isWinner = outcome == "Win"
+				local survivorState = if role == "Survivor" then health:GetState(player) else nil
+				local impactScore = impact:GetScore(player)
+				local altarPercent = altarPercentByPlayer[player] or 0
+
+				-- Character / entity identifier & display name for Mastery tracking.
+				local characterId = if role == "Killer" then killerId else (heroOf[player] or "Speedster")
+				local characterName = characterId
+				if role == "Killer" then
+					local killerCfg = GameConfigs.Killers[characterId]
+					if killerCfg ~= nil then
+						characterName = killerCfg.DisplayName
+					end
+				else
+					local heroCfg = GameConfigs.SurvivorHeroes[characterId]
+					if heroCfg ~= nil then
+						characterName = heroCfg.DisplayName
 					end
 				end
 
-				local impactScore = impact:GetScore(player)
+				-- 1. MMR (Ranked only; Casual never changes MMR).
+				local prevMMR = PlayerDataManager.GetMMR(player, role) or GameConfigs.Ranked.StartingMMR
+				local newMMR = prevMMR
+				local mmrDelta = 0
+				local superLmsBonus = false
+				if matchMode == "Ranked" and info.AdminTest ~= true then
+					local ranked = GameConfigs.Ranked
+					local baseDelta: number
+					if role == "Killer" then
+						baseDelta = if outcome == "Win"
+							then 25
+							elseif outcome == "Loss" then -18
+							else 0
+					else
+						baseDelta = if outcome == "Win"
+							then 22
+							elseif outcome == "Loss" then -16
+							else 0
+					end
+
+					local impactMod = math.clamp(
+						impact:GetMMRModifier(player),
+						ranked.ImpactModifierMin,
+						ranked.ImpactModifierMax
+					)
+					local totalDelta = baseDelta + impactMod
+
+					-- Bonus MMR for winning in Super Form during LMS Duel.
+					local wasDuel = reason == "Duel" or (showdown ~= nil and showdown:GetScenario() == "Duel")
+					if role == "Survivor" and isWinner and superFormPlayers[player] and wasDuel then
+						totalDelta += RANKED_SUPER_LMS_BONUS
+						superLmsBonus = true
+					end
+
+					local mmrResult = PlayerDataManager.ApplyMatchMMRDelta(player, role, outcome, totalDelta)
+					if mmrResult ~= nil then
+						PlayerDataManager.SyncGlobalMMR(player)
+						prevMMR = mmrResult.PrevMMR
+						newMMR = mmrResult.NewMMR
+						mmrDelta = mmrResult.Delta
+					end
+				end
+
+				-- 2. Coins (both Casual and Ranked: participation + survival/escape + altars/eliminations).
+				local economy = GameConfigs.Economy
+				local participationCoins = 35
+				local outcomeCoins = if outcome == "Win"
+					then (if role == "Killer" then 75 else 60)
+					elseif outcome == "Draw" then 25
+					else 10
+				local objectiveCoins = if role == "Killer"
+					then eliminatedCount * 30
+					else (math.min(90, math.floor(altarPercent * 0.45)) + (if survivorState == "Escaped" then 35 else 0))
+				local impactCoins = math.min(
+					economy.MaxImpactBonusCoins,
+					math.max(0, math.floor(impactScore * economy.CoinsPerImpactPoint))
+				)
+				local earnedCoins = if info.AdminTest == true
+					then 0
+					else participationCoins + outcomeCoins + objectiveCoins + impactCoins
+				local spinsEarned = if outcome == "Win" and info.AdminTest ~= true then economy.MatchNormalSpinOnWin else 0
+				if earnedCoins > 0 then
+					PlayerDataManager.AddCoins(player, earnedCoins)
+				end
+				if spinsEarned > 0 then
+					PlayerDataManager.AddSpins(player, spinsEarned, false)
+				end
+
+				-- 3. Per-character Mastery XP (both Casual and Ranked) + legacy ClassMastery sync.
+				local prevMasteryLevel, prevMasteryXP, maxMasteryXP =
+					PlayerDataManager.GetCharacterMastery(player, characterId)
+				local newMasteryLevel = prevMasteryLevel
+				local newMasteryXP = prevMasteryXP
+
+				local masteryXPGain = if info.AdminTest == true
+					then 0
+					else (
+						40 -- participation XP
+						+ (if isWinner then 55 elseif outcome == "Draw" then 25 else 15)
+						+ (if role == "Killer"
+							then eliminatedCount * 35
+							else (math.min(110, math.floor(altarPercent * 0.55))
+								+ (if survivorState == "Escaped" then 30 else 0)
+								+ (if superLmsBonus then 35 else 0)))
+					)
+
+				if masteryXPGain > 0 then
+					local masteryResult = PlayerDataManager.AddCharacterMasteryXP(player, characterId, masteryXPGain)
+					if masteryResult ~= nil then
+						prevMasteryLevel = masteryResult.PrevLevel
+						prevMasteryXP = masteryResult.PrevXP
+						newMasteryLevel = masteryResult.NewLevel
+						newMasteryXP = masteryResult.NewXP
+						maxMasteryXP = masteryResult.MaxXP
+					end
+				end
+
 				local masteryPoints = if info.AdminTest == true
 					then 0
 					else math.floor(impactScore * GameConfigs.Impact.MasteryPointsPerImpactPoint)
@@ -739,29 +922,11 @@ local function runMatch(info: MatchInfo)
 					end
 				end
 
-				local economy = GameConfigs.Economy
-				local baseCoins = if outcome == "Win"
-					then economy.MatchCoins.Win
-					elseif outcome == "Draw" then economy.MatchCoins.Draw
-					else economy.MatchCoins.Loss
-				local impactCoins = math.min(
-					economy.MaxImpactBonusCoins,
-					math.max(0, math.floor(impactScore * economy.CoinsPerImpactPoint))
-				)
-				local coinsEarned = if info.AdminTest == true then 0 else baseCoins + impactCoins
-				local spinsEarned = if outcome == "Win" and info.AdminTest ~= true then economy.MatchNormalSpinOnWin else 0
-				if coinsEarned > 0 then
-					PlayerDataManager.AddCoins(player, coinsEarned)
-				end
-				if spinsEarned > 0 then
-					PlayerDataManager.AddSpins(player, spinsEarned, false)
-				end
-
 				if info.AdminTest ~= true then
 					PlayerDataManager.Update(player, function(data)
 						data.Stats.MatchesPlayed += 1
 					end)
-					Analytics.Wallet(player, { Coins = coinsEarned, NormalSpins = spinsEarned }, "Gameplay", `Match{outcome}`)
+					Analytics.Wallet(player, { Coins = earnedCoins, NormalSpins = spinsEarned }, "Gameplay", `Match{outcome}`)
 					if masteryLuckySpins > 0 then
 						Analytics.Wallet(player, { LuckySpins = masteryLuckySpins }, "Gameplay", "MasteryTier")
 					end
@@ -781,41 +946,52 @@ local function runMatch(info: MatchInfo)
 						Analytics.Fields(`Role - {role}`, `Outcome - {outcome}`, `Mode - {info.Mode}`)
 					)
 					BadgeAwarder.Award(player, "FirstMatch")
-					if role == "Survivor" and health:GetState(player) == "Escaped" then
+					if role == "Survivor" and survivorState == "Escaped" then
 						BadgeAwarder.Award(player, "FirstEscape")
-					elseif role == "Killer" and outcome == "Win" then
+					elseif role == "Killer" and isWinner then
 						BadgeAwarder.Award(player, "KillerVictory")
+					end
+					DailyQuestsManager.RecordMetric(player, "MatchPlayed", 1)
+					if isWinner then
+						DailyQuestsManager.RecordMetric(player, "MatchWin", 1)
 					end
 				end
 
-				if info.AdminTest ~= true then
-					DailyQuestsManager.RecordMetric(player, "MatchPlayed", 1)
-				end
-				if outcome == "Win" and info.AdminTest ~= true then
-					DailyQuestsManager.RecordMetric(player, "MatchWin", 1)
-				end
+				-- Persist updated Coins, Mastery & MMR immediately to DataStore.
+				task.spawn(PlayerDataManager.SaveNow, player)
 
-				Remotes.Events.MatchResults:FireClient(player, {
-					Reason = reason,
-					Verdict = verdict,
-					Outcome = outcome,
-					Role = role,
-					KillerId = killerId,
-					Medals = medalsByUser,
-					RankChange = rankChange,
-					MasteryPoints = masteryPoints,
-					CoinsEarned = coinsEarned,
-					SpinsEarned = spinsEarned,
-					MasteryLuckySpins = masteryLuckySpins,
-					ReturnInSeconds = MatchFlow.ResultsSeconds,
+				-- Send personal Match Summary payload via ShowMatchSummary RemoteEvent.
+				MatchVictoryHandler.ShowSummaryToPlayer(player, {
+					matchMode = matchMode,
+					isWinner = isWinner,
+					outcome = outcome,
+					role = role,
+					reason = reason,
+					earnedCoins = earnedCoins,
+					characterId = characterId,
+					characterName = characterName,
+					prevMasteryLevel = prevMasteryLevel,
+					prevMasteryXP = prevMasteryXP,
+					newMasteryLevel = newMasteryLevel,
+					newMasteryXP = newMasteryXP,
+					maxMasteryXP = maxMasteryXP,
+					prevMMR = prevMMR,
+					newMMR = newMMR,
+					mmrDelta = mmrDelta,
+					superLmsBonus = superLmsBonus,
+					lobbyTimer = SUMMARY_LOBBY_SECONDS,
 				})
 			end
 		end
 
 		broadcastState({ Verdict = verdict, Reason = reason })
-		print(`[GameManager] match {info.MatchId} ended: {reason}, verdict {verdict}`)
+		print(`[GameManager] match {info.MatchId} ({matchMode}) ended: {reason}, verdict {verdict}`)
 
-		task.delay(MatchFlow.ResultsSeconds, cleanup)
+		-- Authoritative return to lobby: wait for all summary text stages to finish, then allow full 10s lobby countdown.
+		local textQueueSeconds = if matchMode == "Ranked"
+			then SUMMARY_TEXT_SECONDS_RANKED
+			else SUMMARY_TEXT_SECONDS_CASUAL
+		task.delay(textQueueSeconds + SUMMARY_LOBBY_SECONDS, cleanup)
 	end
 
 	----------------------------------------------------------------------------
@@ -906,6 +1082,7 @@ local function runMatch(info: MatchInfo)
 	end)
 
 	altars.ProgressAdded:Connect(function(player: Player, percent: number)
+		altarPercentByPlayer[player] = (altarPercentByPlayer[player] or 0) + percent
 		impact:RecordAltarProgress(player, percent)
 		DailyQuestsManager.RecordMetric(player, "AltarPercent", percent)
 	end)
@@ -968,6 +1145,19 @@ local function runMatch(info: MatchInfo)
 	table.insert(
 		connections,
 		Players.PlayerRemoving:Connect(function(player: Player)
+			local isActiveMatch = not ended
+				and not victoryCutscenePlaying
+				and (state == "Draft" or state == "InProgress" or state == "Showdown")
+
+			-- Ranked disconnect penalty (-25 MMR) only during an active Ranked match; Casual never penalizes.
+			if isActiveMatch and matchMode == "Ranked" and info.AdminTest ~= true and not returnedPlayers[player] then
+				if player == killer then
+					PlayerDataManager.ApplyRankedDisconnectPenalty(player, "Killer", RANKED_LEAVE_PENALTY)
+				elseif table.find(survivors, player) ~= nil and health:IsInPlay(player) then
+					PlayerDataManager.ApplyRankedDisconnectPenalty(player, "Survivor", RANKED_LEAVE_PENALTY)
+				end
+			end
+
 			if player == killer then
 				task.defer(checkEnd)
 			elseif table.find(survivors, player) then
@@ -1048,6 +1238,7 @@ local function runMatch(info: MatchInfo)
 			if ended then
 				return
 			end
+			superFormPlayers[superPlayer] = true
 			local superStyleId = styleOf[superPlayer] or ""
 			local superStyle = if superStyleId ~= "" then GameConfigs.Styles[superStyleId] else nil
 			local superHeroId = heroOf[superPlayer] or (if superStyle ~= nil then superStyle.Hero else "")
@@ -1194,6 +1385,7 @@ local function runMatch(info: MatchInfo)
 					if inSwing then
 						local hp = math.max(0, dHum.Health - 30)
 						dHum.Health = hp
+						abilities:OnKillerHitLanded()
 						local pushDir = if dist > 0.1 then flat.Unit else look
 						dRoot.AssemblyLinearVelocity = pushDir * 44 + Vector3.new(0, 14, 0)
 						local lbl = dummy:FindFirstChild("DummyStatusLabel", true)
@@ -1337,6 +1529,7 @@ local function runMatch(info: MatchInfo)
 				abilities:UsePassiveAction(player, action)
 			end
 		end,
+		OnRequestReturnToLobby = onRequestReturnToLobby,
 		AbortForStudio = function()
 			if not RunService:IsStudio() or ended then
 				return
@@ -1369,6 +1562,7 @@ local function runMatch(info: MatchInfo)
 			end
 			if state == "InProgress" and table.find(survivors, requester) ~= nil then
 				emeraldsRestored = GameConfigs.Match.EmeraldsRequired
+				publishCorruption(lastElapsed)
 				startShowdown()
 				task.defer(function()
 					local currentShowdown = showdown
@@ -1419,6 +1613,7 @@ local function runMatch(info: MatchInfo)
 	state = "InProgress"
 	health:Start()
 	rings:Start()
+	ringMonitors:Start()
 	altars:Start()
 	abilities:Start()
 	timer:Start()
@@ -1669,6 +1864,13 @@ function GameManager.Start()
 		local match = activeMatch
 		if match ~= nil then
 			match.OnPassiveAction(player, action)
+		end
+	end)
+
+	Remotes.Events.RequestReturnToLobby.OnServerEvent:Connect(function(player: Player)
+		local match = activeMatch
+		if match ~= nil then
+			match.OnRequestReturnToLobby(player)
 		end
 	end)
 

@@ -103,18 +103,26 @@ end
 -- Specific Rich 3D Ability VFX Builders
 --------------------------------------------------------------------------------
 
--- 1. OriginalX: Crimson Pursuit Telegraph (pulsing red reticle locked on target!)
+-- 1. OriginalX: Crimson Pursuit Telegraph (pulsing red reticle locked on target or StudioTestDummy!)
 local function vfxCrimsonPursuitTelegraph(pos: Vector3, data: { [string]: any }?)
 	local dur = if data and type(data.Duration) == "number" then data.Duration else 0.65
 	local targetUid = if data and type(data.TargetUserId) == "number" then data.TargetUserId else 0
+	local targetDummy = data ~= nil and data.TargetDummy == true
 	local crimson = Color3.fromRGB(245, 22, 46)
 
 	spawnSpherePulse(pos + Vector3.new(0, 1.5, 0), crimson, 2.0, 12.0, dur, 0.25)
 	spawnRing(CFrame.new(pos), crimson, 1.5, 11.0, 0.35, dur)
 
 	local _, tRoot = getPlayerRoot(targetUid)
+	if tRoot == nil and targetDummy then
+		local dummy = workspace:FindFirstChild("StudioTestDummy")
+		local dRoot = if dummy then dummy:FindFirstChild("HumanoidRootPart") else nil
+		if dRoot ~= nil and dRoot:IsA("BasePart") then
+			tRoot = dRoot
+		end
+	end
 	if tRoot ~= nil then
-		-- Red lock-on reticle hovering around the targeted survivor during telegraph!
+		-- Red lock-on reticle hovering around the targeted survivor or bot during telegraph!
 		local reticle = makePart("PursuitReticle", Enum.PartType.Cylinder, Vector3.new(0.25, 7.5, 7.5), CFrame.new(tRoot.Position) * CFrame.Angles(0, 0, math.rad(90)), crimson, 0.2)
 		local beam = makePart("PursuitBeam", Enum.PartType.Cylinder, Vector3.new(42, 0.65, 0.65), CFrame.new(tRoot.Position + Vector3.new(0, 21, 0)) * CFrame.Angles(0, 0, math.rad(90)), crimson, 0.45)
 		local started = os.clock()
@@ -136,7 +144,164 @@ local function vfxCrimsonPursuitTelegraph(pos: Vector3, data: { [string]: any }?
 	end
 end
 
--- 2. OriginalX: Active Crimson Pursuit Homing Flight ribbon & streaming claw rings!
+-- Spawns a translucent glowing speed-light afterimage copy of OriginalX frozen in its live flight pose.
+local function spawnPursuitAfterimage(killerChar: Model, kRoot: BasePart, isLocalCaster: boolean, low: boolean)
+	local life = if low then 0.28 else 0.42
+	local startTrans = if isLocalCaster then 0.42 else 0.30
+	local brightColor = Color3.fromRGB(255, 68, 96)
+	local fadeColor = Color3.fromRGB(118, 6, 24)
+
+	local vel = kRoot.AssemblyLinearVelocity
+	local backDir = if vel.Magnitude > 2 then -vel.Unit else -kRoot.CFrame.LookVector
+	local backOffset = backDir * (if isLocalCaster then 0.95 else 0.35)
+
+	local morph = killerChar:FindFirstChild("SkinnedMorph")
+	if morph ~= nil and morph:IsA("Model") then
+		local srcRoot = morph:FindFirstChild("RootPart")
+		if srcRoot == nil or not srcRoot:IsA("BasePart") then
+			return
+		end
+
+		local srcBones: { [string]: CFrame } = {}
+		for _, desc in morph:GetDescendants() do
+			if desc:IsA("Bone") then
+				srcBones[desc.Name] = desc.Transform
+			end
+		end
+
+		local ghost = morph:Clone()
+		ghost.Name = "PursuitAfterimage"
+
+		local ghostRoot: BasePart? = nil
+		local ghostMeshes: { BasePart } = {}
+
+		for _, desc in ghost:GetDescendants() do
+			if
+				desc.Name == "SkinnedMorphWeld"
+				or desc.Name == "InitialPoses"
+				or desc:IsA("SurfaceAppearance")
+				or desc:IsA("Decal")
+				or desc:IsA("Texture")
+				or desc:IsA("Script")
+				or desc:IsA("LocalScript")
+				or desc:IsA("Humanoid")
+				or desc:IsA("Animator")
+				or desc:IsA("AnimationController")
+				or desc:IsA("Sound")
+				or desc:IsA("Light")
+				or desc:IsA("ParticleEmitter")
+				or desc:IsA("Trail")
+				or desc:IsA("Beam")
+				or desc:IsA("BillboardGui")
+				or desc:IsA("Highlight")
+			then
+				desc:Destroy()
+			end
+		end
+
+		local rp = ghost:FindFirstChild("RootPart")
+		if rp ~= nil and rp:IsA("BasePart") then
+			ghostRoot = rp
+			rp.CFrame = srcRoot.CFrame + backOffset
+			rp.Anchored = true
+			rp.CanCollide = false
+			rp.CanTouch = false
+			rp.CanQuery = false
+			rp.CastShadow = false
+			rp.Transparency = 1
+		end
+
+		for _, desc in ghost:GetDescendants() do
+			if desc:IsA("Bone") then
+				local tf = srcBones[desc.Name]
+				if tf ~= nil then
+					desc.Transform = tf
+				end
+			elseif desc:IsA("BasePart") and desc ~= ghostRoot then
+				desc.Anchored = false
+				desc.CanCollide = false
+				desc.CanTouch = false
+				desc.CanQuery = false
+				desc.CastShadow = false
+				desc.Massless = true
+				desc.Material = Enum.Material.Neon
+				desc.Color = brightColor
+				desc.Transparency = startTrans
+				table.insert(ghostMeshes, desc)
+			end
+		end
+
+		if ghostRoot == nil or #ghostMeshes == 0 then
+			ghost:Destroy()
+			return
+		end
+
+		ghost.Parent = getFolder()
+
+		local twInfo = TweenInfo.new(life, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+		for index, meshPart in ghostMeshes do
+			local tw = TweenService:Create(meshPart, twInfo, {
+				Transparency = 1,
+				Color = fadeColor,
+			})
+			tw:Play()
+			if index == 1 then
+				tw.Completed:Once(function()
+					if ghost.Parent ~= nil then
+						ghost:Destroy()
+					end
+				end)
+			end
+		end
+		Debris:AddItem(ghost, life + 0.18)
+		return
+	end
+
+	-- Fallback for non-skinned R15 avatars
+	local folder = Instance.new("Model")
+	folder.Name = "PursuitAfterimage"
+	local clonedParts: { BasePart } = {}
+	for _, desc in killerChar:GetDescendants() do
+		if desc:IsA("BasePart") and desc.Name ~= "HumanoidRootPart" and desc.Transparency < 0.95 then
+			local p = Instance.new("Part")
+			p.Size = desc.Size
+			p.CFrame = desc.CFrame + backOffset
+			p.Material = Enum.Material.Neon
+			p.Color = brightColor
+			p.Transparency = startTrans
+			p.Anchored = true
+			p.CanCollide = false
+			p.CanTouch = false
+			p.CanQuery = false
+			p.CastShadow = false
+			p.Parent = folder
+			table.insert(clonedParts, p)
+		end
+	end
+	if #clonedParts == 0 then
+		folder:Destroy()
+		return
+	end
+	folder.Parent = getFolder()
+	local twInfo = TweenInfo.new(life, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+	for index, p in clonedParts do
+		local tw = TweenService:Create(p, twInfo, {
+			Transparency = 1,
+			Color = fadeColor,
+		})
+		tw:Play()
+		if index == 1 then
+			tw.Completed:Once(function()
+				if folder.Parent ~= nil then
+					folder:Destroy()
+				end
+			end)
+		end
+	end
+	Debris:AddItem(folder, life + 0.18)
+end
+
+-- 2. OriginalX: Active Crimson Pursuit Homing Flight ribbon, speed-light afterimages & claw rings!
 local function vfxCrimsonPursuitFlight(data: { [string]: any }?)
 	local killerUid = if data and type(data.UserId) == "number" then data.UserId else 0
 	local dur = if data and type(data.Duration) == "number" then data.Duration else 3.8
@@ -144,6 +309,7 @@ local function vfxCrimsonPursuitFlight(data: { [string]: any }?)
 	if killerPlr == nil or kRoot == nil then
 		return
 	end
+	local isLocalCaster = killerPlr == Players.LocalPlayer
 	local crimson = Color3.fromRGB(245, 20, 42)
 	local low = isLowVFX()
 
@@ -164,11 +330,21 @@ local function vfxCrimsonPursuitFlight(data: { [string]: any }?)
 	trail.Parent = kRoot
 
 	local started = os.clock()
+	local sawFlying = false
 	local lastRing = 0
+	local lastGhost = 0
+	local lastGhostPos: Vector3? = nil
+	local ghostInterval = if low then 0.09 else 0.045
 	local conn: RBXScriptConnection? = nil
 	conn = RunService.Heartbeat:Connect(function()
 		local now = os.clock()
-		local active = killerPlr.Parent ~= nil and killerPlr:GetAttribute("CrimsonPursuitState") == "Flying"
+		local stateAttr = if killerPlr.Parent ~= nil then killerPlr:GetAttribute("CrimsonPursuitState") else nil
+		if stateAttr == "Flying" then
+			sawFlying = true
+		end
+		-- Grace window in case GameVFX("CrimsonPursuitStart") arrives 1-2 frames before the attribute replicates
+		local waitingForRep = (not sawFlying) and (now - started) < 0.40 and stateAttr == "Telegraph"
+		local active = killerPlr.Parent ~= nil and (stateAttr == "Flying" or waitingForRep)
 		if not active or (now - started) > dur + 0.3 or kRoot.Parent == nil then
 			if conn ~= nil then conn:Disconnect() end
 			trail.Enabled = false
@@ -176,6 +352,17 @@ local function vfxCrimsonPursuitFlight(data: { [string]: any }?)
 			Debris:AddItem(a0, 0.6)
 			Debris:AddItem(a1, 0.6)
 			return
+		end
+		if (now - lastGhost) >= ghostInterval then
+			local curPos = kRoot.Position
+			if lastGhostPos == nil or (curPos - lastGhostPos).Magnitude >= 1.0 then
+				lastGhost = now
+				lastGhostPos = curPos
+				local killerChar = killerPlr.Character
+				if killerChar ~= nil then
+					spawnPursuitAfterimage(killerChar, kRoot, isLocalCaster, low)
+				end
+			end
 		end
 		if not low and (now - lastRing) >= 0.14 then
 			lastRing = now

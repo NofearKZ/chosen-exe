@@ -74,8 +74,9 @@ local SOUNDS = {
 	KillerStepStone = "rbxassetid://9116477297", -- Massive Footstep Impact 10
 	KillerStepWood = "rbxassetid://9116479357", -- Massive Footstep Impact 8
 	Spring = "rbxassetid://9120371232", -- Vehicle Door Bump Slamming Metal Door 10: heavy mechanical clunk
+	MonitorBreak = "rbxassetid://82689011355732", -- Classic Green Hill Monitor break
 	RingPickup = "rbxassetid://9126076030", -- Synth Sparkle Tone Burst Pin
-	RingScatter = "rbxassetid://9113849583", -- Coin Throws 2
+	RingScatter = "rbxassetid://99200850658035", -- Classic Sonic Ring Loss / Scatter
 	SuperTransform = "rbxassetid://9120057087", -- Time Warp Build Up Boomy Explosion 5
 	SuperRise = "rbxassetid://9125805094", -- ABL_Levitate
 	SuperAwaken = "rbxassetid://9126102254", -- ABL_Awaken
@@ -564,6 +565,30 @@ local function resolveSuperMusic(): (string, number)
 	return "", volumes.SuperDefault or 0.50
 end
 
+local HALFWAY_ALTARS_THRESHOLD = math.ceil(GameConfigs.Match.EmeraldsRequired / 2)
+local cachedRestoredAltars = 0
+local lastRestoredCheckAt = 0
+
+local function getRestoredAltarCount(): number
+	local attr = workspace:GetAttribute("RestoredAltars")
+	local fromAttr = if type(attr) == "number" then math.floor(attr) else 0
+	local now = os.clock()
+	if now - lastRestoredCheckAt >= 0.4 then
+		lastRestoredCheckAt = now
+		local completed = 0
+		local altarsFolder = workspace:FindFirstChild(GameConfigs.World.Altars)
+		if altarsFolder ~= nil then
+			for _, altar in altarsFolder:GetChildren() do
+				if altar:GetAttribute("Completed") == true then
+					completed += 1
+				end
+			end
+		end
+		cachedRestoredAltars = completed
+	end
+	return math.max(fromAttr, cachedRestoredAltars)
+end
+
 local function resolveDesiredMusic(): (string, boolean, number)
 	local musicTable = AudioConfig.Music :: { [string]: string }
 	local volumes = AudioConfig.MusicVolumes :: { [string]: number }
@@ -589,6 +614,13 @@ local function resolveDesiredMusic(): (string, boolean, number)
 		local superId, superVol = resolveSuperMusic()
 		if superId ~= "" then
 			return superId, true, superVol
+		end
+	end
+	-- Halfway-altars wildfire soundtrack (>= 4 of 7 restored altars): crossfades in over MatchAmbient!
+	if getRestoredAltarCount() >= HALFWAY_ALTARS_THRESHOLD then
+		local fireTrack = musicTable.MatchWildfire or ""
+		if fireTrack ~= "" and fireTrack ~= "rbxassetid://0" then
+			return fireTrack, true, volumes.MatchWildfire or 0.54
 		end
 	end
 	-- Chase music is not a bed track: TerrorMusic layers it on top and fades this bed out.
@@ -2468,12 +2500,36 @@ local EMERALD_SPECS = {
 	{ Name = "Emerald_White", Color = Color3.fromRGB(245, 250, 255) },
 }
 
--- 3-beat 7 Rift Shards orbiting & converging vortex for Super Transformation!
+-- Variant A: All 7 Chaos Emeralds launch physically off their 7 Angel Island Altars with bright
+-- colored trails across the sky, swoop into orbit around the Chosen One, and converge inward!
 local function playSuperEmeraldOrbitVFX(startPos: Vector3, data: { [string]: any }?)
 	local targetUserId = if data and type(data.UserId) == "number" then data.UserId else 0
 	local duration = if data and type(data.Duration) == "number" then data.Duration else 1.75
 	local liftY = if data and type(data.LiftY) == "number" then data.LiftY else 7.0
 	local targetPlayer = if targetUserId ~= 0 then Players:GetPlayerByUserId(targetUserId) else nil
+
+	-- Resolve the 7 launch origins from server-sent AltarOrigins (safe under StreamingEnabled) + local workspace fallback
+	local originByName: { [string]: Vector3 } = {}
+	if data ~= nil and type(data.AltarOrigins) == "table" then
+		for name, pos in data.AltarOrigins :: { [string]: any } do
+			if typeof(pos) == "Vector3" then
+				originByName[name] = pos
+			end
+		end
+	end
+	local altarsFolder = workspace:FindFirstChild(GameConfigs.World.Altars)
+	if altarsFolder ~= nil then
+		for _, altar in altarsFolder:GetChildren() do
+			local emName = altar:GetAttribute("EmeraldName")
+			local core = if altar:IsA("Model")
+				then (altar.PrimaryPart or altar:FindFirstChild("EmeraldCore"))
+				elseif altar:IsA("BasePart") then altar
+				else nil
+			if type(emName) == "string" and originByName[emName] == nil and core ~= nil and core:IsA("BasePart") then
+				originByName[emName] = core.Position
+			end
+		end
+	end
 
 	play2D(SOUNDS.SuperRise, 0.72, 0.94, busSFX)
 	triggerMusicDuck(0.56, duration + 1.0)
@@ -2487,16 +2543,18 @@ local function playSuperEmeraldOrbitVFX(startPos: Vector3, data: { [string]: any
 	local emFolder = if repProps then repProps:FindFirstChild("ChaosEmeralds") else nil
 
 	local gems: { BasePart } = {}
+	local gemOrigins: { Vector3 } = {}
+	local gemBaseSizes: { Vector3 } = {}
 	for idx, spec in EMERALD_SPECS do
 		local tmpl = if emFolder then emFolder:FindFirstChild(spec.Name) else nil
 		local gem: BasePart
 		if tmpl ~= nil and tmpl:IsA("BasePart") then
 			gem = tmpl:Clone()
-			gem.Size = tmpl.Size * 0.72
+			gem.Size = tmpl.Size * 1.15
 		else
 			local fallback = Instance.new("Part")
 			fallback.Shape = Enum.PartType.Ball
-			fallback.Size = Vector3.new(1.3, 1.3, 1.3)
+			fallback.Size = Vector3.new(1.5, 1.5, 1.5)
 			fallback.Material = Enum.Material.Neon
 			fallback.Color = spec.Color
 			gem = fallback
@@ -2507,24 +2565,41 @@ local function playSuperEmeraldOrbitVFX(startPos: Vector3, data: { [string]: any
 		gem.CanQuery = false
 		gem.CanTouch = false
 		gem.CastShadow = false
+		gem.Material = Enum.Material.Neon
 		gem.Color = spec.Color
+		gem.Transparency = 0
+
+		local originPos = originByName[spec.Name]
+		if originPos == nil then
+			local fallbackAng = ((idx - 1) / 7) * math.pi * 2
+			originPos = startPos + Vector3.new(math.cos(fallbackAng) * 55, 18, math.sin(fallbackAng) * 55)
+		end
+		gem.CFrame = CFrame.new(originPos)
 		gem.Parent = container
 
-		-- Glowing ribbon trail behind each orbiting Rift Shard
+		-- Launch sonic-ring burst right above each Angel Island altar stand!
+		spawnRing(CFrame.new(originPos + Vector3.new(0, 0.6, 0)), spec.Color, 10.5, 0.45, 0.38)
+
+		-- Long vibrant comet trail so all 7 colored Chaos Emeralds streak dramatically across the night sky!
 		local a0 = Instance.new("Attachment")
-		a0.Position = Vector3.new(0, 0.45, 0)
+		a0.Position = Vector3.new(0, 0.65, 0)
 		a0.Parent = gem
 		local a1 = Instance.new("Attachment")
-		a1.Position = Vector3.new(0, -0.45, 0)
+		a1.Position = Vector3.new(0, -0.65, 0)
 		a1.Parent = gem
 		local trail = Instance.new("Trail")
 		trail.Attachment0 = a0
 		trail.Attachment1 = a1
 		trail.Color = ColorSequence.new(spec.Color, Color3.new(1, 1, 1))
 		trail.LightEmission = 1
-		trail.Lifetime = 0.42
+		trail.Lifetime = 0.72
+		trail.WidthScale = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 1.0),
+			NumberSequenceKeypoint.new(0.65, 0.65),
+			NumberSequenceKeypoint.new(1, 0),
+		})
 		trail.Transparency = NumberSequence.new({
-			NumberSequenceKeypoint.new(0, 0.1),
+			NumberSequenceKeypoint.new(0, 0.05),
 			NumberSequenceKeypoint.new(1, 1),
 		})
 		trail.Parent = gem
@@ -2532,12 +2607,14 @@ local function playSuperEmeraldOrbitVFX(startPos: Vector3, data: { [string]: any
 		if gem:FindFirstChildOfClass("PointLight") == nil then
 			local pl = Instance.new("PointLight")
 			pl.Color = spec.Color
-			pl.Brightness = 1.8
-			pl.Range = 14
+			pl.Brightness = 2.6
+			pl.Range = 22
 			pl.Parent = gem
 		end
 
 		table.insert(gems, gem)
+		table.insert(gemOrigins, originPos)
+		table.insert(gemBaseSizes, gem.Size)
 	end
 
 	-- Rising golden aura sparks around the curled character
@@ -2571,6 +2648,9 @@ local function playSuperEmeraldOrbitVFX(startPos: Vector3, data: { [string]: any
 	chargeSparks.Rate = 28
 	chargeSparks.Parent = corePart
 
+	local FLIGHT_END = 0.44 -- 0..44%: soar across Green Hill from the 7 Altars into orbit!
+	local CONVERGE_START = 0.68 -- 44..68%: rapid orbit; 68..100%: explosive inward spiral!
+
 	local startedAt = os.clock()
 	local angle = 0
 	local lastT = startedAt
@@ -2594,31 +2674,52 @@ local function playSuperEmeraldOrbitVFX(startPos: Vector3, data: { [string]: any
 		chargeLight.Brightness = 1.5 + alpha * 4.5
 		chargeSparks.Rate = 24 + alpha * 55
 
-		-- Beat 1 (0..0.48): wide orbit R=11 accelerating 2.2->4.8 rad/s
-		-- Beat 2 (0.48..1.0): explosive inward spiral R=11->0.9 at 4.8->13.5 rad/s!
 		local omega: number
 		local radius: number
 		local tilt: number
-		if alpha < 0.48 then
-			local p = alpha / 0.48
-			omega = 2.2 + p * 2.6
-			radius = 11.0 - p * 1.2
-			tilt = p * 0.25
+		if alpha < FLIGHT_END then
+			local p = alpha / FLIGHT_END
+			omega = 2.6 + p * 1.8
+			radius = 11.2
+			tilt = p * 0.22
+		elseif alpha < CONVERGE_START then
+			local p = (alpha - FLIGHT_END) / (CONVERGE_START - FLIGHT_END)
+			omega = 4.4 + p * 2.8
+			radius = 11.2 - p * 1.4
+			tilt = 0.22 + p * 0.12
 		else
-			local p = (alpha - 0.48) / 0.52
+			local p = (alpha - CONVERGE_START) / (1 - CONVERGE_START)
 			local easeIn = p * p
-			omega = 4.8 + easeIn * 9.5
-			radius = 9.8 * (1 - easeIn * 0.90)
-			tilt = 0.25 + math.sin(p * math.pi) * 0.35
+			omega = 7.2 + easeIn * 9.5
+			radius = 9.8 * (1 - easeIn * 0.92)
+			tilt = 0.34 + math.sin(p * math.pi) * 0.32
 		end
 		angle += omega * dt
 
 		for idx, gem in gems do
 			local a = angle + ((idx - 1) / 7) * math.pi * 2
-			local yWave = math.sin(a * 2 + elapsedT * 4.5) * (1.35 * (1 - alpha * 0.7))
+			local yWave = math.sin(a * 2 + elapsedT * 4.5) * (1.3 * (1 - alpha * 0.7))
 			local localOff = Vector3.new(math.cos(a) * radius, yWave, math.sin(a) * radius)
 			local tiltedOff = (CFrame.Angles(tilt, 0, tilt * 0.5)):VectorToWorldSpace(localOff)
-			gem.CFrame = CFrame.new(center + tiltedOff) * CFrame.Angles(0, -a * 1.8, elapsedT * 1.4)
+			local orbitPos = center + tiltedOff
+
+			if alpha < FLIGHT_END then
+				-- Quadratic Bezier high-sky comet arc from this Altar directly into the orbital ring!
+				local u = alpha / FLIGHT_END
+				local eased = if u < 0.5 then 4 * u * u * u else 1 - math.pow(-2 * u + 2, 3) / 2
+				local p0 = gemOrigins[idx]
+				local dist = (orbitPos - p0).Magnitude
+				local arcHeight = math.clamp(dist * 0.22, 18, 52) + idx * 1.8
+				local p1 = p0:Lerp(orbitPos, 0.45) + Vector3.new(0, arcHeight, 0)
+				local inv = 1 - eased
+				local flyPos = (inv * inv) * p0 + (2 * inv * eased) * p1 + (eased * eased) * orbitPos
+				local scaleFactor = 1.0 - eased * 0.32
+				gem.Size = gemBaseSizes[idx] * scaleFactor
+				gem.CFrame = CFrame.new(flyPos) * CFrame.Angles(elapsedT * 3.0, -a * 2.2, elapsedT * 2.0)
+			else
+				gem.Size = gemBaseSizes[idx] * 0.68
+				gem.CFrame = CFrame.new(orbitPos) * CFrame.Angles(0, -a * 1.8, elapsedT * 1.4)
+			end
 		end
 
 		if alpha >= 1 or container.Parent == nil then
@@ -2726,7 +2827,7 @@ local function handleVFX(effectType: string, position: Vector3, extra: any)
 		play3D(SOUNDS.RingPickup, position, 0.48, 0.98 + math.random() * 0.08, 55, busSFX)
 		spawnBurst(position, Color3.fromRGB(255, 215, 45), 10, 9, 0.4)
 	elseif effectType == "RingHit" then
-		play3D(SOUNDS.RingScatter, position, 0.72, 0.98 + math.random() * 0.06, 90, busSFX)
+		play3D(SOUNDS.RingScatter, position, 0.85, 1.0, 110, busSFX)
 		play3D(SOUNDS.KillerSmash, position, 0.44, 1.15, 85, busSFX)
 		spawnShockwave(position, Color3.fromRGB(255, 195, 45), 7, 0.28)
 		spawnBurst(position, Color3.fromRGB(255, 205, 45), 24, 20, 0.6)
@@ -3124,6 +3225,19 @@ local function handleVFX(effectType: string, position: Vector3, extra: any)
 	elseif effectType == "AwakenReady" then
 		spawnRing(CFrame.new(position), Color3.fromRGB(255, 218, 62), 10, 0.5, 0.55)
 		spawnBurst(position, Color3.fromRGB(255, 232, 96), 24, 16, 0.65)
+	elseif effectType == "MonitorBreak" then
+		local isBreaker = data ~= nil and data.UserId == player.UserId
+		local reward = if data and type(data.Rings) == "number" then math.floor(data.Rings) else 10
+		if isBreaker then
+			play2D(SOUNDS.MonitorBreak, 0.85, 1.0, busSFX)
+			play2D(SOUNDS.RingPickup, 0.72, 1.05, busSFX)
+		else
+			play3D(SOUNDS.MonitorBreak, position, 0.78, 1.0, 145, busSFX)
+			play3D(SOUNDS.RingPickup, position, 0.60, 1.05, 115, busSFX)
+		end
+		spawnShockwave(position + Vector3.new(0, 1.2, 0), Color3.fromRGB(255, 216, 56), 9.5, 0.34)
+		spawnBurst(position + Vector3.new(0, 1.4, 0), Color3.fromRGB(255, 225, 85), 22, 18, 0.48)
+		floatText(position + Vector3.new(0, 2.8, 0), `+{reward} RINGS`, Color3.fromRGB(255, 224, 64), 30)
 	end
 end
 

@@ -26,6 +26,7 @@ export type Profile = {
 	EnergySeconds: number, -- full meter; for Ability: the window's length
 	ClimbSpeed: number,
 	MaxAltitude: number,
+	MaxWorldY: number, -- universal world-Y ceiling across the map
 	AirSpeedMultiplier: number, -- horizontal speed while flying
 	Refills: boolean, -- the meter refills on the ground (not for an ability window)
 }
@@ -38,6 +39,7 @@ local SUPER: Profile = table.freeze({
 	EnergySeconds = Movement.SuperFlightEnergySeconds,
 	ClimbSpeed = Movement.SuperFlightClimbSpeed,
 	MaxAltitude = Movement.SuperFlightMaxAltitude,
+	MaxWorldY = Movement.FlightMaxWorldY,
 	AirSpeedMultiplier = 1,
 	Refills = true,
 })
@@ -48,6 +50,7 @@ local AERIAL_SUPER: Profile = table.freeze({
 	EnergySeconds = Movement.AerialSuperFlightEnergySeconds,
 	ClimbSpeed = Movement.AerialSuperFlightClimbSpeed,
 	MaxAltitude = Movement.SuperFlightMaxAltitude,
+	MaxWorldY = Movement.FlightMaxWorldY,
 	AirSpeedMultiplier = Movement.AerialSuperFlightAirSpeedMultiplier,
 	Refills = true,
 })
@@ -58,6 +61,7 @@ local KILLER: Profile = table.freeze({
 	EnergySeconds = Movement.KillerFlightEnergySeconds,
 	ClimbSpeed = Movement.KillerFlightClimbSpeed,
 	MaxAltitude = Movement.SuperFlightMaxAltitude,
+	MaxWorldY = Movement.FlightMaxWorldY,
 	AirSpeedMultiplier = 1,
 	Refills = true,
 })
@@ -100,6 +104,7 @@ function FlightRules.ForPlayer(player: Player, now: number): Profile?
 		EnergySeconds = window,
 		ClimbSpeed = Movement.AbilityFlightClimbSpeed,
 		MaxAltitude = Movement.SuperFlightMaxAltitude,
+		MaxWorldY = Movement.FlightMaxWorldY,
 		AirSpeedMultiplier = 1,
 		Refills = false,
 	}

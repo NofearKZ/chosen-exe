@@ -17,6 +17,7 @@ local RunService = game:GetService("RunService")
 
 local GameConfigs = require(ReplicatedStorage.Shared.Configs.GameConfigs)
 local Remotes = require(ReplicatedStorage.Shared.Remotes)
+local Locale = require(ReplicatedStorage.Shared.Util.Locale)
 local UI = require(script.Parent.Parent.Util.UI)
 local Sfx = require(script.Parent.Parent.Util.Sfx)
 local SettingsController = require(script.Parent.SettingsController)
@@ -64,6 +65,15 @@ local ERROR_TEXT: { [string]: string } = {
 	Restricted = "Spins can't be bought with Coins here. Earn them from matches, quests and daily bonuses.",
 }
 
+local function errorText(code: string): string
+	local key = `Err.{code}`
+	local translated = Locale.T(key)
+	if translated ~= key then
+		return translated
+	end
+	return ERROR_TEXT[code] or code
+end
+
 local SocialService = game:GetService("SocialService")
 
 local LobbyController = {}
@@ -85,10 +95,47 @@ local modalTitle: TextLabel
 local modalStroke: UIStroke
 local tabPages: { [LobbyTab]: Frame } = {}
 
--- Play page
+-- Play / CRT Matchmaking Lobby Room (Concept 1)
 local roleButtons: { [Role]: TextButton } = {}
+local modeButtons: { [string]: TextButton } = {}
+local privacyButtons: { [string]: TextButton } = {}
 local statusLabel: TextLabel
 local playStatsLabel: TextLabel
+local roomBannerLabel: TextLabel
+local roomRosterScroll: ScrollingFrame
+local roomReadyBtn: TextButton
+local roomWalk3DBtn: TextButton
+local roomWardrobeBtn: TextButton
+local roomInviteBtn: TextButton
+local roomRoleHeader: TextLabel
+local roomModeHeader: TextLabel
+local roomPrivacyHeader: TextLabel
+local roomLoadoutHeader: TextLabel
+local roomRosterHeader: TextLabel
+local roomStyleLabel: TextLabel
+local roomKillerLabel: TextLabel
+local lobbyMiniBar: Frame
+local miniStatusLabel: TextLabel
+local miniOpenBtn: TextButton
+local miniReadyBtn: TextButton
+local miniLangBtn: TextButton
+local playBlockFrame: Frame? = nil
+local localLobbyReady = false
+local lobbyPrivacy: string = "Open"
+local lobbyHostUserId = 0
+local cachedRoomSnapshot: { [string]: any }? = nil
+local roomCameraActive = false
+local killerQuickOrder: { string } = { "Random" }
+do
+	local kIds: { string } = {}
+	for kId in GameConfigs.Killers do
+		table.insert(kIds, kId)
+	end
+	table.sort(kIds)
+	for _, kId in kIds do
+		table.insert(killerQuickOrder, kId)
+	end
+end
 
 -- Gacha page
 local gachaBalanceLabel: TextLabel
@@ -109,7 +156,7 @@ local previewRig: Model? = nil
 local previewEmblem: ImageLabel
 local previewNameLabel: TextLabel
 local previewMetaLabel: TextLabel
-local previewDescLabel: TextLabel
+local previewSkillsScroll: ScrollingFrame
 local previewEquipBtn: TextButton
 local previewAngle = 0
 local previewCam: Camera? = nil
@@ -160,10 +207,18 @@ end
 
 local function styleName(styleId: string): string
 	if styleId == "" then
-		return "(Empty)"
+		return Locale.T("Common.Empty")
 	end
 	local s = GameConfigs.Styles[styleId]
 	return if s then s.DisplayName else styleId
+end
+
+local function killerDisplayName(killerId: string): string
+	if killerId == "" or killerId == "Random" then
+		return Locale.T("Common.Random")
+	end
+	local k = GameConfigs.Killers[killerId]
+	return if k then k.DisplayName else killerId
 end
 
 local function refreshTopStrip()
@@ -173,20 +228,35 @@ end
 local function refreshRoleButtons()
 	for role, btn in roleButtons do
 		local active = role == selectedRole
+		btn.Text = if role == "Survivor" then Locale.T("Common.Survivor") else Locale.T("Common.Killer")
 		btn.BackgroundColor3 = if not active
 			then Colors.PanelLight
 			elseif role == "Killer" then Colors.Killer
 			else Colors.Survivor
 	end
+	for mode, btn in modeButtons do
+		local active = mode == selectedMode
+		btn.Text = if mode == "Ranked" then Locale.T("Common.Ranked") else Locale.T("Common.Casual")
+		btn.BackgroundColor3 = if not active
+			then Colors.PanelLight
+			elseif mode == "Ranked" then Color3.fromRGB(165, 68, 28)
+			else Color3.fromRGB(32, 130, 82)
+	end
 end
 
+local refreshLobbyRoomUI: () -> () = function() end
+
 local function refreshPlayPage()
-	local eq = attrText("EquippedStyle", "")
-	playStatsLabel.Text = table.concat({
-		`SURVIVOR RANK:  {attrText("SurvivorRank", "D")}  ({attrText("SurvivorMMR", "500")} MMR)`,
-		`KILLER RANK:    {attrText("KillerRank", "D")}  ({attrText("KillerMMR", "500")} MMR)`,
-		`ACTIVE STYLE:   {styleName(eq)}`,
-	}, "\n")
+	if playStatsLabel ~= nil then
+		local eq = attrText("EquippedStyle", "")
+		local startMMR = tostring(GameConfigs.Ranked.StartingMMR)
+		playStatsLabel.Text = table.concat({
+			`{Locale.T("Common.Survivor")}: {attrText("SurvivorRank", "C")} ({attrText("SurvivorMMR", startMMR)} MMR)  |  {Locale.T("Common.Killer")}: {attrText("KillerRank", "C")} ({attrText("KillerMMR", startMMR)} MMR)`,
+			`{styleName(eq)}  ·  {Locale.T("Room.KillerPick")}: {killerDisplayName(attrText("EquippedKiller", "Random"))}`,
+		}, "\n")
+	end
+	refreshRoleButtons()
+	refreshLobbyRoomUI()
 end
 
 -- "Common 60% • Rare 25% • ..." from GameConfigs.Gacha (lucky spins drop the excluded rarities).
@@ -218,9 +288,9 @@ local function refreshGachaPage()
 	local pity = tonumber(player:GetAttribute("MythicPityCounter")) or 0
 	local maxPity = GameConfigs.Gacha.MythicPity
 
-	gachaBalanceLabel.Text = `Coins: {coins}   |   Normal Spins: {nSpins}   |   Lucky Spins: {lSpins}`
+	gachaBalanceLabel.Text = Locale.F("Gacha.Balance", { coins = coins, normal = nSpins, lucky = lSpins })
 	pityFill.Size = UDim2.fromScale(math.clamp(pity / maxPity, 0, 1), 1)
-	pityLabel.Text = `MYTHIC PITY  {pity} / {maxPity}   ({maxPity - pity} until guaranteed Mythic)`
+	pityLabel.Text = Locale.F("Gacha.Pity", { cur = pity, max = maxPity, left = maxPity - pity })
 end
 
 --------------------------------------------------------------------------------
@@ -309,7 +379,7 @@ local function osdText(parent: Instance, props: { [string]: any }, className: st
 		t.BackgroundTransparency = 1
 		t.Size = UDim2.fromScale(1, 1)
 		t.Position = UDim2.fromOffset(dx, 0)
-		t.Font = OSD_FONT
+		t.Font = Locale.ArcadeFont()
 		t.TextSize = 18
 		t.TextXAlignment = Enum.TextXAlignment.Left
 		for key, value in props do
@@ -329,6 +399,14 @@ local function osdText(parent: Instance, props: { [string]: any }, className: st
 	main:GetPropertyChangedSignal("Text"):Connect(function()
 		pink.Text = main.Text
 		cyan.Text = main.Text
+	end)
+	Locale.OnChanged(function()
+		local f = Locale.ArcadeFont()
+		if main.Parent ~= nil then
+			pink.Font = f
+			cyan.Font = f
+			main.Font = f
+		end
 	end)
 	holder.Parent = parent
 	return main
@@ -390,13 +468,40 @@ local function bestClassText(): string
 	return if bestTier == "" then best else `{best} {bestTier}`
 end
 
+local function channelLabel(id: string): string
+	local key = `Channel.{id}`
+	local t = Locale.T(key)
+	if t ~= key then
+		return t
+	end
+	return string.upper(id)
+end
+
+local function stationLabel(id: string): string
+	local key = `Station.{id}`
+	local t = Locale.T(key)
+	if t ~= key then
+		return t
+	end
+	return STATION_NAMES[id] or string.upper(id)
+end
+
+local function questShortLabel(id: string): string
+	local key = `Quest.{id}`
+	local t = Locale.T(key)
+	if t ~= key then
+		return t
+	end
+	return QUEST_SHORT[id] or string.upper(id)
+end
+
 local function refreshChannels()
 	for index, spec in CHANNELS do
 		local row = channelRows[spec.Id]
 		if row ~= nil then
 			local on = activeTab == spec.Id
 			local badge = if spec.Id == "Quests" and readyQuests > 0 then ` ·{readyQuests}` else ""
-			row.Button.Text = `{if on then "▶ " else ""}0{index} {spec.Label}{badge}`
+			row.Button.Text = `{if on then "▶ " else ""}0{index} {channelLabel(spec.Id)}{badge}`
 			row.Button.TextColor3 = if on then OSD_GREEN else OSD_WHITE
 			row.Holder.BackgroundColor3 = if on then OSD_GREEN else Color3.new(0, 0, 0)
 			row.Holder.BackgroundTransparency = if on then 0.82 else 0.62
@@ -417,7 +522,7 @@ local function refreshDaily()
 		local entry = list[i]
 		local def = if entry then questDefById[tostring(entry.Id)] else nil
 		if entry == nil or def == nil then
-			row.Name.Text = if i == 1 then "TUNING..." else ""
+			row.Name.Text = if i == 1 then Locale.T("Lobby.Tuning") else ""
 			row.Count.Text = ""
 			setSegments(row.Segments, 0, OSD_GREEN)
 		else
@@ -426,8 +531,8 @@ local function refreshDaily()
 			if progress >= def.Goal and not claimed then
 				readyQuests += 1
 			end
-			row.Name.Text = QUEST_SHORT[def.Id] or string.upper(def.Id)
-			row.Count.Text = if claimed then "DONE" else `{math.floor(progress)}/{def.Goal}`
+			row.Name.Text = questShortLabel(def.Id)
+			row.Count.Text = if claimed then Locale.T("Common.Done") else `{math.floor(progress)}/{def.Goal}`
 			setSegments(row.Segments, progress / def.Goal, if progress >= def.Goal then Colors.Gold else OSD_GREEN)
 		end
 	end
@@ -439,21 +544,21 @@ local function refreshPlayBlock(status: { [string]: any }?)
 		return
 	end
 	local color = OSD_WHITE
-	if queueState == "Queued" then
-		color = OSD_RED
-		playButton.Text = "■ STOP"
+	if queueState == "Queued" or localLobbyReady then
+		color = OSD_GREEN
+		playButton.Text = `✔ {Locale.T("Room.ReadyBtn")}`
 		local waited = tonumber(status and status.WaitSeconds) or 0
 		local killers = tonumber(status and status.QueuedKillers)
 		local survivors = tonumber(status and status.QueuedSurvivors)
-		playStateLabel.Text = `● REC {UI.formatTime(waited)}`
+		playStateLabel.Text = `● {Locale.T("Room.StatusReady")} {UI.formatTime(waited)}`
 			.. (if killers ~= nil and survivors ~= nil then ` · {killers}K / {survivors}S` else "")
 	elseif queueState == "MatchFound" or queueState == "Teleporting" or queueState == "InMatch" then
 		color = OSD_GREEN
-		playButton.Text = "▶▶ FOUND"
-		playStateLabel.Text = "CH 07 · LOADING"
+		playButton.Text = Locale.T("Room.FoundBtn")
+		playStateLabel.Text = `CH 07 · {Locale.T("Common.Loading")}`
 	else
-		playButton.Text = "▶ PLAY"
-		playStateLabel.Text = `1 KILLER VS {GameConfigs.Match.MinSurvivors}-{GameConfigs.Match.MaxSurvivors}`
+		playButton.Text = Locale.T("Room.PlayBtn")
+		playStateLabel.Text = Locale.F("Room.FormatLine", { min = GameConfigs.Match.MinSurvivors, max = GameConfigs.Match.MaxSurvivors })
 	end
 	playButton.TextColor3 = color
 	playStateLabel.TextColor3 = color
@@ -468,9 +573,11 @@ refreshOSD = function()
 	currencyLabels.NormalSpins.Text = `▣{attrText("NormalSpins", "0")}`
 	currencyLabels.LuckySpins.Text = `✦{attrText("LuckySpins", "0")}`
 	osdIdLabel.Text = `{string.upper(player.DisplayName)} · {bestClassText()}`
-	roleButton.Text = `◀ {string.upper(selectedRole)} ▶`
+	local roleText = if selectedRole == "Killer" then Locale.T("Common.Killer") else Locale.T("Common.Survivor")
+	local modeText = if selectedMode == "Ranked" then Locale.T("Common.Ranked") else Locale.T("Common.Casual")
+	roleButton.Text = `◀ {roleText} ▶`
 	roleButton.TextColor3 = if selectedRole == "Killer" then OSD_RED else OSD_GREEN
-	modeButton.Text = if phoneMenu then `◀ {string.upper(selectedMode)} ▶` else `· {string.upper(selectedMode)}`
+	modeButton.Text = if phoneMenu then `◀ {modeText} ▶` else `· {modeText}`
 end
 
 -- "CH 07 · LOADING": covers the screen when a match is found and rides along the teleport.
@@ -702,14 +809,59 @@ local function attachPreviewAccessory(rig: Model, template: Instance)
 	clone.Parent = rig
 end
 
-local PREVIEW_TIER_DESC: { [string]: string } = {
-	Common = "Tier 1: Soft glow aura + light ribbon trail",
-	Rare = "Tier 2: Dual ring aura + bright streak trail",
-	Epic = "Tier 3: Pulsing rune halo + plasma spark trail",
-	Legendary = "Tier 4: Radiant 3D rings + solar ribbon trail",
-	Mythic = "Tier 5 SPECIAL: Orbiting 3D shards + Double-Helix rift wake",
-	Hyper = "Tier 6 HYPER: everything Mythic has, in the hero's own Hyper colours",
-}
+local function clearPreviewSkills()
+	if previewSkillsScroll == nil then
+		return
+	end
+	for _, ch in previewSkillsScroll:GetChildren() do
+		if ch:IsA("GuiObject") then
+			ch:Destroy()
+		end
+	end
+end
+
+local function addPreviewSkillCard(order: number, keyStr: string, nameStr: string, cdSec: number, descStr: string, col: Color3)
+	if previewSkillsScroll == nil then
+		return
+	end
+	local card = UI.panel({
+		LayoutOrder = order,
+		Size = UDim2.new(1, -6, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundColor3 = Colors.PanelLight,
+		Parent = previewSkillsScroll,
+	})
+	UI.stroke(card, col, 1, 0.35)
+	UI.padding(card, 6)
+	UI.list(card, 2)
+	local cdLabel = `{cdSec}{Locale.T("Common.Sec")} {Locale.T("Common.CD")}`
+	UI.label({
+		LayoutOrder = 1,
+		Size = UDim2.new(1, 0, 0, 15),
+		Text = if TouchLayout.IsTouch()
+			then `{string.upper(nameStr)}  ({cdLabel})`
+			else `[{keyStr}] {string.upper(nameStr)}  ({cdLabel})`,
+		TextSize = 11,
+		Font = UI.FontMono,
+		TextColor3 = col,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		Parent = card,
+	})
+	UI.label({
+		LayoutOrder = 2,
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		Text = descStr,
+		TextSize = 11,
+		TextWrapped = true,
+		Font = UI.FontRegular,
+		TextColor3 = Colors.Text,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextYAlignment = Enum.TextYAlignment.Top,
+		Parent = card,
+	})
+end
 
 local function attachPreviewRarityAura(rig: Model, styleRarity: string, col: Color3)
 	-- Hyper builds the full Mythic set (its colours come from the style).
@@ -835,22 +987,21 @@ local function updateWardrobePreview(styleId: string)
 		previewEmblem.Visible = type(emb) == "string" and emb ~= ""
 	end
 	local kit = GameConfigs.HeroAbilities[style.Hero]
-	local tierLine = PREVIEW_TIER_DESC[style.Rarity] or ""
+	clearPreviewSkills()
 	if kit ~= nil then
-		previewDescLabel.Text = if TouchLayout.IsTouch()
-			then `{tierLine}\n{kit.Q.DisplayName} • {kit.E.DisplayName} • {kit.F.DisplayName}`
-			else `{tierLine}\n[Q] {kit.Q.DisplayName} • [E] {kit.E.DisplayName} • [F] {kit.F.DisplayName}`
-	else
-		previewDescLabel.Text = tierLine
+		addPreviewSkillCard(1, "Q", kit.Q.DisplayName, kit.Q.CooldownSeconds, Locale.SkillDesc(kit.Q.Id, kit.Q.Description), kit.Q.Color)
+		addPreviewSkillCard(2, "E", kit.E.DisplayName, kit.E.CooldownSeconds, Locale.SkillDesc(kit.E.Id, kit.E.Description), kit.E.Color)
+		addPreviewSkillCard(3, "F", kit.F.DisplayName, kit.F.CooldownSeconds, Locale.SkillDesc(kit.F.Id, kit.F.Description), kit.F.Color)
+		addPreviewSkillCard(4, "C", kit.C.DisplayName, kit.C.CooldownSeconds, Locale.SkillDesc(kit.C.Id, kit.C.Description), kit.C.Color)
 	end
 
 	local activeSlot = tonumber(player:GetAttribute("ActiveStyleSlot")) or 1
 	local equippedInSlot = tostring(player:GetAttribute(`StyleSlot{activeSlot}`) or "")
 	if equippedInSlot == styleId then
-		previewEquipBtn.Text = `EQUIPPED IN SLOT {activeSlot}`
+		previewEquipBtn.Text = Locale.F("Wardrobe.EquippedSlot", { slot = activeSlot })
 		previewEquipBtn.BackgroundColor3 = Color3.fromRGB(36, 120, 72)
 	else
-		previewEquipBtn.Text = `EQUIP TO SLOT {activeSlot}`
+		previewEquipBtn.Text = Locale.F("Wardrobe.EquipSlot", { slot = activeSlot })
 		previewEquipBtn.BackgroundColor3 = Colors.Survivor
 	end
 
@@ -944,27 +1095,47 @@ local function updateKillerPreview(killerId: string)
 	if previewEmblem ~= nil then
 		previewEmblem.Visible = false
 	end
+	clearPreviewSkills()
 	if cfg ~= nil then
 		local rCol = RarityColors[cfg.Rarity] or Colors.Text
 		previewNameLabel.Text = cfg.DisplayName
 		previewNameLabel.TextColor3 = rCol
-		previewMetaLabel.Text = `{string.upper(cfg.Rarity)} • {cfg.PrimaryClass} • {string.format("%.2g", cfg.HeightScale)}x size`
+		previewMetaLabel.Text = `{string.upper(cfg.Rarity)} • {cfg.PrimaryClass} • {cfg.Title}`
 		local kit = GameConfigs.KillerAbilities[killerId]
-		local kitLine = if kit == nil then ""
-			elseif TouchLayout.IsTouch() then `{kit.Primary.DisplayName} • {kit.Secondary.DisplayName}`
-			else `[Q] {kit.Primary.DisplayName} • [R] {kit.Secondary.DisplayName}`
-		previewDescLabel.Text = `{cfg.Title}\n{kitLine}`
+		if kit ~= nil then
+			addPreviewSkillCard(1, "Q", kit.Primary.DisplayName, kit.Primary.CooldownSeconds, Locale.SkillDesc(kit.Primary.Id, kit.Primary.Description), Colors.Killer)
+			local alt = (kit :: any).AlternatePrimary
+			if alt ~= nil then
+				addPreviewSkillCard(2, "Q★", alt.DisplayName, alt.CooldownSeconds, Locale.SkillDesc(alt.Id, alt.Description), Color3.fromRGB(255, 110, 48))
+			end
+			addPreviewSkillCard(3, "R", kit.Secondary.DisplayName, kit.Secondary.CooldownSeconds, Locale.SkillDesc(kit.Secondary.Id, kit.Secondary.Description), Colors.Killer)
+		end
 	else
-		previewNameLabel.Text = "Random Killer"
+		previewNameLabel.Text = Locale.T("Wardrobe.RandomTitle")
 		previewNameLabel.TextColor3 = Colors.Killer
-		previewMetaLabel.Text = "A different killer every match"
-		previewDescLabel.Text = "Pick a killer on the left to always play as them in Casual matches. Ranked keeps its draft."
+		previewMetaLabel.Text = Locale.T("Wardrobe.RandomMeta")
+		if previewSkillsScroll ~= nil then
+			UI.label({
+				LayoutOrder = 1,
+				Size = UDim2.new(1, -6, 0, 0),
+				AutomaticSize = Enum.AutomaticSize.Y,
+				Text = Locale.T("Wardrobe.RandomDesc"),
+				TextSize = 11,
+				TextWrapped = true,
+				Font = UI.FontRegular,
+				TextColor3 = Colors.TextDim,
+				TextXAlignment = Enum.TextXAlignment.Left,
+				Parent = previewSkillsScroll,
+			})
+		end
 	end
 	if picked == killerId then
-		previewEquipBtn.Text = "YOUR KILLER"
+		previewEquipBtn.Text = Locale.T("Wardrobe.YourKiller")
 		previewEquipBtn.BackgroundColor3 = Color3.fromRGB(36, 120, 72)
 	else
-		previewEquipBtn.Text = if cfg then `PLAY AS {string.upper(cfg.DisplayName)}` else "PLAY A RANDOM KILLER"
+		previewEquipBtn.Text = if cfg
+			then Locale.F("Wardrobe.PlayAs", { name = string.upper(cfg.DisplayName) })
+			else Locale.T("Wardrobe.PlayRandom")
 		previewEquipBtn.BackgroundColor3 = Colors.Killer
 	end
 
@@ -1601,44 +1772,7 @@ local function refreshDossierDetail()
 		Parent = header,
 	})
 
-	-- Personal Aura Swatch strip
-	if auraCfg ~= nil then
-		local auraStrip = UI.panel({
-			LayoutOrder = 2,
-			Size = UDim2.new(1, -8, 0, 26),
-			BackgroundColor3 = Colors.PanelLight,
-			Parent = dossierDetailScroll,
-		})
-		UI.stroke(auraStrip, auraCfg.Primary, 1.2, 0.25)
-		UI.apply(Instance.new("Frame"), {
-			AnchorPoint = Vector2.new(0, 0.5),
-			Position = UDim2.new(0, 8, 0.5, 0),
-			Size = UDim2.fromOffset(14, 14),
-			BackgroundColor3 = auraCfg.Primary,
-			BorderSizePixel = 0,
-			Parent = auraStrip,
-		})
-		UI.apply(Instance.new("Frame"), {
-			AnchorPoint = Vector2.new(0, 0.5),
-			Position = UDim2.new(0, 26, 0.5, 0),
-			Size = UDim2.fromOffset(14, 14),
-			BackgroundColor3 = auraCfg.Secondary,
-			BorderSizePixel = 0,
-			Parent = auraStrip,
-		})
-		UI.label({
-			Position = UDim2.fromOffset(48, 0),
-			Size = UDim2.new(1, -54, 1, 0),
-			Text = `PERSONAL AURA: {string.upper(auraCfg.Style)} SIGNATURE`,
-			TextSize = 11,
-			Font = UI.FontMono,
-			TextColor3 = auraCfg.Primary,
-			TextXAlignment = Enum.TextXAlignment.Left,
-			Parent = auraStrip,
-		})
-	end
-
-	-- Lore paragraph
+	-- Lore paragraph (aura signature description removed per user request — focus on lore & skills!)
 	UI.label({
 		LayoutOrder = 3,
 		Size = UDim2.new(1, -8, 0, 48),
@@ -1683,23 +1817,27 @@ local function refreshDossierDetail()
 		})
 	end
 
-	-- Abilities list (Q / E / F / C for Survivors; Q / R for Killers)
+	-- Abilities list (Q / E / F / C for Survivors; Q / Q★ / R for Killers — with full EN/RU descriptions!)
 	local order = 5
-	local function addSkillCard(keyStr: string, nameStr: string, cdSec: number, descStr: string, col: Color3)
+	local function addSkillCard(keyStr: string, skillId: string, nameStr: string, cdSec: number, descStr: string, col: Color3)
 		order += 1
 		local card = UI.panel({
 			LayoutOrder = order,
-			Size = UDim2.new(1, -8, 0, 54),
+			Size = UDim2.new(1, -8, 0, 0),
+			AutomaticSize = Enum.AutomaticSize.Y,
 			BackgroundColor3 = Colors.PanelLight,
 			Parent = dossierDetailScroll,
 		})
 		UI.stroke(card, col, 1, 0.35)
+		UI.padding(card, 7)
+		UI.list(card, 3)
+		local cdLabel = `{cdSec}{Locale.T("Common.Sec")} {Locale.T("Common.CD")}`
 		UI.label({
-			Position = UDim2.fromOffset(8, 4),
-			Size = UDim2.new(1, -16, 0, 18),
+			LayoutOrder = 1,
+			Size = UDim2.new(1, 0, 0, 16),
 			Text = if TouchLayout.IsTouch()
-				then `{string.upper(nameStr)}   ({cdSec}s CD)`
-				else `[{keyStr}] {string.upper(nameStr)}   ({cdSec}s CD)`,
+				then `{string.upper(nameStr)}   ({cdLabel})`
+				else `[{keyStr}] {string.upper(nameStr)}   ({cdLabel})`,
 			TextSize = 12,
 			Font = UI.FontMono,
 			TextColor3 = col,
@@ -1707,13 +1845,14 @@ local function refreshDossierDetail()
 			Parent = card,
 		})
 		UI.label({
-			Position = UDim2.fromOffset(8, 22),
-			Size = UDim2.new(1, -16, 0, 28),
-			Text = descStr,
+			LayoutOrder = 2,
+			Size = UDim2.new(1, 0, 0, 0),
+			AutomaticSize = Enum.AutomaticSize.Y,
+			Text = Locale.SkillDesc(skillId, descStr),
 			TextSize = 11,
 			TextWrapped = true,
 			Font = UI.FontRegular,
-			TextColor3 = Colors.TextDim,
+			TextColor3 = Colors.Text,
 			TextXAlignment = Enum.TextXAlignment.Left,
 			TextYAlignment = Enum.TextYAlignment.Top,
 			Parent = card,
@@ -1723,16 +1862,20 @@ local function refreshDossierDetail()
 	if entryHero ~= nil then
 		local kit = GameConfigs.HeroAbilities[selectedDossierId]
 		if kit ~= nil then
-			addSkillCard("Q", kit.Q.DisplayName, kit.Q.CooldownSeconds, kit.Q.Description, kit.Q.Color)
-			addSkillCard("E", kit.E.DisplayName, kit.E.CooldownSeconds, kit.E.Description, kit.E.Color)
-			addSkillCard("F", kit.F.DisplayName, kit.F.CooldownSeconds, kit.F.Description, kit.F.Color)
-			addSkillCard("C", kit.C.DisplayName, kit.C.CooldownSeconds, kit.C.Description, kit.C.Color)
+			addSkillCard("Q", kit.Q.Id, kit.Q.DisplayName, kit.Q.CooldownSeconds, kit.Q.Description, kit.Q.Color)
+			addSkillCard("E", kit.E.Id, kit.E.DisplayName, kit.E.CooldownSeconds, kit.E.Description, kit.E.Color)
+			addSkillCard("F", kit.F.Id, kit.F.DisplayName, kit.F.CooldownSeconds, kit.F.Description, kit.F.Color)
+			addSkillCard("C", kit.C.Id, kit.C.DisplayName, kit.C.CooldownSeconds, kit.C.Description, kit.C.Color)
 		end
 	else
 		local pair = GameConfigs.KillerAbilities[selectedDossierId]
 		if pair ~= nil then
-			addSkillCard("Q", pair.Primary.DisplayName, pair.Primary.CooldownSeconds, pair.Primary.Description, Colors.Killer)
-			addSkillCard("R", pair.Secondary.DisplayName, pair.Secondary.CooldownSeconds, pair.Secondary.Description, Colors.Killer)
+			addSkillCard("Q", pair.Primary.Id, pair.Primary.DisplayName, pair.Primary.CooldownSeconds, pair.Primary.Description, Colors.Killer)
+			local alt = (pair :: any).AlternatePrimary
+			if alt ~= nil then
+				addSkillCard("Q★", alt.Id, alt.DisplayName, alt.CooldownSeconds, alt.Description, Color3.fromRGB(255, 110, 48))
+			end
+			addSkillCard("R", pair.Secondary.Id, pair.Secondary.DisplayName, pair.Secondary.CooldownSeconds, pair.Secondary.Description, Colors.Killer)
 		end
 	end
 end
@@ -1874,7 +2017,45 @@ local function syncLobbyVisibility()
 	modalFrame.Visible = not hidden and activeTab ~= nil
 	dailyPanel.Visible = activeTab == nil and not compactOSD
 	hintFrame.Visible = activeTab == nil and hintPrompt ~= nil
+	if lobbyMiniBar ~= nil then
+		lobbyMiniBar.Visible = not hidden and activeTab == nil
+	end
+	if playBlockFrame ~= nil then
+		playBlockFrame.Visible = activeTab ~= "Play"
+	end
 	player:SetAttribute("LobbyOSD", not hidden)
+end
+
+local function setLobbyRoomCamera(enable: boolean)
+	if enable == roomCameraActive then
+		return
+	end
+	local cam = workspace.CurrentCamera
+	if cam == nil then
+		return
+	end
+	if enable then
+		if player:GetAttribute("InMatch") == true or player:GetAttribute("InMainMenu") == true then
+			return
+		end
+		local hub = workspace:FindFirstChild(GameConfigs.World.LobbyHub)
+		local portalStation = if hub then hub:FindFirstChild("PortalStation") else nil
+		local screen = if portalStation then portalStation:FindFirstChild("PortalScreen") else nil
+		if screen ~= nil and screen:IsA("BasePart") then
+			roomCameraActive = true
+			cam.CameraType = Enum.CameraType.Scriptable
+			local targetCF = CFrame.lookAt(
+				screen.Position + screen.CFrame.LookVector * 28 + Vector3.new(0, 3.5, 0),
+				screen.Position + Vector3.new(0, 1.5, 0)
+			)
+			UI.tween(cam, 0.45, { CFrame = targetCF }, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+		end
+	else
+		roomCameraActive = false
+		if player:GetAttribute("InMainMenu") ~= true then
+			cam.CameraType = Enum.CameraType.Custom
+		end
+	end
 end
 
 local function openTab(tab: LobbyTab?)
@@ -1887,6 +2068,7 @@ local function openTab(tab: LobbyTab?)
 		end
 	end
 	refreshChannels()
+	setLobbyRoomCamera(tab == "Play")
 
 	if tab ~= nil then
 		local index = 1
@@ -1895,7 +2077,7 @@ local function openTab(tab: LobbyTab?)
 				index = i
 			end
 		end
-		modalTitle.Text = `CH 0{index} · {CHANNELS[index].Label}`
+		modalTitle.Text = if tab == "Play" then Locale.T("Room.Title") else `CH 0{index} · {channelLabel(CHANNELS[index].Id)}`
 		if previous ~= tab then
 			-- channel switch: click and a burst of static
 			Sfx.play("UI_OpenChannel")
@@ -1967,6 +2149,7 @@ local function onQueueStatus(status: { [string]: any })
 	end
 	local previous = queueState
 	queueState = state
+	localLobbyReady = state == "Queued" or state == "MatchFound" or state == "Teleporting" or player:GetAttribute("LobbyReady") == true
 	if state == "Queued" and previous ~= "Queued" then
 		Sfx.play("QUEUE_Tick")
 	elseif state == "MatchFound" and previous ~= "MatchFound" then
@@ -1981,16 +2164,20 @@ local function onQueueStatus(status: { [string]: any })
 	end
 	local errCode = status.Error
 	if type(errCode) == "string" then
-		text ..= `\n{ERROR_TEXT[errCode] or errCode}`
+		local msg = errorText(errCode)
+		text ..= `\n{msg}`
 		if errCode == "RoleFilledKiller" or errCode == "RoleFilledSurvivor" then
 			Sfx.play("QUEUE_Tick")
-			UI.flash(gui, ERROR_TEXT[errCode], if errCode == "RoleFilledKiller" then Colors.Killer else Colors.Survivor, 4, 0.3)
+			UI.flash(gui, msg, if errCode == "RoleFilledKiller" then Colors.Killer else Colors.Survivor, 4, 0.3)
 		else
 			Sfx.play("UI_Error")
 		end
 	end
-	statusLabel.Text = text
+	if statusLabel ~= nil then
+		statusLabel.Text = text
+	end
 	refreshPlayBlock(status)
+	refreshLobbyRoomUI()
 	refreshOSD()
 end
 
@@ -2114,6 +2301,66 @@ function LobbyController.Start()
 	osdText(chBlock, { Position = UDim2.fromOffset(0, 50), Size = UDim2.fromOffset(460, 20), Text = `LOBBY · SRV {server}`, TextSize = 16 })
 	osdTimeLabel = osdText(chBlock, { Position = UDim2.fromOffset(0, 72), Size = UDim2.fromOffset(460, 20), Text = "▶ 00:00:00", TextSize = 16 })
 	osdIdLabel = osdText(chBlock, { Position = UDim2.fromOffset(0, 94), Size = UDim2.fromOffset(460, 20), Text = "", TextSize = 16 })
+
+	-- Top-center Compact 3D Lobby Bar (Concept 1): quick status, [OPEN LOBBY], quick [READY], and [EN/RU] toggle!
+	lobbyMiniBar = osdBlock("LobbyMiniBar", Vector2.new(0.5, 0), UDim2.new(0.5, 0, 0, 56), Vector2.new(540, 44), 0.36)
+	UI.stroke(lobbyMiniBar, Colors.AccentCyan, 1.8, 0.22)
+	UI.corner(lobbyMiniBar, 4)
+
+	miniStatusLabel = UI.label({
+		Position = UDim2.fromOffset(12, 0),
+		Size = UDim2.new(0, 212, 1, 0),
+		Text = "LOBBY 1/7 · READY 0/1",
+		TextSize = 13,
+		Font = UI.FontMono,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextColor3 = OSD_WHITE,
+		Parent = lobbyMiniBar,
+	})
+	miniOpenBtn = UI.button({
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -182, 0.5, 0),
+		Size = UDim2.fromOffset(126, 30),
+		Text = Locale.T("Room.MiniOpen"),
+		TextSize = 12,
+		Font = UI.FontMono,
+		BackgroundColor3 = Color3.fromRGB(28, 62, 82),
+		TextColor3 = Colors.AccentCyan,
+		Parent = lobbyMiniBar,
+	})
+	miniOpenBtn.Activated:Connect(function()
+		openTab("Play")
+	end)
+	miniReadyBtn = UI.button({
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -68, 0.5, 0),
+		Size = UDim2.fromOffset(106, 30),
+		Text = `✔ {Locale.T("Room.ReadyBtn")}`,
+		TextSize = 12,
+		Font = UI.FontMono,
+		BackgroundColor3 = Color3.fromRGB(28, 132, 72),
+		TextColor3 = Color3.new(1, 1, 1),
+		Parent = lobbyMiniBar,
+	})
+	miniReadyBtn.Activated:Connect(function()
+		Sfx.play("UI_Click")
+		Remotes.Events.ToggleLobbyReady:FireServer(not localLobbyReady, selectedMode, selectedRole)
+	end)
+	miniLangBtn = UI.button({
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -10, 0.5, 0),
+		Size = UDim2.fromOffset(50, 30),
+		Text = Locale.T("Lang.Short"),
+		TextSize = 13,
+		Font = UI.FontMono,
+		BackgroundColor3 = Color3.fromRGB(40, 42, 54),
+		TextColor3 = Colors.Gold,
+		Parent = lobbyMiniBar,
+	})
+	miniLangBtn.Activated:Connect(function()
+		Sfx.play("UI_Click")
+		SettingsController.ToggleLanguage()
+	end)
 
 	-- Top-centre: race-track lap clock, driven by the server TimeTrial attributes.
 	local lapBlock = osdBlock("Lap", Vector2.new(0.5, 0), UDim2.new(0.5, 0, 0, 64), Vector2.new(420, 70))
@@ -2253,6 +2500,7 @@ function LobbyController.Start()
 
 	-- Bottom-right: the VCR play block.
 	local play = osdBlock("Play", Vector2.new(1, 1), UDim2.new(1, -28, 1, -30), Vector2.new(440, 158))
+	playBlockFrame = play
 	tutorialTargets.PlayBlock = play
 	local invite = osdText(play, { Size = UDim2.fromOffset(440, 18), Text = "[+] INVITE FRIENDS", TextSize = 14, TextXAlignment = Enum.TextXAlignment.Right }, "TextButton")
 	invite.Activated:Connect(function()
@@ -2299,14 +2547,16 @@ function LobbyController.Start()
 		Parent = play,
 	})
 	playStroke = UI.stroke(playBox, OSD_WHITE, 3)
-	playButton = osdText(playBox, { Size = UDim2.fromScale(1, 1), Text = "▶ PLAY", TextSize = 34, TextXAlignment = Enum.TextXAlignment.Center }, "TextButton")
+	playButton = osdText(playBox, { Size = UDim2.fromScale(1, 1), Text = Locale.T("Room.PlayBtn"), TextSize = 32, TextXAlignment = Enum.TextXAlignment.Center }, "TextButton")
 	playButton.Activated:Connect(function()
-		if queueState == "Queued" then
-			Sfx.play("UI_Click")
-			Remotes.Events.LeaveQueue:FireServer()
+		Sfx.play("UI_Click")
+		if activeTab ~= "Play" and not localLobbyReady and queueState == "Idle" then
+			-- Opening the CRT Matchmaking Room lets players see the roster and hit READY (or click PLAY again)!
+			openTab("Play")
+		elseif localLobbyReady or queueState == "Queued" then
+			Remotes.Events.ToggleLobbyReady:FireServer(false, selectedMode, selectedRole)
 		elseif queueState == "Idle" then
-			Sfx.play("UI_Click")
-			Remotes.Events.JoinQueue:FireServer(selectedMode, selectedRole)
+			Remotes.Events.ToggleLobbyReady:FireServer(true, selectedMode, selectedRole)
 		end
 	end)
 	playStateLabel = osdText(play, { Position = UDim2.fromOffset(0, 134), Size = UDim2.fromOffset(440, 20), Text = "", TextSize = 16, TextXAlignment = Enum.TextXAlignment.Right })
@@ -2391,7 +2641,7 @@ function LobbyController.Start()
 			then "TAP"
 			elseif inputType == Enum.ProximityPromptInputType.Gamepad then prompt.GamepadKeyCode.Name
 			else prompt.KeyboardKeyCode.Name
-		hintButton.Text = `[{key}] {STATION_NAMES[tab] or string.upper(tab)}`
+		hintButton.Text = `[{key}] {stationLabel(tab)}`
 		syncLobbyVisibility()
 	end)
 	ProximityPromptService.PromptHidden:Connect(function(prompt: ProximityPrompt)
@@ -2474,8 +2724,8 @@ function LobbyController.Start()
 		Parent = gui,
 	}, Colors.AccentCyan)
 	UI.apply(Instance.new("UISizeConstraint"), {
-		MinSize = Vector2.new(340, 320),
-		MaxSize = Vector2.new(680, 486),
+		MinSize = Vector2.new(340, 340),
+		MaxSize = Vector2.new(820, 530),
 		Parent = modalFrame,
 	})
 	modalStroke = modalFrame:FindFirstChildOfClass("UIStroke") :: UIStroke
@@ -2536,85 +2786,398 @@ function LobbyController.Start()
 	end
 
 	----------------------------------------------------------------------------
-	-- PLAY PAGE
+	-- PLAY PAGE — CONCEPT 1: CRT MATCHMAKING LOBBY ROOM (READY / NOT READY)
 	----------------------------------------------------------------------------
 	local playPage = makePage("Play")
-	UI.list(playPage, 10)
 
-	local roleRow = UI.apply(Instance.new("Frame"), {
-		LayoutOrder = 1,
-		Size = UDim2.new(1, 0, 0, 44),
+	-- Top live status / countdown banner
+	local roomBanner = UI.panel({
+		Size = UDim2.new(1, 0, 0, 36),
+		BackgroundColor3 = Color3.fromRGB(16, 22, 30),
+		Parent = playPage,
+	})
+	UI.stroke(roomBanner, Colors.AccentCyan, 1.2, 0.35)
+	roomBannerLabel = UI.label({
+		Size = UDim2.new(1, -16, 1, 0),
+		Position = UDim2.fromOffset(8, 0),
+		Text = Locale.F("Room.WaitMore", { ready = 0, min = 2 }),
+		TextSize = 14,
+		Font = UI.FontMono,
+		TextColor3 = Colors.AccentCyan,
+		Parent = roomBanner,
+	})
+
+	-- Two-column body: Left = 7-Slot Player Roster, Right = Quick Role/Mode/Loadout + Big READY!
+	local roomCols = UI.apply(Instance.new("Frame"), {
+		Position = UDim2.fromOffset(0, 44),
+		Size = UDim2.new(1, 0, 1, -44),
 		BackgroundTransparency = 1,
 		Parent = playPage,
 	})
-	UI.list(roleRow, 10, Enum.FillDirection.Horizontal)
+
+	-- LEFT COLUMN: 7-Slot Live Player Roster + Lobby Access (Open / Friends / Closed)
+	local rosterCol = UI.panel({
+		Size = UDim2.new(0.57, -6, 1, 0),
+		BackgroundColor3 = Color3.fromRGB(10, 12, 18),
+		Parent = roomCols,
+	})
+	UI.padding(rosterCol, 8)
+	roomRosterHeader = UI.label({
+		Size = UDim2.new(1, 0, 0, 20),
+		Text = Locale.T("Room.PlayersHeader"),
+		TextSize = 13,
+		Font = UI.FontMono,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextColor3 = Colors.TextDim,
+		Parent = rosterCol,
+	})
+	roomRosterScroll = UI.apply(Instance.new("ScrollingFrame"), {
+		Position = UDim2.fromOffset(0, 24),
+		Size = UDim2.new(1, 0, 1, -76),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		ScrollBarThickness = 4,
+		ScrollBarImageColor3 = Colors.AccentCyan,
+		CanvasSize = UDim2.fromOffset(0, 0),
+		Parent = rosterCol,
+	}) :: ScrollingFrame
+	UI.list(roomRosterScroll, 6)
+
+	-- Lobby Access (Open / Friends / Closed) bar anchored at bottom of left column
+	local privacyBox = UI.apply(Instance.new("Frame"), {
+		AnchorPoint = Vector2.new(0, 1),
+		Position = UDim2.fromScale(0, 1),
+		Size = UDim2.new(1, 0, 0, 48),
+		BackgroundTransparency = 1,
+		Parent = rosterCol,
+	})
+	roomPrivacyHeader = UI.label({
+		Size = UDim2.new(1, 0, 0, 16),
+		Text = Locale.T("Room.PrivacyLabel"),
+		TextSize = 11,
+		Font = UI.FontMono,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextColor3 = Colors.TextDim,
+		Parent = privacyBox,
+	})
+	local privacyRow = UI.apply(Instance.new("Frame"), {
+		Position = UDim2.fromOffset(0, 18),
+		Size = UDim2.new(1, 0, 0, 28),
+		BackgroundTransparency = 1,
+		Parent = privacyBox,
+	})
+	UI.list(privacyRow, 6, Enum.FillDirection.Horizontal)
+	local privacySpecs = {
+		{ Id = "Open", Key = "Room.PrivacyOpen" },
+		{ Id = "Friends", Key = "Room.PrivacyFriends" },
+		{ Id = "Closed", Key = "Room.PrivacyClosed" },
+	}
+	for idx, spec in privacySpecs do
+		local pBtn = UI.button({
+			LayoutOrder = idx,
+			Size = UDim2.new(1 / 3, -4, 1, 0),
+			Text = Locale.T(spec.Key),
+			TextSize = 11,
+			Font = UI.FontMono,
+			Parent = privacyRow,
+		})
+		pBtn.Activated:Connect(function()
+			if lobbyHostUserId ~= 0 and lobbyHostUserId ~= player.UserId then
+				statusLabel.Text = Locale.T("Room.HostOnlyPrivacy")
+				Sfx.play("UI_Error")
+				return
+			end
+			Sfx.play("UI_ChannelClick")
+			lobbyPrivacy = spec.Id
+			Remotes.Events.SetLobbyPrivacy:FireServer(spec.Id)
+			refreshLobbyRoomUI()
+		end)
+		privacyButtons[spec.Id] = pBtn
+	end
+
+	-- RIGHT COLUMN: Controls & Quick Loadout (compact vertical rhythm so all buttons fit cleanly on every screen!)
+	local ctrlCol = UI.apply(Instance.new("Frame"), {
+		AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.fromScale(1, 0),
+		Size = UDim2.new(0.43, -6, 1, 0),
+		BackgroundTransparency = 1,
+		Parent = roomCols,
+	})
+	UI.list(ctrlCol, 4)
+
+	roomRoleHeader = UI.label({
+		LayoutOrder = 1,
+		Size = UDim2.new(1, 0, 0, 14),
+		Text = Locale.T("Room.RoleLabel"),
+		TextSize = 11,
+		Font = UI.FontMono,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextColor3 = Colors.TextDim,
+		Parent = ctrlCol,
+	})
+	local roleRow = UI.apply(Instance.new("Frame"), {
+		LayoutOrder = 2,
+		Size = UDim2.new(1, 0, 0, 30),
+		BackgroundTransparency = 1,
+		Parent = ctrlCol,
+	})
+	UI.list(roleRow, 8, Enum.FillDirection.Horizontal)
 	local roles: { Role } = { "Survivor", "Killer" }
 	for idx, role in roles do
 		local btn = UI.button({
 			LayoutOrder = idx,
-			Size = UDim2.new(0.5, -5, 1, 0),
-			Text = if role == "Survivor" then "SURVIVOR" else "KILLER (EXE)",
-			TextSize = 16,
+			Size = UDim2.new(0.5, -4, 1, 0),
+			Text = if role == "Survivor" then Locale.T("Common.Survivor") else Locale.T("Common.Killer"),
+			TextSize = 13,
+			Font = UI.FontMono,
 			Parent = roleRow,
 		})
 		btn.Activated:Connect(function()
+			if localLobbyReady or queueState ~= "Idle" then
+				statusLabel.Text = Locale.T("Room.UnreadyToSwitch")
+				Sfx.play("UI_Error")
+				return
+			end
 			selectedRole = role
+			Sfx.play("UI_ChannelClick")
 			refreshRoleButtons()
 			Remotes.Events.SelectRole:FireServer(role)
+			refreshOSD()
 		end)
 		roleButtons[role] = btn
 	end
-	refreshRoleButtons()
 
-	local modeRow = UI.apply(Instance.new("Frame"), {
-		LayoutOrder = 2,
-		Size = UDim2.new(1, 0, 0, 48),
-		BackgroundTransparency = 1,
-		Parent = playPage,
+	roomModeHeader = UI.label({
+		LayoutOrder = 3,
+		Size = UDim2.new(1, 0, 0, 14),
+		Text = Locale.T("Room.ModeLabel"),
+		TextSize = 11,
+		Font = UI.FontMono,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextColor3 = Colors.TextDim,
+		Parent = ctrlCol,
 	})
-	UI.list(modeRow, 10, Enum.FillDirection.Horizontal)
+	local modeRow = UI.apply(Instance.new("Frame"), {
+		LayoutOrder = 4,
+		Size = UDim2.new(1, 0, 0, 28),
+		BackgroundTransparency = 1,
+		Parent = ctrlCol,
+	})
+	UI.list(modeRow, 8, Enum.FillDirection.Horizontal)
 	for idx, mode in GameConfigs.Matchmaking.Modes do
 		local btn = UI.button({
 			LayoutOrder = idx,
-			Size = UDim2.new(0.5, -5, 1, 0),
-			Text = if mode == "Casual" then "PLAY CASUAL\n(Gacha Styles)" else "PLAY RANKED\n(30s Draft + MMR)",
-			TextSize = 14,
-			BackgroundColor3 = if mode == "Ranked" then Color3.fromRGB(165, 68, 28) else Color3.fromRGB(32, 130, 82),
+			Size = UDim2.new(0.5, -4, 1, 0),
+			Text = if mode == "Ranked" then Locale.T("Common.Ranked") else Locale.T("Common.Casual"),
+			TextSize = 13,
+			Font = UI.FontMono,
 			Parent = modeRow,
 		})
 		btn.Activated:Connect(function()
-			statusLabel.Text = `Joining {mode} queue as {selectedRole}...`
-			Remotes.Events.JoinQueue:FireServer(mode, selectedRole)
+			if localLobbyReady or queueState ~= "Idle" then
+				statusLabel.Text = Locale.T("Room.UnreadyToSwitch")
+				Sfx.play("UI_Error")
+				return
+			end
+			selectedMode = mode
+			Sfx.play("UI_ChannelClick")
+			refreshRoleButtons()
+			refreshOSD()
+		end)
+		modeButtons[mode] = btn
+	end
+	refreshRoleButtons()
+
+	-- Quick Loadout Switcher (Style Slot 1-3 + Killer selector right inside the Lobby Room!)
+	roomLoadoutHeader = UI.label({
+		LayoutOrder = 5,
+		Size = UDim2.new(1, 0, 0, 14),
+		Text = Locale.T("Room.LoadoutLabel"),
+		TextSize = 11,
+		Font = UI.FontMono,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextColor3 = Colors.TextDim,
+		Parent = ctrlCol,
+	})
+	local loadoutCard = UI.panel({
+		LayoutOrder = 6,
+		Size = UDim2.new(1, 0, 0, 84),
+		BackgroundColor3 = Color3.fromRGB(14, 16, 24),
+		Parent = ctrlCol,
+	})
+	UI.padding(loadoutCard, 5)
+	UI.list(loadoutCard, 4)
+
+	-- Style Slot Quick Switcher
+	local styleSwitchRow = UI.apply(Instance.new("Frame"), {
+		LayoutOrder = 1,
+		Size = UDim2.new(1, 0, 0, 22),
+		BackgroundTransparency = 1,
+		Parent = loadoutCard,
+	})
+	local prevSlotBtn = UI.button({
+		Size = UDim2.fromOffset(26, 22),
+		Text = "◀",
+		TextSize = 12,
+		Parent = styleSwitchRow,
+	})
+	roomStyleLabel = UI.label({
+		Position = UDim2.fromOffset(30, 0),
+		Size = UDim2.new(1, -60, 1, 0),
+		Text = "",
+		TextSize = 11,
+		Font = UI.FontMono,
+		TextColor3 = Colors.AccentCyan,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		Parent = styleSwitchRow,
+	})
+	local nextSlotBtn = UI.button({
+		AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.fromScale(1, 0),
+		Size = UDim2.fromOffset(26, 22),
+		Text = "▶",
+		TextSize = 12,
+		Parent = styleSwitchRow,
+	})
+	local function cycleStyleSlot(delta: number)
+		local maxSlots = GameConfigs.StyleSlots.UnlockedSlots or 3
+		local curSlot = tonumber(player:GetAttribute("ActiveStyleSlot")) or 1
+		local nextSlot = ((curSlot - 1 + delta) % maxSlots) + 1
+		Sfx.play("UI_Click")
+		task.spawn(function()
+			Remotes.Functions.SetActiveStyleSlot:InvokeServer(nextSlot)
 		end)
 	end
+	prevSlotBtn.Activated:Connect(function() cycleStyleSlot(-1) end)
+	nextSlotBtn.Activated:Connect(function() cycleStyleSlot(1) end)
 
-	local actionRow = UI.apply(Instance.new("Frame"), {
-		LayoutOrder = 3,
-		Size = UDim2.new(1, 0, 0, 32),
-		BackgroundTransparency = 1,
-		Parent = playPage,
-	})
-	UI.list(actionRow, 10, Enum.FillDirection.Horizontal)
-	local leaveBtn = UI.button({
-		LayoutOrder = 1,
-		Size = UDim2.new(0.5, -5, 1, 0),
-		Text = "LEAVE QUEUE",
-		TextSize = 13,
-		Parent = actionRow,
-	})
-	leaveBtn.Activated:Connect(function()
-		Remotes.Events.LeaveQueue:FireServer()
-	end)
-	-- Roblox invite dialog: a friend who accepts joins this lobby server.
-	local inviteBtn = UI.button({
+	-- Killer Quick Switcher
+	local killerSwitchRow = UI.apply(Instance.new("Frame"), {
 		LayoutOrder = 2,
-		Size = UDim2.new(0.5, -5, 1, 0),
-		Text = "INVITE FRIENDS",
-		TextSize = 13,
-		BackgroundColor3 = Color3.fromRGB(40, 70, 150),
-		Parent = actionRow,
+		Size = UDim2.new(1, 0, 0, 22),
+		BackgroundTransparency = 1,
+		Parent = loadoutCard,
 	})
-	inviteBtn.Activated:Connect(function()
+	local prevKillerBtn = UI.button({
+		Size = UDim2.fromOffset(26, 22),
+		Text = "◀",
+		TextSize = 12,
+		Parent = killerSwitchRow,
+	})
+	roomKillerLabel = UI.label({
+		Position = UDim2.fromOffset(30, 0),
+		Size = UDim2.new(1, -60, 1, 0),
+		Text = "",
+		TextSize = 11,
+		Font = UI.FontMono,
+		TextColor3 = Colors.Killer,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		Parent = killerSwitchRow,
+	})
+	local nextKillerBtn = UI.button({
+		AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.fromScale(1, 0),
+		Size = UDim2.fromOffset(26, 22),
+		Text = "▶",
+		TextSize = 12,
+		Parent = killerSwitchRow,
+	})
+	local function cycleKiller(delta: number)
+		local cur = attrText("EquippedKiller", "Random")
+		local curIdx = table.find(killerQuickOrder, cur) or 1
+		local nextIdx = ((curIdx - 1 + delta) % #killerQuickOrder) + 1
+		Sfx.play("UI_Click")
+		task.spawn(function()
+			Remotes.Functions.EquipKiller:InvokeServer(killerQuickOrder[nextIdx])
+		end)
+	end
+	prevKillerBtn.Activated:Connect(function() cycleKiller(-1) end)
+	nextKillerBtn.Activated:Connect(function() cycleKiller(1) end)
+
+	roomWardrobeBtn = UI.button({
+		LayoutOrder = 3,
+		Size = UDim2.new(1, 0, 0, 22),
+		Text = Locale.T("Room.FullWardrobe"),
+		TextSize = 11,
+		Font = UI.FontMono,
+		BackgroundColor3 = Color3.fromRGB(46, 28, 72),
+		TextColor3 = Color3.fromRGB(220, 180, 255),
+		Parent = loadoutCard,
+	})
+	roomWardrobeBtn.Activated:Connect(function()
+		openTab("Wardrobe")
+	end)
+
+	-- BIG READY / UNREADY BUTTON
+	roomReadyBtn = UI.button({
+		LayoutOrder = 7,
+		Size = UDim2.new(1, 0, 0, 40),
+		Text = `✔  {Locale.T("Room.ReadyBtn")}`,
+		TextSize = 17,
+		Font = UI.FontMono,
+		BackgroundColor3 = Color3.fromRGB(28, 148, 82),
+		TextColor3 = Color3.new(1, 1, 1),
+		Parent = ctrlCol,
+	})
+	UI.stroke(roomReadyBtn, OSD_GREEN, 2, 0.15)
+	roomReadyBtn.Activated:Connect(function()
+		Sfx.play("UI_Click")
+		Remotes.Events.ToggleLobbyReady:FireServer(not localLobbyReady, selectedMode, selectedRole)
+	end)
+
+	-- Compact status + rank summary
+	statusLabel = UI.label({
+		LayoutOrder = 8,
+		Size = UDim2.new(1, 0, 0, 16),
+		Text = "",
+		TextSize = 11,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		Font = UI.FontRegular,
+		TextColor3 = Colors.AccentCyan,
+		Parent = ctrlCol,
+	})
+	playStatsLabel = UI.label({
+		LayoutOrder = 9,
+		Size = UDim2.new(1, 0, 0, 24),
+		Text = "",
+		TextSize = 10,
+		Font = UI.FontMono,
+		TextColor3 = Colors.TextDim,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Parent = ctrlCol,
+	})
+
+	-- Footer row: [WALK IN 3D LOBBY] + [INVITE FRIENDS]
+	local footerRow = UI.apply(Instance.new("Frame"), {
+		LayoutOrder = 10,
+		Size = UDim2.new(1, 0, 0, 28),
+		BackgroundTransparency = 1,
+		Parent = ctrlCol,
+	})
+	UI.list(footerRow, 8, Enum.FillDirection.Horizontal)
+	roomWalk3DBtn = UI.button({
+		LayoutOrder = 1,
+		Size = UDim2.new(0.58, -4, 1, 0),
+		Text = Locale.T("Room.Walk3D"),
+		TextSize = 12,
+		Font = UI.FontMono,
+		BackgroundColor3 = Color3.fromRGB(34, 42, 56),
+		TextColor3 = OSD_WHITE,
+		Parent = footerRow,
+	})
+	roomWalk3DBtn.Activated:Connect(function()
+		openTab(nil)
+	end)
+	roomInviteBtn = UI.button({
+		LayoutOrder = 2,
+		Size = UDim2.new(0.42, -4, 1, 0),
+		Text = Locale.T("Lobby.InviteFriends"),
+		TextSize = 11,
+		Font = UI.FontMono,
+		BackgroundColor3 = Color3.fromRGB(40, 70, 150),
+		Parent = footerRow,
+	})
+	roomInviteBtn.Activated:Connect(function()
 		task.spawn(function()
 			local ok, canInvite = pcall(function()
 				return SocialService:CanSendGameInviteAsync(player)
@@ -2629,44 +3192,236 @@ function LobbyController.Start()
 		end)
 	end)
 
-	statusLabel = UI.label({
-		LayoutOrder = 4,
-		Size = UDim2.new(1, 0, 0, 46),
-		Text = "With friends: everyone presses PLAY CASUAL within a few seconds. Nobody picked Killer? The server picks one.",
-		TextSize = 14,
-		TextWrapped = true,
-		TextColor3 = Colors.AccentCyan,
-		Parent = playPage,
-	})
+	-- Live Roster & Mini-Bar Renderer (Concept 1)
+	refreshLobbyRoomUI = function()
+		if roomRosterScroll == nil then
+			return
+		end
+		local snap = cachedRoomSnapshot
+		local playersList: { { [string]: any } } = if snap and type(snap.Players) == "table" then snap.Players else {}
+		local maxPlayers = if snap and type(snap.MaxPlayers) == "number" then snap.MaxPlayers else 7
+		local minToStart = if snap and type(snap.MinToStart) == "number" then snap.MinToStart else 2
+		local totalCount = #playersList
+		local readyCount = if snap and type(snap.ReadyCount) == "number" then snap.ReadyCount else 0
+		local countdown = if snap and type(snap.CountdownSeconds) == "number" then snap.CountdownSeconds else nil
+		local allReady = snap ~= nil and snap.AllReady == true
+		local launching = snap ~= nil and snap.Launching == true
+		local studioPrev = snap ~= nil and snap.StudioPreview == true
+		if snap ~= nil and type(snap.Privacy) == "string" then
+			lobbyPrivacy = snap.Privacy
+		end
+		if snap ~= nil and type(snap.HostUserId) == "number" then
+			lobbyHostUserId = snap.HostUserId
+		end
 
-	local statsCard = UI.panel({
-		LayoutOrder = 5,
-		Size = UDim2.new(1, 0, 0, 84),
-		BackgroundColor3 = Colors.Background,
-		Parent = playPage,
-	})
-	UI.padding(statsCard, 10)
-	playStatsLabel = UI.label({
-		Size = UDim2.fromScale(1, 1),
-		TextSize = 14,
-		Font = UI.FontMono,
-		TextXAlignment = Enum.TextXAlignment.Left,
-		TextYAlignment = Enum.TextYAlignment.Top,
-		Parent = statsCard,
-	})
+		-- Fallback local entry before first server broadcast arrives
+		if totalCount == 0 then
+			totalCount = 1
+			readyCount = if localLobbyReady then 1 else 0
+			lobbyHostUserId = player.UserId
+			playersList = {
+				{
+					UserId = player.UserId,
+					DisplayName = player.DisplayName,
+					Role = selectedRole,
+					Ready = localLobbyReady,
+					EquippedStyle = attrText("EquippedStyle", "Speedster_Default"),
+					EquippedKiller = attrText("EquippedKiller", "Random"),
+					SurvivorRank = attrText("SurvivorRank", "C"),
+					KillerRank = attrText("KillerRank", "C"),
+				},
+			}
+		end
 
-	UI.label({
-		LayoutOrder = 6,
-		Size = UDim2.new(1, 0, 0, 52),
-		Text = if TouchLayout.IsTouch()
-			then "SURVIVOR: hold SPRINT to run • VAULT over walls • CHARGE at altars, RESCUE at cocoons • tap your skill icons • TAP! on skill checks\nKILLER: ATTACK • KICK charged altars • tap your skill icons"
-			else "SURVIVOR: [Shift] Sprint • [Space] Vault/QTE • [T] Altar/Rescue • [Q]/[E]/[F] Skills • [G] Ping\nKILLER: [LMB] Attack • [Space] Heavy Vault • [T] Kick Altar • [Q] / [R] Archetype Abilities • [Alt] Free Cursor",
-		TextSize = 12,
-		TextWrapped = true,
-		TextColor3 = Colors.TextDim,
-		Font = UI.FontRegular,
-		Parent = playPage,
-	})
+		-- Sync local ready flag from authoritative snapshot
+		for _, entry in playersList do
+			if entry.UserId == player.UserId then
+				localLobbyReady = entry.Ready == true
+				break
+			end
+		end
+
+		-- Update static labels (for instant EN/RU switch!)
+		local accessBadge = if lobbyPrivacy == "Friends"
+			then Locale.T("Room.AccessBadgeFriends")
+			elseif lobbyPrivacy == "Closed" then Locale.T("Room.AccessBadgeClosed")
+			else Locale.T("Room.AccessBadgeOpen")
+		roomRosterHeader.Text = `{Locale.T("Room.PlayersHeader")} ({totalCount}/{maxPlayers})  ·  {accessBadge}`
+		roomPrivacyHeader.Text = Locale.T("Room.PrivacyLabel")
+		for pId, pBtn in privacyButtons do
+			local active = pId == lobbyPrivacy
+			pBtn.Text = Locale.T(`Room.Privacy{pId}`)
+			if active then
+				pBtn.BackgroundColor3 = if pId == "Open"
+					then Color3.fromRGB(28, 132, 72)
+					elseif pId == "Friends" then Color3.fromRGB(28, 108, 152)
+					else Color3.fromRGB(162, 34, 48)
+				pBtn.TextColor3 = Color3.new(1, 1, 1)
+			else
+				pBtn.BackgroundColor3 = Colors.PanelLight
+				pBtn.TextColor3 = Colors.TextDim
+			end
+		end
+		roomRoleHeader.Text = Locale.T("Room.RoleLabel")
+		roomModeHeader.Text = Locale.T("Room.ModeLabel")
+		roomLoadoutHeader.Text = Locale.T("Room.LoadoutLabel")
+		roomWardrobeBtn.Text = Locale.T("Room.FullWardrobe")
+		roomWalk3DBtn.Text = Locale.T("Room.Walk3D")
+		roomInviteBtn.Text = Locale.T("Lobby.InviteFriends")
+
+		local activeSlot = tonumber(player:GetAttribute("ActiveStyleSlot")) or 1
+		roomStyleLabel.Text = `{Locale.T("Room.SlotPrefix")} {activeSlot}: {styleName(attrText("EquippedStyle", ""))}`
+		roomKillerLabel.Text = `{Locale.T("Room.KillerPick")}: {killerDisplayName(attrText("EquippedKiller", "Random"))}`
+
+		-- Update Ready buttons (both inside CRT Room AND on 3D Mini-Bar!)
+		if localLobbyReady then
+			roomReadyBtn.Text = `✕  {Locale.T("Room.UnreadyBtn")}`
+			roomReadyBtn.BackgroundColor3 = Color3.fromRGB(162, 34, 48)
+			miniReadyBtn.Text = `✔ {Locale.T("Room.StatusReady")}`
+			miniReadyBtn.BackgroundColor3 = Color3.fromRGB(32, 152, 82)
+		else
+			roomReadyBtn.Text = `✔  {Locale.T("Room.ReadyBtn")}`
+			roomReadyBtn.BackgroundColor3 = Color3.fromRGB(28, 148, 82)
+			miniReadyBtn.Text = Locale.T("Room.ReadyBtn")
+			miniReadyBtn.BackgroundColor3 = Color3.fromRGB(48, 56, 72)
+		end
+		miniOpenBtn.Text = Locale.T("Room.MiniOpen")
+		miniLangBtn.Text = Locale.T("Lang.Short")
+
+		-- Update Countdown / Banner + Mini-Bar status
+		if launching then
+			roomBannerLabel.Text = Locale.T("Room.Launching")
+			roomBannerLabel.TextColor3 = OSD_GREEN
+			miniStatusLabel.Text = Locale.T("Room.Launching")
+			miniStatusLabel.TextColor3 = OSD_GREEN
+		elseif studioPrev and localLobbyReady then
+			roomBannerLabel.Text = Locale.T("Room.StudioPreview")
+			roomBannerLabel.TextColor3 = Colors.Gold
+			miniStatusLabel.Text = Locale.F("Room.MiniHeader", { total = totalCount, max = maxPlayers, ready = readyCount })
+			miniStatusLabel.TextColor3 = OSD_GREEN
+		elseif countdown ~= nil then
+			roomBannerLabel.Text = if allReady
+				then Locale.F("Room.AllReadyCountdown", { sec = countdown })
+				else Locale.F("Room.FillCountdown", { sec = countdown })
+			roomBannerLabel.TextColor3 = if allReady then OSD_GREEN else Colors.Gold
+			miniStatusLabel.Text = Locale.F("Room.MiniCountdown", { sec = countdown, ready = readyCount, total = totalCount })
+			miniStatusLabel.TextColor3 = OSD_GREEN
+		else
+			roomBannerLabel.Text = Locale.F("Room.WaitMore", { ready = readyCount, min = minToStart })
+			roomBannerLabel.TextColor3 = Colors.AccentCyan
+			miniStatusLabel.Text = Locale.F("Room.MiniHeader", { total = totalCount, max = maxPlayers, ready = readyCount })
+			miniStatusLabel.TextColor3 = OSD_WHITE
+		end
+
+		-- Rebuild 7 player slot cards cleanly
+		for _, child in roomRosterScroll:GetChildren() do
+			if child:IsA("GuiObject") then
+				child:Destroy()
+			end
+		end
+		for slotIdx = 1, maxPlayers do
+			local entry = playersList[slotIdx]
+			if entry ~= nil then
+				local isReady = entry.Ready == true
+				local isKillerRole = entry.Role == "Killer"
+				local isSelf = entry.UserId == player.UserId
+				local card = UI.panel({
+					LayoutOrder = slotIdx,
+					Size = UDim2.new(1, -6, 0, 50),
+					BackgroundColor3 = if isReady then Color3.fromRGB(18, 34, 28) else Color3.fromRGB(18, 20, 28),
+					Parent = roomRosterScroll,
+				})
+				UI.stroke(card, if isReady then OSD_GREEN elseif isSelf then Colors.AccentCyan else Colors.BorderDim, 1.3, 0.25)
+
+				-- Avatar Headshot
+				local avatar = UI.apply(Instance.new("ImageLabel"), {
+					Position = UDim2.fromOffset(6, 5),
+					Size = UDim2.fromOffset(40, 40),
+					BackgroundColor3 = Color3.fromRGB(26, 28, 38),
+					Image = `rbxthumb://type=AvatarHeadShot&id={tostring(entry.UserId)}&w=100&h=100`,
+					Parent = card,
+				})
+				UI.corner(avatar, 6)
+
+				-- Player Name + (YOU) + ★ HOST
+				local dispName = tostring(entry.DisplayName or entry.Name or "Player")
+				if isSelf then
+					dispName ..= ` ({Locale.T("Common.You")})`
+				end
+				if lobbyHostUserId ~= 0 and entry.UserId == lobbyHostUserId then
+					dispName ..= ` ★ {Locale.T("Room.HostTag")}`
+				end
+				UI.label({
+					Position = UDim2.fromOffset(54, 4),
+					Size = UDim2.new(1, -152, 0, 20),
+					Text = dispName,
+					TextSize = 14,
+					Font = UI.FontMono,
+					TextXAlignment = Enum.TextXAlignment.Left,
+					TextColor3 = if isSelf then Colors.Gold else OSD_WHITE,
+					TextTruncate = Enum.TextTruncate.AtEnd,
+					Parent = card,
+				})
+
+				-- Role + Loadout + Rank subtitle
+				local roleLabelStr = if isKillerRole then Locale.T("Common.Killer") else Locale.T("Common.Survivor")
+				local loadStr = if isKillerRole
+					then killerDisplayName(tostring(entry.EquippedKiller or "Random"))
+					else styleName(tostring(entry.EquippedStyle or ""))
+				local rankStr = if isKillerRole
+					then tostring(entry.KillerRank or "C")
+					else tostring(entry.SurvivorRank or "C")
+				UI.label({
+					Position = UDim2.fromOffset(54, 24),
+					Size = UDim2.new(1, -152, 0, 20),
+					Text = `{roleLabelStr} · {loadStr}  [{rankStr}]`,
+					TextSize = 11,
+					Font = UI.FontRegular,
+					TextXAlignment = Enum.TextXAlignment.Left,
+					TextColor3 = if isKillerRole then OSD_RED else Colors.AccentCyan,
+					TextTruncate = Enum.TextTruncate.AtEnd,
+					Parent = card,
+				})
+
+				-- READY / NOT READY Badge
+				local badge = UI.panel({
+					AnchorPoint = Vector2.new(1, 0.5),
+					Position = UDim2.new(1, -8, 0.5, 0),
+					Size = UDim2.fromOffset(88, 28),
+					BackgroundColor3 = if isReady then Color3.fromRGB(24, 138, 72) else Color3.fromRGB(48, 42, 34),
+					Parent = card,
+				})
+				UI.label({
+					Size = UDim2.fromScale(1, 1),
+					Text = if isReady then `✔ {Locale.T("Room.StatusReady")}` else Locale.T("Room.StatusWaiting"),
+					TextSize = 11,
+					Font = UI.FontMono,
+					TextColor3 = if isReady then Color3.new(1, 1, 1) else Color3.fromRGB(220, 195, 135),
+					Parent = badge,
+				})
+			else
+				local emptyCard = UI.panel({
+					LayoutOrder = slotIdx,
+					Size = UDim2.new(1, -6, 0, 38),
+					BackgroundColor3 = Color3.fromRGB(12, 13, 19),
+					BackgroundTransparency = 0.25,
+					Parent = roomRosterScroll,
+				})
+				UI.stroke(emptyCard, Color3.fromRGB(54, 58, 72), 1, 0.65)
+				UI.label({
+					Position = UDim2.fromOffset(12, 0),
+					Size = UDim2.new(1, -24, 1, 0),
+					Text = `0{slotIdx}  —  {Locale.T("Room.OpenSlot")}`,
+					TextSize = 11,
+					Font = UI.FontMono,
+					TextXAlignment = Enum.TextXAlignment.Left,
+					TextColor3 = Color3.fromRGB(98, 104, 122),
+					Parent = emptyCard,
+				})
+			end
+		end
+		roomRosterScroll.CanvasSize = UDim2.fromOffset(0, maxPlayers * 56)
+	end
 
 	----------------------------------------------------------------------------
 	-- GACHA PAGE
@@ -2910,7 +3665,7 @@ function LobbyController.Start()
 		Sfx.play("UI_Click")
 		wardrobeMode = "Killer"
 		selectedPreviewKiller = tostring(player:GetAttribute("EquippedKiller") or "Random")
-		wardrobeInfoLabel.Text = "Pick the killer you play in Casual matches."
+		wardrobeInfoLabel.Text = Locale.T("Wardrobe.HintKiller")
 		wardrobeInfoLabel.TextColor3 = Colors.TextDim
 		refreshSlotButtons()
 		rebuildWardrobeList()
@@ -2919,7 +3674,7 @@ function LobbyController.Start()
 	wardrobeInfoLabel = UI.label({
 		Position = UDim2.fromOffset(0, 36),
 		Size = UDim2.new(1, 0, 0, 18),
-		Text = "Pick a style to preview its Lobby Aura, Match Light Trail & Hero Kit.",
+		Text = Locale.T("Wardrobe.HintSurvivor"),
 		TextSize = 12,
 		TextColor3 = Colors.TextDim,
 		Parent = wardrobePage,
@@ -2949,7 +3704,7 @@ function LobbyController.Start()
 	UI.padding(previewCol, 8)
 
 	previewViewport = UI.apply(Instance.new("ViewportFrame"), {
-		Size = UDim2.new(1, 0, 0.56, 0),
+		Size = UDim2.new(1, 0, 0.40, 0),
 		BackgroundColor3 = Color3.fromRGB(16, 18, 28),
 		BackgroundTransparency = 0.1,
 		LightDirection = Vector3.new(-1, -1, -1),
@@ -2977,31 +3732,33 @@ function LobbyController.Start()
 	previewViewport.CurrentCamera = vpCam
 
 	previewNameLabel = UI.label({
-		Position = UDim2.new(0, 0, 0.58, 0),
-		Size = UDim2.new(1, 0, 0, 22),
+		Position = UDim2.new(0, 0, 0.41, 0),
+		Size = UDim2.new(1, 0, 0, 20),
 		Text = "Speedster",
-		TextSize = 17,
+		TextSize = 16,
 		Parent = previewCol,
 	})
 	previewMetaLabel = UI.label({
-		Position = UDim2.new(0, 0, 0.58, 22),
-		Size = UDim2.new(1, 0, 0, 16),
+		Position = UDim2.new(0, 0, 0.41, 20),
+		Size = UDim2.new(1, 0, 0, 15),
 		Text = "COMMON • Runner",
 		TextSize = 11,
 		Font = UI.FontMono,
 		TextColor3 = Colors.TextDim,
 		Parent = previewCol,
 	})
-	previewDescLabel = UI.label({
-		Position = UDim2.new(0, 0, 0.58, 40),
-		Size = UDim2.new(1, 0, 0, 36),
-		Text = "",
-		TextSize = 11,
-		TextWrapped = true,
-		Font = UI.FontRegular,
-		TextColor3 = Colors.TextDim,
+	previewSkillsScroll = UI.apply(Instance.new("ScrollingFrame"), {
+		Position = UDim2.new(0, 0, 0.41, 38),
+		Size = UDim2.new(1, 0, 0.59, -78),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		CanvasSize = UDim2.new(0, 0, 0, 0),
+		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		ScrollBarThickness = 4,
+		ScrollBarImageColor3 = Colors.AccentCyan,
 		Parent = previewCol,
-	})
+	}) :: ScrollingFrame
+	UI.list(previewSkillsScroll, 5)
 	previewEquipBtn = UI.button({
 		AnchorPoint = Vector2.new(0, 1),
 		Position = UDim2.fromScale(0, 1),
@@ -3157,6 +3914,42 @@ function LobbyController.Start()
 		end
 	end)
 
+	Remotes.Events.LobbyRoomUpdate.OnClientEvent:Connect(function(snapshot: unknown)
+		if type(snapshot) == "table" then
+			cachedRoomSnapshot = snapshot :: { [string]: any }
+			refreshLobbyRoomUI()
+			refreshPlayBlock(nil)
+		end
+	end)
+
+	Locale.OnChanged(function()
+		refreshChannels()
+		refreshOSD()
+		refreshDaily()
+		refreshPlayBlock(nil)
+		refreshPlayPage()
+		refreshGachaPage()
+		if activeTab == "Wardrobe" then
+			wardrobeInfoLabel.Text = if wardrobeMode == "Killer" then Locale.T("Wardrobe.HintKiller") else Locale.T("Wardrobe.HintSurvivor")
+			if wardrobeMode == "Killer" then
+				updateKillerPreview(selectedPreviewKiller)
+			else
+				updateWardrobePreview(selectedPreviewStyle)
+			end
+		elseif activeTab == "Dossier" then
+			refreshDossierPage()
+		end
+		if activeTab ~= nil then
+			local index = 1
+			for i, channel in CHANNELS do
+				if channel.Id == activeTab then
+					index = i
+				end
+			end
+			modalTitle.Text = if activeTab == "Play" then Locale.T("Room.Title") else `CH 0{index} · {channelLabel(CHANNELS[index].Id)}`
+		end
+	end)
+
 	Remotes.Events.QuestProgressUpdated.OnClientEvent:Connect(function(dailyQuests: unknown)
 		if type(dailyQuests) == "table" then
 			cachedDailyQuests = dailyQuests :: { [string]: any }
@@ -3299,6 +4092,7 @@ function LobbyController.Start()
 	refreshTopStrip()
 	refreshPlayBlock(nil)
 	refreshDaily()
+	refreshLobbyRoomUI()
 	openTab(nil)
 	fetchProfileAsync()
 end

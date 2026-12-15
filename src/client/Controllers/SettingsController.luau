@@ -16,6 +16,7 @@ local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local GameConfigs = require(ReplicatedStorage.Shared.Configs.GameConfigs)
 local Remotes = require(ReplicatedStorage.Shared.Remotes)
+local Locale = require(ReplicatedStorage.Shared.Util.Locale)
 local UI = require(script.Parent.Parent.Util.UI)
 local Sfx = require(script.Parent.Parent.Util.Sfx)
 local CursorLock = require(script.Parent.Parent.Util.CursorLock)
@@ -50,15 +51,30 @@ local function queueSave()
 	saveQueued = true
 	task.delay(SAVE_DELAY, function()
 		saveQueued = false
-		local values: { [string]: number | boolean } = {}
+		local values: { [string]: number | boolean | string } = {}
 		for name in GameConfigs.ClientSettings do
 			local v = player:GetAttribute(`Setting_{name}`)
-			if type(v) == "number" or type(v) == "boolean" then
+			if type(v) == "number" or type(v) == "boolean" or type(v) == "string" then
 				values[name] = v
 			end
 		end
 		Remotes.Events.SaveSettings:FireServer(values)
 	end)
+end
+
+function SettingsController.GetLanguage(): Locale.Lang
+	return Locale.GetLanguage()
+end
+
+function SettingsController.SetLanguage(lang: Locale.Lang)
+	local clean = Locale.Normalize(lang)
+	player:SetAttribute("Setting_Language", clean)
+	queueSave()
+end
+
+function SettingsController.ToggleLanguage()
+	local cur = Locale.GetLanguage()
+	SettingsController.SetLanguage(if cur == "ru" then "en" else "ru")
 end
 
 function SettingsController.GetNumber(name: string, default: number): number
@@ -75,9 +91,9 @@ function SettingsController.Open()
 	if modal ~= nil then
 		modal.Visible = true
 		if fitScale ~= nil then
-			-- Fit phone screens (the panel is 440x460 at full size).
+			-- Fit phone screens (the panel is 460x516 at full size).
 			local vp = workspace.CurrentCamera.ViewportSize
-			fitScale.Scale = math.min(1, (vp.Y - 70) / 460, vp.X * 0.92 / 440)
+			fitScale.Scale = math.min(1, (vp.Y - 70) / 516, vp.X * 0.92 / 460)
 		end
 		-- Centre in the space below Roblox's top bar (matters on phones).
 		modal.Position = UDim2.new(0.5, 0, 0.52, 30)
@@ -103,7 +119,7 @@ function SettingsController.Close()
 	end
 end
 
-local function makeStepRow(parent: Instance, order: number, title: string, attrName: string)
+local function makeStepRow(parent: Instance, order: number, titleKey: string, attrName: string)
 	local row = UI.panel({
 		LayoutOrder = order,
 		Size = UDim2.new(1, 0, 0, 44),
@@ -112,14 +128,16 @@ local function makeStepRow(parent: Instance, order: number, title: string, attrN
 	})
 	local titleLabel = UI.label({
 		Position = UDim2.fromOffset(12, 0),
-		Size = UDim2.new(0.5, 0, 1, 0),
-		Text = title,
+		Size = UDim2.new(0.55, 0, 1, 0),
+		Text = Locale.T(titleKey),
 		TextSize = 14,
 		Font = UI.FontMono,
 		TextXAlignment = Enum.TextXAlignment.Left,
 		Parent = row,
 	})
-	local _ = titleLabel
+	Locale.OnChanged(function()
+		titleLabel.Text = Locale.T(titleKey)
+	end)
 
 	local valLabel = UI.label({
 		AnchorPoint = Vector2.new(1, 0.5),
@@ -172,17 +190,17 @@ local function makeStepRow(parent: Instance, order: number, title: string, attrN
 	refresh()
 end
 
-local function makeToggleRow(parent: Instance, order: number, title: string, attrName: string)
+local function makeToggleRow(parent: Instance, order: number, titleKey: string, attrName: string)
 	local row = UI.panel({
 		LayoutOrder = order,
 		Size = UDim2.new(1, 0, 0, 44),
 		BackgroundColor3 = Colors.PanelLight,
 		Parent = parent,
 	})
-	UI.label({
+	local titleLabel = UI.label({
 		Position = UDim2.fromOffset(12, 0),
 		Size = UDim2.new(0.68, 0, 1, 0),
-		Text = title,
+		Text = Locale.T(titleKey),
 		TextSize = 14,
 		Font = UI.FontMono,
 		TextXAlignment = Enum.TextXAlignment.Left,
@@ -198,7 +216,8 @@ local function makeToggleRow(parent: Instance, order: number, title: string, att
 	})
 	local function refresh()
 		local on = SettingsController.GetBool(attrName, false)
-		btn.Text = if on then "ON" else "OFF"
+		titleLabel.Text = Locale.T(titleKey)
+		btn.Text = if on then Locale.T("Common.On") else Locale.T("Common.Off")
 		btn.BackgroundColor3 = if on then Colors.Good else Colors.Panel
 		btn.TextColor3 = if on then Colors.Background else Colors.TextDim
 	end
@@ -210,6 +229,46 @@ local function makeToggleRow(parent: Instance, order: number, title: string, att
 	end)
 	-- Saved settings arrive from the server after the menu is built.
 	player:GetAttributeChangedSignal(`Setting_{attrName}`):Connect(refresh)
+	Locale.OnChanged(refresh)
+	refresh()
+end
+
+local function makeLanguageRow(parent: Instance, order: number)
+	local row = UI.panel({
+		LayoutOrder = order,
+		Size = UDim2.new(1, 0, 0, 44),
+		BackgroundColor3 = Colors.PanelLight,
+		Parent = parent,
+	})
+	local titleLabel = UI.label({
+		Position = UDim2.fromOffset(12, 0),
+		Size = UDim2.new(0.5, 0, 1, 0),
+		Text = Locale.T("Settings.Language"),
+		TextSize = 14,
+		Font = UI.FontMono,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Parent = row,
+	})
+	local btn = UI.button({
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -12, 0.5, 0),
+		Size = UDim2.fromOffset(146, 28),
+		TextSize = 13,
+		Font = UI.FontMono,
+		BackgroundColor3 = Color3.fromRGB(28, 56, 72),
+		TextColor3 = Colors.AccentCyan,
+		Parent = row,
+	})
+	local function refresh()
+		titleLabel.Text = Locale.T("Settings.Language")
+		btn.Text = `◀ {Locale.T("Lang.Name")} ▶`
+	end
+	btn.Activated:Connect(function()
+		Sfx.play("UI_Click")
+		SettingsController.ToggleLanguage()
+		refresh()
+	end)
+	Locale.OnChanged(refresh)
 	refresh()
 end
 
@@ -288,6 +347,7 @@ function SettingsController.Start()
 	end
 	started = true
 
+	setDefault("Setting_Language", Locale.GetLanguage())
 	setDefault("Setting_MusicVolume", 0.7)
 	setDefault("Setting_SFXVolume", 0.85)
 	setDefault("Setting_TerrorVolume", 0.85)
@@ -336,7 +396,7 @@ function SettingsController.Start()
 	modal = UI.glitchPanel({
 		AnchorPoint = Vector2.new(0.5, 0.5),
 		Position = UDim2.fromScale(0.5, 0.5),
-		Size = UDim2.fromOffset(440, 460),
+		Size = UDim2.fromOffset(460, 516),
 		BackgroundTransparency = 0.04,
 		Visible = false,
 		ZIndex = 36,
@@ -350,15 +410,18 @@ function SettingsController.Start()
 		BackgroundTransparency = 1,
 		Parent = modal,
 	})
-	UI.label({
+	local headerTitle = UI.label({
 		Size = UDim2.new(1, -40, 1, 0),
-		Text = "CH 07 · SETTINGS",
+		Text = Locale.T("Settings.Header"),
 		TextSize = 19,
 		Font = UI.FontMono,
 		TextXAlignment = Enum.TextXAlignment.Left,
 		TextColor3 = Color3.fromRGB(240, 240, 245),
 		Parent = header,
 	})
+	Locale.OnChanged(function()
+		headerTitle.Text = Locale.T("Settings.Header")
+	end)
 	local closeBtn = UI.button({
 		AnchorPoint = Vector2.new(1, 0),
 		Position = UDim2.fromScale(1, 0),
@@ -380,13 +443,14 @@ function SettingsController.Start()
 	})
 	UI.list(body, 8)
 
-	makeStepRow(body, 1, "Music Volume", "MusicVolume")
-	makeStepRow(body, 2, "SFX Volume", "SFXVolume")
-	makeStepRow(body, 3, "Terror Heartbeat", "TerrorVolume")
-	makeStepRow(body, 4, "Camera Shake", "ShakeStrength")
-	makeToggleRow(body, 5, "Reduce Glitch Flashes", "ReduceGlitch")
-	makeToggleRow(body, 6, "Low VFX Mode", "LowVFX")
-	makeToggleRow(body, 7, "Match Shift Lock", "ShiftLock")
+	makeLanguageRow(body, 1)
+	makeStepRow(body, 2, "Settings.MusicVolume", "MusicVolume")
+	makeStepRow(body, 3, "Settings.SFXVolume", "SFXVolume")
+	makeStepRow(body, 4, "Settings.TerrorVolume", "TerrorVolume")
+	makeStepRow(body, 5, "Settings.ShakeStrength", "ShakeStrength")
+	makeToggleRow(body, 6, "Settings.ReduceGlitch", "ReduceGlitch")
+	makeToggleRow(body, 7, "Settings.LowVFX", "LowVFX")
+	makeToggleRow(body, 8, "Settings.ShiftLock", "ShiftLock")
 
 	-- Same "screen inside a screen" look as the lobby channels.
 	modal.BackgroundColor3 = Color3.new(0, 0, 0)

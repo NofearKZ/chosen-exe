@@ -69,7 +69,8 @@ type Snare = {
 }
 
 type PursuitState = {
-	Target: Player,
+	Target: Player?,
+	TargetModel: Model?,
 	Phase: "Telegraph" | "Flying",
 	PhaseEndsAt: number,
 	FlightEndsAt: number,
@@ -145,6 +146,19 @@ local function getRoot(player: Player): BasePart?
 	local character = player.Character
 	local root = if character then character:FindFirstChild("HumanoidRootPart") else nil
 	return if root ~= nil and root:IsA("BasePart") then root else nil
+end
+
+local function getLiveDummy(): (Model?, BasePart?, Humanoid?)
+	local dummy = workspace:FindFirstChild("StudioTestDummy")
+	if dummy == nil or not dummy:IsA("Model") then
+		return nil, nil, nil
+	end
+	local dRoot = dummy:FindFirstChild("HumanoidRootPart")
+	local dHum = dummy:FindFirstChildOfClass("Humanoid")
+	if dRoot ~= nil and dRoot:IsA("BasePart") and dHum ~= nil and dHum.Health > 0 then
+		return dummy, dRoot, dHum
+	end
+	return nil, nil, nil
 end
 
 local function horizontal(v: Vector3): Vector3
@@ -475,11 +489,12 @@ function AbilityManager._endPursuit(self: AbilityManager, applyFatigue: boolean,
 	end
 end
 
-function AbilityManager._findCrimsonPursuitTarget(self: AbilityManager, killer: Player, kRoot: BasePart): Player?
+function AbilityManager._findCrimsonPursuitTarget(self: AbilityManager, killer: Player, kRoot: BasePart): (Player?, Model?)
 	local cfg = GameConfigs.Passives.Bloodlust
 	local look = horizontal(kRoot.CFrame.LookVector)
 	local dir = if look.Magnitude > 0.05 then look.Unit else Vector3.new(0, 0, -1)
 
+	local dummy, dummyRoot = getLiveDummy()
 	local ignoreList: { Instance } = {}
 	if killer.Character ~= nil then
 		table.insert(ignoreList, killer.Character)
@@ -489,8 +504,12 @@ function AbilityManager._findCrimsonPursuitTarget(self: AbilityManager, killer: 
 			table.insert(ignoreList, s.Character)
 		end
 	end
+	if dummy ~= nil then
+		table.insert(ignoreList, dummy)
+	end
 
 	local bestTarget: Player? = nil
+	local bestDummy: Model? = nil
 	local bestScore = -math.huge
 	for _, surv in self._context.Survivors do
 		if surv.Parent ~= nil and (self._context.Health:IsActive(surv) or self._context.IsSuper(surv)) then
@@ -507,18 +526,58 @@ function AbilityManager._findCrimsonPursuitTarget(self: AbilityManager, killer: 
 						if score > bestScore then
 							bestScore = score
 							bestTarget = surv
+							bestDummy = nil
 						end
 					end
 				end
 			end
 		end
 	end
-	return bestTarget
+
+	-- Studio / admin solo tests: allow targeting StudioTestDummy (relaxed min range so freshly spawned bots work immediately)
+	if dummy ~= nil and dummyRoot ~= nil then
+		local offset = dummyRoot.Position - kRoot.Position
+		local dist = offset.Magnitude
+		local dummyMinRange = math.min(cfg.PursuitMinRange, 8)
+		if dist >= dummyMinRange and dist <= cfg.PursuitMaxRange then
+			local flat = horizontal(offset)
+			local facingDot = if flat.Magnitude > 0.1 then dir:Dot(flat.Unit) else 1
+			if facingDot >= -0.25 and hasLineOfSight(kRoot.Position + Vector3.new(0, 1.8, 0), dummyRoot.Position + Vector3.new(0, 1.5, 0), ignoreList) then
+				local score = facingDot * 2.0 - (dist / cfg.PursuitMaxRange)
+				if score > bestScore then
+					bestScore = score
+					bestTarget = nil
+					bestDummy = dummy
+				end
+			end
+		end
+	end
+
+	return bestTarget, bestDummy
 end
 
-function AbilityManager._startCrimsonPursuit(self: AbilityManager, killer: Player, kRoot: BasePart, target: Player, spec: GameConfigs.KillerAbilitySpec)
+function AbilityManager._startCrimsonPursuit(
+	self: AbilityManager,
+	killer: Player,
+	kRoot: BasePart,
+	target: Player?,
+	targetModel: Model?,
+	spec: GameConfigs.KillerAbilitySpec
+)
 	local cfg = GameConfigs.Passives.Bloodlust
 	local now = os.clock()
+	local isDummyTarget = target == nil and targetModel ~= nil
+	local targetUid = if target ~= nil then target.UserId else 0
+
+	local function getTargetRoot(): BasePart?
+		if target ~= nil then
+			return getRoot(target)
+		elseif targetModel ~= nil and targetModel.Parent ~= nil then
+			local dRoot = targetModel:FindFirstChild("HumanoidRootPart")
+			return if dRoot ~= nil and dRoot:IsA("BasePart") then dRoot else nil
+		end
+		return nil
+	end
 
 	-- Consume 100% Bloodlust and enforce >=28s minimum cooldown immediately
 	self:_setBloodlust(0)
@@ -530,6 +589,7 @@ function AbilityManager._startCrimsonPursuit(self: AbilityManager, killer: Playe
 
 	local state: PursuitState = {
 		Target = target,
+		TargetModel = targetModel,
 		Phase = "Telegraph",
 		PhaseEndsAt = now + cfg.TelegraphSeconds,
 		FlightEndsAt = now + cfg.TelegraphSeconds + cfg.FlightSeconds,
@@ -538,10 +598,10 @@ function AbilityManager._startCrimsonPursuit(self: AbilityManager, killer: Playe
 	self._pursuit = state
 
 	killer:SetAttribute("CrimsonPursuitState", "Telegraph")
-	killer:SetAttribute("CrimsonPursuitTargetUserId", target.UserId)
+	killer:SetAttribute("CrimsonPursuitTargetUserId", targetUid)
 
-	-- Brief menacing telegraph freeze facing the locked-on survivor!
-	local tRoot0 = getRoot(target)
+	-- Brief menacing telegraph freeze facing the locked-on target!
+	local tRoot0 = getTargetRoot()
 	if tRoot0 ~= nil then
 		local toTarget = horizontal(tRoot0.Position - kRoot.Position)
 		if toTarget.Magnitude > 0.1 then
@@ -553,7 +613,8 @@ function AbilityManager._startCrimsonPursuit(self: AbilityManager, killer: Playe
 
 	self:_broadcastVFX("CrimsonPursuitTelegraph", kRoot.Position, {
 		UserId = killer.UserId,
-		TargetUserId = target.UserId,
+		TargetUserId = targetUid,
+		TargetDummy = isDummyTarget,
 		Duration = cfg.TelegraphSeconds,
 	})
 
@@ -565,12 +626,20 @@ function AbilityManager._startCrimsonPursuit(self: AbilityManager, killer: Playe
 			self:_endPursuit(false, "Cancelled")
 			return
 		end
-		if killer.Parent == nil or target.Parent == nil then
+		if killer.Parent == nil then
+			self:_endPursuit(false, "Left")
+			return
+		end
+		if target ~= nil and target.Parent == nil then
+			self:_endPursuit(false, "Left")
+			return
+		end
+		if target == nil and (targetModel == nil or targetModel.Parent == nil) then
 			self:_endPursuit(false, "Left")
 			return
 		end
 		local root = getRoot(killer)
-		local tRoot = getRoot(target)
+		local tRoot = getTargetRoot()
 		if root == nil or tRoot == nil then
 			self:_endPursuit(false, "NoRoot")
 			return
@@ -598,7 +667,8 @@ function AbilityManager._startCrimsonPursuit(self: AbilityManager, killer: Playe
 				end
 				self:_broadcastVFX("CrimsonPursuitStart", root.Position, {
 					UserId = killer.UserId,
-					TargetUserId = target.UserId,
+					TargetUserId = targetUid,
+					TargetDummy = isDummyTarget,
 					Duration = cfg.FlightSeconds,
 				})
 			end
@@ -606,7 +676,13 @@ function AbilityManager._startCrimsonPursuit(self: AbilityManager, killer: Playe
 		end
 
 		-- Active homing flight phase!
-		if curNow >= state.FlightEndsAt or (not self._context.Health:IsActive(target) and not self._context.IsSuper(target)) then
+		local targetAlive = if target ~= nil
+			then (self._context.Health:IsActive(target) or self._context.IsSuper(target))
+			else (targetModel ~= nil and (function(): boolean
+				local dHum = targetModel:FindFirstChildOfClass("Humanoid")
+				return dHum ~= nil and dHum.Health > 0
+			end)())
+		if curNow >= state.FlightEndsAt or not targetAlive then
 			self:_endPursuit(true, "Miss")
 			return
 		end
@@ -615,16 +691,53 @@ function AbilityManager._startCrimsonPursuit(self: AbilityManager, killer: Playe
 		local toGoal = goalPos - root.Position
 		local dist = toGoal.Magnitude
 		if dist <= cfg.HitRadius then
-			-- Guaranteed strike on contact! (If blocked by Shield/Counter, OnPursuitHit returns false -> 1.4s fatigue!)
-			local hitFn = self._context.OnPursuitHit
-			local landed = if hitFn ~= nil then hitFn(target) else (self._context.Health:ApplyHit(target, killer) ~= nil)
-			self:_broadcastVFX("CrimsonPursuitImpact", tRoot.Position, {
-				UserId = killer.UserId,
-				TargetUserId = target.UserId,
-				Blocked = not landed,
-			})
-			self:_endPursuit(not landed, if landed then "Hit" else "Blocked")
-			return
+			if target ~= nil then
+				-- Guaranteed strike on contact! (If blocked by Shield/Counter, OnPursuitHit returns false -> 1.4s fatigue!)
+				local hitFn = self._context.OnPursuitHit
+				local landed = if hitFn ~= nil then hitFn(target) else (self._context.Health:ApplyHit(target, killer) ~= nil)
+				self:_broadcastVFX("CrimsonPursuitImpact", tRoot.Position, {
+					UserId = killer.UserId,
+					TargetUserId = target.UserId,
+					Blocked = not landed,
+				})
+				self:_endPursuit(not landed, if landed then "Hit" else "Blocked")
+				return
+			elseif targetModel ~= nil then
+				local dHum = targetModel:FindFirstChildOfClass("Humanoid")
+				local hitDir = if dist > 0.1 then horizontal(toGoal).Unit else horizontal(root.CFrame.LookVector).Unit
+				if hitDir.Magnitude < 0.05 then
+					hitDir = Vector3.new(0, 0, -1)
+				end
+				if dHum ~= nil then
+					local hp = math.max(0, dHum.Health - 60)
+					dHum.Health = hp
+					tRoot.AssemblyLinearVelocity = hitDir * 52 + Vector3.new(0, 18, 0)
+					local lbl = targetModel:FindFirstChild("DummyStatusLabel", true)
+					if lbl ~= nil and lbl:IsA("TextLabel") then
+						lbl.Text = if hp > 0
+							then `DUMMY BOT  {math.ceil(hp)} / {math.ceil(dHum.MaxHealth)} HP`
+							else "DUMMY DOWN! (Resetting...)"
+					end
+					if hp <= 0 then
+						task.delay(1.8, function()
+							if dHum.Parent ~= nil then
+								dHum.Health = dHum.MaxHealth
+								if lbl ~= nil and lbl:IsA("TextLabel") then
+									lbl.Text = `DUMMY BOT  {math.ceil(dHum.MaxHealth)} / {math.ceil(dHum.MaxHealth)} HP`
+								end
+							end
+						end)
+					end
+				end
+				self:_broadcastVFX("CrimsonPursuitImpact", tRoot.Position, {
+					UserId = killer.UserId,
+					TargetUserId = 0,
+					TargetDummy = true,
+					Blocked = false,
+				})
+				self:_endPursuit(false, "Hit")
+				return
+			end
 		end
 
 		local moveDir = toGoal.Unit
@@ -633,7 +746,11 @@ function AbilityManager._startCrimsonPursuit(self: AbilityManager, killer: Playe
 		-- Solid wall collision check -> crash with 1.4s fatigue so survivors can outplay around tight corners!
 		local exclude: { Instance } = {}
 		if killer.Character ~= nil then table.insert(exclude, killer.Character) end
-		if target.Character ~= nil then table.insert(exclude, target.Character) end
+		if target ~= nil and target.Character ~= nil then
+			table.insert(exclude, target.Character)
+		elseif targetModel ~= nil then
+			table.insert(exclude, targetModel)
+		end
 		wallParams.FilterDescendantsInstances = exclude
 		local wallHit = workspace:Raycast(root.Position, moveDir * math.max(2.6, stepDist + 1.2), wallParams)
 		if wallHit ~= nil and wallHit.Instance.CanCollide then
@@ -1423,18 +1540,18 @@ function AbilityManager.UseKillerAbility(self: AbilityManager, player: Player, s
 	local id = spec.Id
 	local kUid = killer.UserId
 
-	-- OriginalX [Q] Crimson Pursuit: strictly gated by 100% Bloodlust + LoS target in 15..65 studs!
+	-- OriginalX [Q] Crimson Pursuit: strictly gated by 100% Bloodlust + LoS target in 15..65 studs (or StudioTestDummy bot)!
 	if id == "CrimsonPursuit" then
 		if self._bloodlust < GameConfigs.Passives.Bloodlust.Max then
 			self:_sendCooldown(killer, slot, 0, id, nil, "NeedBloodlust")
 			return
 		end
-		local target = self:_findCrimsonPursuitTarget(killer, root)
-		if target == nil then
+		local target, dummyTarget = self:_findCrimsonPursuitTarget(killer, root)
+		if target == nil and dummyTarget == nil then
 			self:_sendCooldown(killer, slot, 0, id, nil, "NoTargetLoS")
 			return
 		end
-		self:_startCrimsonPursuit(killer, root, target, spec)
+		self:_startCrimsonPursuit(killer, root, target, dummyTarget, spec)
 		return
 	end
 
@@ -1457,7 +1574,7 @@ function AbilityManager.UseKillerAbility(self: AbilityManager, player: Player, s
 		self:_setKillerStealth(true, dur, true)
 		self:_applySpeedBuff(killer, dur, spec.SpeedMultiplier or 1.12)
 		self:_broadcastVFX("StealthSmoke", root.Position, { UserId = kUid, AbilityId = id, Color = Color3.fromRGB(220, 22, 42) })
-		-- Ping nearest survivor so OriginalX can stalk & build Bloodlust
+		-- Ping nearest survivor (or StudioTestDummy in solo tests) so OriginalX can stalk & build Bloodlust
 		local nearestPos: Vector3? = nil
 		local nearestDist = spec.Range or 140
 		for _, surv in self._context.Survivors do
@@ -1470,6 +1587,12 @@ function AbilityManager.UseKillerAbility(self: AbilityManager, player: Player, s
 						nearestPos = sRoot.Position
 					end
 				end
+			end
+		end
+		if nearestPos == nil then
+			local _, dummyRoot = getLiveDummy()
+			if dummyRoot ~= nil and (dummyRoot.Position - root.Position).Magnitude <= nearestDist then
+				nearestPos = dummyRoot.Position
 			end
 		end
 		if nearestPos ~= nil then
@@ -1584,17 +1707,19 @@ function AbilityManager._update(self: AbilityManager, dt: number)
 		end
 	end
 
-	-- OriginalX Bloodlust passive: +5%/sec while visibly chasing a survivor within 45 studs!
+	-- OriginalX Bloodlust passive: +7%/sec while visibly chasing a survivor (or StudioTestDummy bot) within 45 studs!
 	if self._context.KillerId == "OriginalX" and self._pursuit == nil and self._bloodlust < GameConfigs.Passives.Bloodlust.Max then
 		local killer = self._context.Killer
 		local kRoot = if killer then getRoot(killer) else nil
 		if killer ~= nil and kRoot ~= nil then
 			local cfg = GameConfigs.Passives.Bloodlust
+			local dummy, dummyRoot = getLiveDummy()
 			local ignoreList: { Instance } = {}
 			if killer.Character ~= nil then table.insert(ignoreList, killer.Character) end
 			for _, s in self._context.Survivors do
 				if s.Character ~= nil then table.insert(ignoreList, s.Character) end
 			end
+			if dummy ~= nil then table.insert(ignoreList, dummy) end
 			local chasing = false
 			local stalking = false
 			for _, surv in self._context.Survivors do
@@ -1607,6 +1732,12 @@ function AbilityManager._update(self: AbilityManager, dt: number)
 							break
 						end
 					end
+				end
+			end
+			if not chasing and dummyRoot ~= nil and (dummyRoot.Position - kRoot.Position).Magnitude <= cfg.ChaseRange then
+				stalking = true
+				if hasLineOfSight(kRoot.Position + Vector3.new(0, 1.8, 0), dummyRoot.Position + Vector3.new(0, 1.5, 0), ignoreList) then
+					chasing = true
 				end
 			end
 			if chasing then

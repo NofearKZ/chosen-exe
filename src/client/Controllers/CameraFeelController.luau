@@ -420,6 +420,9 @@ function CameraFeelController.Start()
 			updateMatchZoom(safeDt, false, false, false, 0, 0)
 			return
 		end
+		if player:GetAttribute("VictorySceneActive") == true then
+			return
+		end
 		local camera = workspace.CurrentCamera
 		if camera == nil then
 			return

@@ -32,6 +32,7 @@ export type Mood = {
 	OutdoorAmbient: Color3,
 	GradeSaturation: number,
 	GradeContrast: number,
+	GradeBrightness: number,
 	GradeTint: Color3,
 	AtmosphereDensity: number,
 	AtmosphereOffset: number,
@@ -48,9 +49,12 @@ export type Mood = {
 	MoteColor: Color3, -- drifting motes around the camera: dust at night, ash when tense
 	Exposure: number, -- Lighting.ExposureCompensation (keeps the night readable on phones)
 	ColorShiftTop: Color3, -- Lighting.ColorShift_Top: the colour of the key light (moon / sun)
+	ColorShiftBottom: Color3, -- Lighting.ColorShift_Bottom: warm ground bounce / fire glow
 	MistOpacity: number, -- ground mist around the camera, 0 (none) .. 1 (thick)
 	MistColor: Color3,
 	DofFarIntensity: number, -- depth of field blur on the far distance (0 = off)
+	DofNearIntensity: number, -- subtle near-camera depth of field
+	DofInFocusRadius: number, -- clear playable focus bubble around the character
 	SunRaysIntensity: number, -- light shafts from the moon / eclipse corona
 }
 
@@ -72,10 +76,11 @@ WorldMoods.Names = {
 WorldMoods.Render = {
 	LightingStyle = Enum.LightingStyle.Realistic,
 	PrioritizeLightingQuality = true,
-	ShadowSoftness = 0.32, -- moonlight: soft-edged shadows
-	EnvironmentDiffuseScale = 1,
-	EnvironmentSpecularScale = 1,
-	AmbientOcclusionIntensity = 1,
+	GlobalShadows = true,
+	ShadowSoftness = 0.36, -- soft realistic moonlight shadows
+	EnvironmentDiffuseScale = 0.88, -- rich GI diffuse bounce without daytime washout
+	EnvironmentSpecularScale = 1, -- maximum IBL & specular reflections (wet surfaces, ponds, metal)
+	AmbientOcclusionIntensity = 1, -- full SSAO contact shading in crevices, loops & ruins
 }
 
 WorldMoods.CorruptionAttribute = "WorldCorruption"
@@ -87,63 +92,71 @@ WorldMoods.MaxProgressCorruption = 0.8
 WorldMoods.StormFromCorruption = 0.5
 
 WorldMoods.Night = {
-	ClockTime = 9.2, -- the "sun" is the moon (see NightSky): high in the east, long soft shadows
-	Brightness = 1.9,
-	Ambient = Color3.fromRGB(58, 62, 78),
-	OutdoorAmbient = Color3.fromRGB(94, 104, 132),
-	GradeSaturation = -0.06,
-	GradeContrast = 0.14,
-	GradeTint = Color3.fromRGB(232, 238, 255),
-	AtmosphereDensity = 0.42, -- moonlit fog: far ruins and hills fade to blue-grey
-	AtmosphereOffset = 0.05,
-	AtmosphereHaze = 2.2,
-	AtmosphereGlare = 0,
-	AtmosphereColor = Color3.fromRGB(88, 100, 132),
-	AtmosphereDecay = Color3.fromRGB(46, 54, 84),
-	BloomIntensity = 0.55,
-	BloomThreshold = 1.3,
-	BloomSize = 22,
-	CloudCover = 0.45,
-	CloudDensity = 0.3,
-	CloudColor = Color3.fromRGB(40, 46, 64),
-	MoteColor = Color3.fromRGB(176, 196, 255),
-	Exposure = 0.35,
-	ColorShiftTop = Color3.fromRGB(150, 172, 230),
-	MistOpacity = 0.85,
-	MistColor = Color3.fromRGB(150, 165, 200),
-	DofFarIntensity = 0.12,
-	SunRaysIntensity = 0.035,
+	ClockTime = 8.45, -- dramatic ~35 deg moonlight angle: penetrates the valley with long horror shadows & shafts
+	Brightness = 1.65,
+	Ambient = Color3.fromRGB(48, 56, 80), -- deep cool indigo horror shadows (readable, never crushed black)
+	OutdoorAmbient = Color3.fromRGB(82, 98, 134), -- moonlit night ambience with clear silhouettes
+	GradeSaturation = -0.22, -- tames bright Green Hill colors into moody lunar horror tones
+	GradeContrast = 0.10,
+	GradeBrightness = 0.0,
+	GradeTint = Color3.fromRGB(218, 232, 255),
+	AtmosphereDensity = 0.38, -- volumetric lunar distance fog separating foreground from far cliffs
+	AtmosphereOffset = 0.10,
+	AtmosphereHaze = 2.25,
+	AtmosphereGlare = 0.32, -- volumetric moon scatter halo in fog
+	AtmosphereColor = Color3.fromRGB(68, 86, 126),
+	AtmosphereDecay = Color3.fromRGB(28, 38, 64),
+	BloomIntensity = 0.48, -- soft edge bloom smooths specular/neon aliasing
+	BloomThreshold = 1.08,
+	BloomSize = 26,
+	CloudCover = 0.56,
+	CloudDensity = 0.42,
+	CloudColor = Color3.fromRGB(36, 46, 70),
+	MoteColor = Color3.fromRGB(168, 192, 238),
+	Exposure = 0.22,
+	ColorShiftTop = Color3.fromRGB(154, 188, 245), -- cold silvery lunar key light
+	ColorShiftBottom = Color3.fromRGB(34, 42, 60), -- cool night GI bounce (warms up as wildfires spread)
+	MistOpacity = 0.78,
+	MistColor = Color3.fromRGB(116, 138, 178),
+	DofFarIntensity = 0.22,
+	DofNearIntensity = 0.04,
+	DofInFocusRadius = 66,
+	SunRaysIntensity = 0.14,
 } :: Mood
 
--- Same night, later in the match: denser haze, harsher contrast, a red cast in the
--- moonlight and the mist. Still readable: the ambients stay close to Night.
+-- Same night, later in the match: blazing golden-orange & crimson wildfire inferno feel!
+-- Warm fire haze, glowing crimson 3D clouds & strong orange GI bounce rise smoothly as altars restore.
 WorldMoods.NightTense = {
-	ClockTime = 9.2,
-	Brightness = 1.7,
-	Ambient = Color3.fromRGB(64, 54, 64),
-	OutdoorAmbient = Color3.fromRGB(102, 86, 104),
-	GradeSaturation = -0.08,
-	GradeContrast = 0.2,
-	GradeTint = Color3.fromRGB(255, 222, 228),
-	AtmosphereDensity = 0.46,
+	ClockTime = 8.45,
+	Brightness = 1.62,
+	Ambient = Color3.fromRGB(76, 42, 32),
+	OutdoorAmbient = Color3.fromRGB(118, 72, 54),
+	GradeSaturation = -0.10,
+	GradeContrast = 0.14,
+	GradeBrightness = 0.0,
+	GradeTint = Color3.fromRGB(255, 218, 178),
+	AtmosphereDensity = 0.39,
 	AtmosphereOffset = 0.05,
-	AtmosphereHaze = 2.4,
-	AtmosphereGlare = 0,
-	AtmosphereColor = Color3.fromRGB(96, 54, 66),
-	AtmosphereDecay = Color3.fromRGB(52, 24, 34),
-	BloomIntensity = 0.65,
-	BloomThreshold = 1.2,
-	BloomSize = 24,
-	CloudCover = 0.6,
-	CloudDensity = 0.45,
-	CloudColor = Color3.fromRGB(70, 34, 44),
-	MoteColor = Color3.fromRGB(232, 128, 138),
-	Exposure = 0.3,
-	ColorShiftTop = Color3.fromRGB(196, 150, 170),
-	MistOpacity = 1,
-	MistColor = Color3.fromRGB(170, 118, 132),
-	DofFarIntensity = 0.16,
-	SunRaysIntensity = 0.03,
+	AtmosphereHaze = 3.35,
+	AtmosphereGlare = 0.56,
+	AtmosphereColor = Color3.fromRGB(204, 86, 26), -- blazing amber-orange wildfire haze across the valley (Screenshot 3!)
+	AtmosphereDecay = Color3.fromRGB(92, 18, 12), -- deep blood-crimson distant inferno glow
+	BloomIntensity = 0.68,
+	BloomThreshold = 0.98,
+	BloomSize = 30,
+	CloudCover = 0.92,
+	CloudDensity = 0.78,
+	CloudColor = Color3.fromRGB(132, 26, 14), -- thick overhead fire-lit crimson smoke clouds (zero seams!)
+	MoteColor = Color3.fromRGB(255, 162, 68),
+	Exposure = 0.22,
+	ColorShiftTop = Color3.fromRGB(238, 144, 82), -- warm orange-amber fiery sky key light
+	ColorShiftBottom = Color3.fromRGB(196, 82, 22), -- intense warm wildfire GI bounce from burning valley
+	MistOpacity = 0.94,
+	MistColor = Color3.fromRGB(196, 94, 38), -- glowing smoky amber ground haze
+	DofFarIntensity = 0.24,
+	DofNearIntensity = 0.05,
+	DofInFocusRadius = 60,
+	SunRaysIntensity = 0.18,
 } :: Mood
 
 -- The night sky of the arena: a painted night skybox (gradient, low cloud bands, stars,
@@ -173,6 +186,7 @@ WorldMoods.MenuRoom = {
 	OutdoorAmbient = Color3.fromRGB(70, 74, 104),
 	GradeSaturation = -0.08,
 	GradeContrast = 0.14,
+	GradeBrightness = 0,
 	GradeTint = Color3.fromRGB(226, 234, 255),
 	AtmosphereDensity = 0,
 	AtmosphereOffset = 0,
@@ -189,9 +203,12 @@ WorldMoods.MenuRoom = {
 	MoteColor = Color3.fromRGB(190, 200, 230),
 	Exposure = 0,
 	ColorShiftTop = Color3.fromRGB(178, 186, 198),
+	ColorShiftBottom = Color3.fromRGB(36, 38, 52),
 	MistOpacity = 0,
 	MistColor = Color3.fromRGB(120, 124, 150),
 	DofFarIntensity = 0,
+	DofNearIntensity = 0,
+	DofInFocusRadius = 60,
 	SunRaysIntensity = 0,
 } :: Mood
 
@@ -206,6 +223,7 @@ WorldMoods.Eclipse = {
 	OutdoorAmbient = Color3.fromRGB(104, 98, 112),
 	GradeSaturation = -0.12,
 	GradeContrast = 0.18,
+	GradeBrightness = -0.02,
 	GradeTint = Color3.fromRGB(246, 236, 238),
 	AtmosphereDensity = 0.34,
 	AtmosphereOffset = 0.08,
@@ -222,10 +240,13 @@ WorldMoods.Eclipse = {
 	MoteColor = Color3.fromRGB(200, 90, 84),
 	Exposure = 0.1,
 	ColorShiftTop = Color3.fromRGB(255, 168, 150),
+	ColorShiftBottom = Color3.fromRGB(52, 34, 36),
 	MistOpacity = 0.6,
 	MistColor = Color3.fromRGB(170, 112, 116),
-	DofFarIntensity = 0.1,
-	SunRaysIntensity = 0.09, -- shafts from the red corona
+	DofFarIntensity = 0.16,
+	DofNearIntensity = 0.04,
+	DofInFocusRadius = 66,
+	SunRaysIntensity = 0.11, -- shafts from the red corona
 } :: Mood
 
 WorldMoods.SceneAttribute = "LobbyMood"

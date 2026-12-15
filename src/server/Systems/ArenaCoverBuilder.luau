@@ -43,7 +43,10 @@ local function collectExclusions(): ({ CircleEx }, { BoxEx })
 		table.insert(circles, { X = pos.X, Z = pos.Z, Radius = radius })
 	end
 
-	local function scanFolder(name: string, radius: number, addLookAhead: number?)
+	local function scanFolder(name: string?, radius: number, addLookAhead: number?)
+		if type(name) ~= "string" then
+			return
+		end
 		local folder = workspace:FindFirstChild(name)
 		if folder == nil then
 			return
@@ -74,6 +77,17 @@ local function collectExclusions(): ({ CircleEx }, { BoxEx })
 	scanFolder(GameConfigs.World.BoostPads, 14, 20)
 	scanFolder(GameConfigs.World.Springs, 11)
 	scanFolder(GameConfigs.World.Portals, 22)
+	scanFolder(GameConfigs.World.RingMonitors or "RingMonitors", 10)
+	local dressing = workspace:FindFirstChild("ArenaDressing")
+	local props = if dressing then dressing:FindFirstChild("GreenHillProps") else nil
+	if props ~= nil then
+		for _, child in props:GetChildren() do
+			local cf: CFrame? = if child:IsA("Model") then child:GetPivot() elseif child:IsA("BasePart") then child.CFrame else nil
+			if cf ~= nil then
+				addCircle(cf.Position, 7)
+			end
+		end
+	end
 	scanFolder(GameConfigs.World.SurvivorSpawns, 12)
 	scanFolder(GameConfigs.World.KillerSpawns, 14)
 	scanFolder(GameConfigs.World.Barriers, 6)
@@ -124,24 +138,52 @@ local function makePart(props: {
 	CFrame: CFrame,
 	Color: Color3,
 	Material: Enum.Material,
+	MaterialVariant: string?,
 	CanCollide: boolean?,
+	CanQuery: boolean?,
+	CanTouch: boolean?,
+	CastShadow: boolean?,
 	Shape: Enum.PartType?,
 	Transparency: number?,
+	ClassName: ("Part" | "WedgePart")?,
 	Parent: Instance,
-}): Part
-	local p = Instance.new("Part")
+}): BasePart
+	local p: BasePart
+	if props.ClassName == "WedgePart" then
+		p = Instance.new("WedgePart")
+	else
+		local part = Instance.new("Part")
+		if props.Shape ~= nil then
+			part.Shape = props.Shape
+		end
+		p = part
+	end
 	p.Name = props.Name
 	p.Size = props.Size
 	p.CFrame = props.CFrame
 	p.Color = props.Color
 	p.Material = props.Material
+	if props.MaterialVariant ~= nil then
+		p.MaterialVariant = props.MaterialVariant
+	end
 	p.Anchored = true
-	p.CanCollide = if props.CanCollide ~= nil then props.CanCollide else true
+	local collide = if props.CanCollide ~= nil then props.CanCollide else true
+	p.CanCollide = collide
+	if props.CanQuery ~= nil then
+		p.CanQuery = props.CanQuery
+	elseif not collide then
+		p.CanQuery = false
+	end
+	if props.CanTouch ~= nil then
+		p.CanTouch = props.CanTouch
+	elseif not collide then
+		p.CanTouch = false
+	end
+	if props.CastShadow ~= nil then
+		p.CastShadow = props.CastShadow
+	end
 	p.TopSurface = Enum.SurfaceType.Smooth
 	p.BottomSurface = Enum.SurfaceType.Smooth
-	if props.Shape ~= nil then
-		p.Shape = props.Shape
-	end
 	if props.Transparency ~= nil then
 		p.Transparency = props.Transparency
 	end
@@ -149,9 +191,8 @@ local function makePart(props: {
 	return p
 end
 
--- Archetype 1: boulder cluster. One tall boulder (blocks sightlines) with smaller step
--- boulders around it; every step is at most STEP_MAX studs higher than the last, so both
--- roles can climb it, and the top is a lookout.
+-- Archetype 1: Faceted Green Hill purple rock cluster. One tall climbable boulder with stepped
+-- ledges (<= STEP_MAX) and angled crag facets + overhanging GreenHillThickGrass moss caps.
 local STEP_MAX = 4.5 -- the Killer jumps 6, survivors 7.5
 local function buildRockCluster(parent: Instance, idx: number, pos: Vector3, yaw: number, rng: Random)
 	local model = Instance.new("Model")
@@ -159,41 +200,83 @@ local function buildRockCluster(parent: Instance, idx: number, pos: Vector3, yaw
 	model.Parent = parent
 
 	local baseCF = CFrame.new(pos) * CFrame.Angles(0, yaw, 0)
-	local rockColor = Color3.fromRGB(rng:NextInteger(58, 70), rng:NextInteger(60, 72), rng:NextInteger(70, 84))
-	local mossColor = Color3.fromRGB(rng:NextInteger(40, 52), rng:NextInteger(70, 86), rng:NextInteger(54, 66))
+	local rockBase = Color3.fromRGB(154, 72, 224)
+	local rockLight = Color3.fromRGB(184, 108, 248)
+	local rockDark = Color3.fromRGB(108, 42, 168)
+	local grassBase = Color3.fromRGB(186, 232, 162)
+	local grassTrim = Color3.fromRGB(154, 212, 130)
 	local steps = rng:NextInteger(2, 3)
 	local topHeight = STEP_MAX * (steps + 1) - rng:NextNumber(0, 1)
 
-	-- Main boulder: two crossed blocks give an eight-sided silhouette instead of a slab.
+	-- Solid climbable core boulder
 	local mainW = rng:NextNumber(11, 14)
 	local mainD = rng:NextNumber(9, 12)
 	local main = makePart({
 		Name = "Boulder",
 		Size = Vector3.new(mainW, topHeight + 3, mainD),
 		CFrame = baseCF * CFrame.new(0, (topHeight + 3) * 0.5 - 3, 0),
-		Color = rockColor,
-		Material = Enum.Material.Rock,
+		Color = rockBase,
+		Material = Enum.Material.Limestone,
 		Parent = model,
 	})
-	model.PrimaryPart = main
+	model.PrimaryPart = main :: BasePart
+
+	-- Angled faceted crag slopes around the boulder sides (back face hugs boulder, slope faces outward!)
+	local facetH = topHeight + 2.4
+	for f = 0, 3 do
+		local ang = f * math.pi * 0.5 + math.rad(rng:NextNumber(-8, 8))
+		local isX = (f % 2 == 0)
+		local faceWidth = (if isX then mainW else mainD) * rng:NextNumber(0.76, 0.92)
+		local halfSpan = (if isX then mainD else mainW) * 0.5
+		local thick = rng:NextNumber(3.0, 4.4)
+		local wedgeCF = baseCF * CFrame.Angles(0, ang, 0) * CFrame.new(0, facetH * 0.5 - 3, halfSpan + thick * 0.5 - 0.15) * CFrame.Angles(0, math.pi, 0)
+		makePart({
+			Name = `BoulderFacet_{f + 1}`,
+			ClassName = "WedgePart",
+			Size = Vector3.new(faceWidth, facetH, thick),
+			CFrame = wedgeCF,
+			Color = if f % 2 == 0 then rockLight else rockDark,
+			Material = if f % 2 == 0 then Enum.Material.Limestone else Enum.Material.Slate,
+			CanCollide = false,
+			Parent = model,
+		})
+	end
+
+	-- Stepped top bevel cap + overhanging GreenHillThickGrass moss layer
 	makePart({
-		Name = "BoulderCross",
-		Size = Vector3.new(mainW * 0.78, topHeight + 1.8, mainD * 0.78),
-		CFrame = baseCF * CFrame.new(0, (topHeight + 1.8) * 0.5 - 3, 0) * CFrame.Angles(0, math.rad(45), 0),
-		Color = rockColor:Lerp(Color3.fromRGB(44, 48, 56), 0.2),
-		Material = Enum.Material.Slate,
+		Name = "BoulderShoulder",
+		Size = Vector3.new(mainW * 0.88, 2.0, mainD * 0.88),
+		CFrame = baseCF * CFrame.new(0, topHeight - 1.0, 0),
+		Color = rockLight,
+		Material = Enum.Material.Limestone,
 		Parent = model,
 	})
 	makePart({
 		Name = "Moss",
-		Size = Vector3.new(mainW * 0.7, 0.6, mainD * 0.7),
-		CFrame = baseCF * CFrame.new(0, topHeight + 0.2, 0),
-		Color = mossColor,
+		Size = Vector3.new(mainW * 0.94, 1.0, mainD * 0.94),
+		CFrame = baseCF * CFrame.new(0, topHeight + 0.35, 0),
+		Color = grassBase,
 		Material = Enum.Material.Grass,
+		MaterialVariant = "GreenHillThickGrass",
 		Parent = model,
 	})
+	for _, side in { -1, 1 } do
+		makePart({
+			Name = `MossFringe_{side}`,
+			ClassName = "WedgePart",
+			Size = Vector3.new(mainW * 0.86, 1.3, 1.4),
+			CFrame = baseCF
+				* CFrame.new(0, topHeight - 0.1, side * (mainD * 0.49 + 0.3))
+				* CFrame.Angles(0, if side > 0 then 0 else math.pi, math.pi),
+			Color = grassTrim,
+			Material = Enum.Material.Grass,
+			MaterialVariant = "GreenHillThickGrass",
+			CanCollide = false,
+			Parent = model,
+		})
+	end
 
-	-- Step boulders spiral up one side of the main boulder.
+	-- Climbable step boulders spiraling up one side (with faceted outer wedge)
 	local side = if rng:NextNumber() < 0.5 then -1 else 1
 	for i = 1, steps do
 		local h = STEP_MAX * i - rng:NextNumber(0, 0.6)
@@ -202,38 +285,140 @@ local function buildRockCluster(parent: Instance, idx: number, pos: Vector3, yaw
 		local angle = side * (math.rad(-40) + (i - 1) * math.rad(55))
 		local dist = mainW * 0.5 + w * 0.35
 		local offset = Vector3.new(math.sin(angle) * dist, 0, math.cos(angle) * dist)
+		local stepRot = CFrame.Angles(0, rng:NextNumber(0, math.pi), 0)
+		local stepCF = baseCF * CFrame.new(offset + Vector3.new(0, (h + 3) * 0.5 - 3, 0)) * stepRot
 		makePart({
 			Name = `Step_{i}`,
 			Size = Vector3.new(w, h + 3, d),
-			CFrame = baseCF * CFrame.new(offset + Vector3.new(0, (h + 3) * 0.5 - 3, 0))
-				* CFrame.Angles(0, rng:NextNumber(0, math.pi), 0),
-			Color = rockColor:Lerp(Color3.fromRGB(80, 84, 92), rng:NextNumber(0.05, 0.25)),
-			Material = Enum.Material.Rock,
+			CFrame = stepCF,
+			Color = rockBase:Lerp(rockDark, rng:NextNumber(0.12, 0.34)),
+			Material = Enum.Material.Limestone,
 			Parent = model,
 		})
-	end
-
-	-- Loose rubble at the foot (walk-over height, no collision).
-	for r = 1, 3 do
-		local a = rng:NextNumber(0, math.pi * 2)
-		local dist = mainW * 0.5 + rng:NextNumber(3, 7)
-		local size = rng:NextNumber(1.2, 2.2)
-		local pebble = makePart({
-			Name = `Rubble_{r}`,
-			Size = Vector3.new(size, size * 0.7, size),
-			CFrame = baseCF * CFrame.new(math.cos(a) * dist, size * 0.2, math.sin(a) * dist)
-				* CFrame.Angles(rng:NextNumber(0, 1), rng:NextNumber(0, 3), 0),
-			Color = rockColor,
-			Material = Enum.Material.Rock,
+		makePart({
+			Name = `StepFacet_{i}`,
+			ClassName = "WedgePart",
+			Size = Vector3.new(w * 0.84, h + 2.4, 2.6),
+			CFrame = stepCF * CFrame.new(0, -0.2, d * 0.5 + 1.15) * CFrame.Angles(0, math.pi, 0),
+			Color = rockLight,
+			Material = Enum.Material.Slate,
 			CanCollide = false,
 			Parent = model,
 		})
-		pebble.CanQuery = false
-		pebble.CanTouch = false
+		makePart({
+			Name = `StepMoss_{i}`,
+			Size = Vector3.new(w * 0.96, 0.65, d * 0.96),
+			CFrame = baseCF * CFrame.new(offset + Vector3.new(0, h + 0.25, 0)) * stepRot,
+			Color = grassBase,
+			Material = Enum.Material.Grass,
+			MaterialVariant = "GreenHillThickGrass",
+			CanCollide = false,
+			Parent = model,
+		})
+	end
+
+	-- Loose faceted rubble at the foot (walk-over height, no collision).
+	for r = 1, 4 do
+		local a = rng:NextNumber(0, math.pi * 2)
+		local dist = mainW * 0.5 + rng:NextNumber(3, 7.5)
+		local size = rng:NextNumber(1.3, 2.4)
+		makePart({
+			Name = `Rubble_{r}`,
+			ClassName = if r % 2 == 0 then "WedgePart" else "Part",
+			Size = Vector3.new(size, size * 0.75, size * 1.15),
+			CFrame = baseCF
+				* CFrame.new(math.cos(a) * dist, size * 0.2, math.sin(a) * dist)
+				* CFrame.Angles(rng:NextNumber(-0.15, 0.15), rng:NextNumber(0, math.pi * 2), rng:NextNumber(-0.15, 0.15)),
+			Color = if r % 2 == 0 then rockLight else rockDark,
+			Material = Enum.Material.Limestone,
+			CanCollide = false,
+			Parent = model,
+		})
 	end
 end
 
--- Archetype 2: Ruined Emerald Shrine Wall with central pass-through doorway (classic chase jungle-gym!)
+-- Helper: stacked Green Hill carved wooden totem drum column with green mask eyes & optional stone wings.
+local function buildTotemColumn(parent: Instance, baseCF: CFrame, height: number, withWings: boolean, namePrefix: string)
+	local woodBrown = Color3.fromRGB(138, 78, 34)
+	local woodDark = Color3.fromRGB(98, 52, 22)
+	local maskGreen = Color3.fromRGB(78, 174, 54)
+	local maskGold = Color3.fromRGB(224, 188, 68)
+	local wingWhite = Color3.fromRGB(226, 228, 234)
+
+	-- Stepped stone plinth
+	makePart({
+		Name = `{namePrefix}_Plinth`,
+		Size = Vector3.new(6.8, 2.4, 6.8),
+		CFrame = baseCF * CFrame.new(0, 1.2 - 3, 0),
+		Color = Color3.fromRGB(108, 42, 168),
+		Material = Enum.Material.Cobblestone,
+		Parent = parent,
+	})
+
+	-- Solid stacked cylindrical wooden totem core (prominent collidable pillar flanking wall ends)
+	makePart({
+		Name = `{namePrefix}_Core`,
+		Shape = Enum.PartType.Cylinder,
+		Size = Vector3.new(height, 4.8, 4.8),
+		CFrame = baseCF * CFrame.new(0, height * 0.5 - 1.0, 0) * CFrame.Angles(0, 0, math.pi * 0.5),
+		Color = woodBrown,
+		Material = Enum.Material.Wood,
+		Parent = parent,
+	})
+
+	local drums = math.max(3, math.floor(height / 4.2))
+	local stepH = height / drums
+	for d = 1, drums do
+		local y = -1.0 + (d - 0.5) * stepH
+		-- Carved green mask face ring
+		makePart({
+			Name = `{namePrefix}_Drum_{d}`,
+			Shape = Enum.PartType.Cylinder,
+			Size = Vector3.new(stepH * 0.72, 5.2, 5.2),
+			CFrame = baseCF * CFrame.new(0, y, 0) * CFrame.Angles(0, 0, math.pi * 0.5),
+			Color = if d % 2 == 1 then maskGreen else woodDark,
+			Material = Enum.Material.WoodPlanks,
+			CanCollide = false,
+			Parent = parent,
+		})
+		-- Carved totem eye slits on front & back
+		for _, zSide in { -1, 1 } do
+			for _, xOff in { -0.92, 0.92 } do
+				makePart({
+					Name = `{namePrefix}_Eye_{d}_{zSide}_{xOff > 0}`,
+					Size = Vector3.new(0.68, 0.54, 0.35),
+					CFrame = baseCF * CFrame.new(xOff, y + stepH * 0.1, zSide * 2.58),
+					Color = maskGold,
+					Material = Enum.Material.SmoothPlastic,
+					CanCollide = false,
+					Parent = parent,
+				})
+			end
+		end
+	end
+
+	-- White stone wings on upper totem segment
+	if withWings then
+		local wingY = height - 4.2
+		for _, side in { -1, 1 } do
+			makePart({
+				Name = `{namePrefix}_Wing_{side}`,
+				ClassName = "WedgePart",
+				Size = Vector3.new(0.95, 2.5, 5.0),
+				CFrame = baseCF
+					* CFrame.new(side * 4.4, wingY, 0)
+					* CFrame.Angles(0, side * math.pi * 0.5, math.rad(side * -12)),
+				Color = wingWhite,
+				Material = Enum.Material.Slate,
+				CanCollide = false,
+				Parent = parent,
+			})
+		end
+	end
+end
+
+-- Archetype 2: Carved Green Hill Shrine Ruin with pass-through doorway, faceted stonework,
+-- moss trim & winged totem pillars on both ends.
 local function buildRuinedWall(parent: Instance, idx: number, pos: Vector3, yaw: number, rng: Random)
 	local model = Instance.new("Model")
 	model.Name = `SightRuin_{idx}`
@@ -245,8 +430,11 @@ local function buildRuinedWall(parent: Instance, idx: number, pos: Vector3, yaw:
 	local doorW = 9.0
 	local wingW = (span - doorW) * 0.5
 	local baseCF = CFrame.new(pos) * CFrame.Angles(0, yaw, 0)
-	local stone = Color3.fromRGB(rng:NextInteger(88, 104), rng:NextInteger(92, 108), rng:NextInteger(98, 114))
-	local trim = Color3.fromRGB(48, 132, 108)
+	local stone = Color3.fromRGB(154, 72, 224)
+	local stoneLight = Color3.fromRGB(184, 108, 248)
+	local stoneDark = Color3.fromRGB(108, 42, 168)
+	local trim = Color3.fromRGB(54, 168, 52)
+	local grassColor = Color3.fromRGB(186, 232, 162)
 
 	local leftWing = makePart({
 		Name = "WallL",
@@ -258,14 +446,66 @@ local function buildRuinedWall(parent: Instance, idx: number, pos: Vector3, yaw:
 	})
 	model.PrimaryPart = leftWing
 
+	local rightH = height * rng:NextNumber(0.84, 1.0)
 	makePart({
 		Name = "WallR",
-		Size = Vector3.new(wingW, height * rng:NextNumber(0.84, 1.0), thick),
-		CFrame = baseCF * CFrame.new(doorW * 0.5 + wingW * 0.5, height * 0.46 - 3, 0),
+		Size = Vector3.new(wingW, rightH, thick),
+		CFrame = baseCF * CFrame.new(doorW * 0.5 + wingW * 0.5, rightH * 0.5 - 3, 0),
 		Color = stone,
 		Material = Enum.Material.Cobblestone,
 		Parent = model,
 	})
+
+	-- Stepped plinth bases, recessed relief panels, bevelled broken tops & moss trim per wing
+	for _, spec in {
+		{ Side = -1, H = height, Tag = "L" },
+		{ Side = 1, H = rightH, Tag = "R" },
+	} do
+		local wx = spec.Side * (doorW * 0.5 + wingW * 0.5)
+		makePart({
+			Name = `Plinth_{spec.Tag}`,
+			Size = Vector3.new(wingW + 1.4, 3.2, thick + 1.6),
+			CFrame = baseCF * CFrame.new(wx, -1.4, 0),
+			Color = stoneDark,
+			Material = Enum.Material.Slate,
+			CanCollide = false,
+			Parent = model,
+		})
+		for _, faceZ in { -1, 1 } do
+			makePart({
+				Name = `Relief_{spec.Tag}_{faceZ}`,
+				Size = Vector3.new(math.max(2.5, wingW - 2.6), math.max(5, spec.H - 7), 0.7),
+				CFrame = baseCF * CFrame.new(wx, spec.H * 0.5 - 2.6, faceZ * (thick * 0.5 + 0.15)),
+				Color = stoneDark,
+				Material = Enum.Material.Limestone,
+				CanCollide = false,
+				Parent = model,
+			})
+		end
+		-- Broken angled crest wedges + GreenHillThickGrass moss cap
+		makePart({
+			Name = `BrokenCrest_{spec.Tag}`,
+			ClassName = "WedgePart",
+			Size = Vector3.new(thick, 2.8, wingW * 0.65),
+			CFrame = baseCF
+				* CFrame.new(wx - spec.Side * wingW * 0.15, spec.H - 1.7, 0)
+				* CFrame.Angles(0, spec.Side * math.pi * 0.5, 0),
+			Color = stoneLight,
+			Material = Enum.Material.Limestone,
+			CanCollide = false,
+			Parent = model,
+		})
+		makePart({
+			Name = `MossCap_{spec.Tag}`,
+			Size = Vector3.new(wingW + 0.5, 0.9, thick + 0.6),
+			CFrame = baseCF * CFrame.new(wx, spec.H - 2.7, 0),
+			Color = grassColor,
+			Material = Enum.Material.Grass,
+			MaterialVariant = "GreenHillThickGrass",
+			CanCollide = false,
+			Parent = model,
+		})
+	end
 
 	-- Upper lintel over doorway (12.5 studs clearance underneath so runners glide right through!)
 	local lintelH = math.max(7, height - 13)
@@ -273,104 +513,154 @@ local function buildRuinedWall(parent: Instance, idx: number, pos: Vector3, yaw:
 		Name = "Lintel",
 		Size = Vector3.new(doorW + 5, lintelH, thick + 1),
 		CFrame = baseCF * CFrame.new(0, 12.5 + lintelH * 0.5, 0),
-		Color = stone:Lerp(Color3.fromRGB(64, 70, 78), 0.25),
-		Material = Enum.Material.Slate,
+		Color = stoneDark,
+		Material = Enum.Material.Concrete,
+		Parent = model,
+	})
+	makePart({
+		Name = "LintelMoss",
+		Size = Vector3.new(doorW + 4.4, 1.0, thick + 1.4),
+		CFrame = baseCF * CFrame.new(0, 12.5 + lintelH + 0.3, 0),
+		Color = grassColor,
+		Material = Enum.Material.Grass,
+		MaterialVariant = "GreenHillThickGrass",
+		CanCollide = false,
 		Parent = model,
 	})
 
 	-- Subtle emerald shrine rune strip along lintel
-	local rune = makePart({
+	makePart({
 		Name = "RuneTrim",
 		Size = Vector3.new(doorW + 2, 0.9, thick + 1.3),
 		CFrame = baseCF * CFrame.new(0, 13.1, 0),
 		Color = trim,
 		Material = Enum.Material.Neon,
 		CanCollide = false,
+		CastShadow = false,
 		Parent = model,
 	})
-	rune.CanQuery = false
-	rune.CanTouch = false
-	rune.CastShadow = false
 
-	-- End pillars
+	-- Winged Green Hill totem pillars flanking the ruin ends (offset cleanly outside wing edges!)
 	for _, side in { -1, 1 } do
-		makePart({
-			Name = if side < 0 then "PillarL" else "PillarR",
-			Size = Vector3.new(4.4, height + 3.5, 7.0),
-			CFrame = baseCF * CFrame.new(side * (span * 0.5), (height + 3.5) * 0.5 - 3, 0),
-			Color = stone:Lerp(Color3.fromRGB(70, 74, 82), 0.3),
-			Material = Enum.Material.Concrete,
-			Parent = model,
-		})
+		buildTotemColumn(
+			model,
+			baseCF * CFrame.new(side * (span * 0.5 + 1.6), 0, 0),
+			height + 3.0,
+			true,
+			if side < 0 then "PillarL" else "PillarR"
+		)
 	end
 end
 
--- Archetype 3: stepped pine. Solid foliage tiers you can climb: each tier top is at most
--- STEP_MAX above the one below, and the lowest tier starts on the ground, so nobody gets
--- stuck under a canopy. Two crossed blocks per tier give an eight-sided low-poly look.
+-- Archetype 3: high-detail PBR spruce grove (uses ServerStorage.Templates.RealisticPine when present).
 local function buildPineGrove(parent: Instance, idx: number, pos: Vector3, rng: Random)
 	local model = Instance.new("Model")
 	model.Name = `SightGrove_{idx}`
 	model.Parent = parent
 
+	local templates = game:GetService("ServerStorage"):FindFirstChild("Templates")
+	local pineTemplate = if templates ~= nil then templates:FindFirstChild("RealisticPine") else nil
+
 	local count = rng:NextInteger(1, 2)
-	local firstTrunk: Part? = nil
+	local firstTrunk: BasePart? = nil
 	for t = 1, count do
 		local ox = if t == 1 then 0 else rng:NextNumber(-13, 13)
 		local oz = if t == 1 then 0 else rng:NextNumber(-13, 13)
-		local tiers = rng:NextInteger(3, 4)
-		local baseW = rng:NextNumber(15, 18)
-		-- Tiers count up from the lowest ground around the tree, so the first step is never
-		-- taller than STEP_MAX on a slope (on the high side it is just lower).
 		local gy = terrainGroundY(pos.X + ox, pos.Z + oz) or pos.Y
-		for k = 0, 7 do
-			local a = k / 8 * math.pi * 2
-			local r = baseW * 0.5 + 1.5
-			local around = terrainGroundY(pos.X + ox + math.cos(a) * r, pos.Z + oz + math.sin(a) * r)
-			if around ~= nil and around < gy then
-				gy = around
-			end
-		end
 		local tPos = Vector3.new(pos.X + ox, gy, pos.Z + oz)
-		local leafColor = Color3.fromRGB(rng:NextInteger(26, 36), rng:NextInteger(58, 74), rng:NextInteger(50, 62))
-		local topY = 0
 
+		if pineTemplate ~= nil and pineTemplate:IsA("Model") then
+			local sc = rng:NextNumber(0.62, 0.90)
+			local pine = pineTemplate:Clone()
+			pine.Name = `Pine_{t}`
+			pine:ScaleTo(sc)
+			local pCF, pSz = pine:GetBoundingBox()
+			local deltaY = pine:GetPivot().Position.Y - (pCF.Position.Y - pSz.Y * 0.5)
+			pine:PivotTo(CFrame.new(tPos.X, gy + deltaY - 1.2, tPos.Z) * CFrame.Angles(rng:NextNumber(-0.04, 0.04), rng:NextNumber(0, math.pi * 2), rng:NextNumber(-0.04, 0.04)))
+			pine.Parent = model
+
+			local colH = 18 * sc
+			local colD = 2.6 * sc
+			local trunk = makePart({
+				Name = `Trunk_{t}`,
+				Size = Vector3.new(colH, colD, colD),
+				CFrame = CFrame.new(tPos.X, gy + colH * 0.5 - 1.0, tPos.Z) * CFrame.Angles(0, 0, math.pi * 0.5),
+				Color = Color3.fromRGB(92, 62, 42),
+				Material = Enum.Material.Wood,
+				Shape = Enum.PartType.Cylinder,
+				Transparency = 1,
+				Parent = model,
+			})
+			trunk.CastShadow = false
+			if firstTrunk == nil then
+				firstTrunk = trunk
+				model.PrimaryPart = trunk
+			end
+			continue
+		end
+
+		local tiers = rng:NextInteger(3, 4)
+		local baseW = rng:NextNumber(14, 17)
+		local leafColor = Color3.fromRGB(rng:NextInteger(28, 40), rng:NextInteger(88, 112), rng:NextInteger(40, 54))
+		local barkColor = Color3.fromRGB(rng:NextInteger(82, 102), rng:NextInteger(54, 68), rng:NextInteger(36, 46))
+
+		-- Solid wooden trunk resting cleanly on the terrain surface (never buried canopies!)
+		local trunkH = 7.5
+		local trunk = makePart({
+			Name = `Trunk_{t}`,
+			Size = Vector3.new(trunkH, 3.4, 3.4),
+			CFrame = CFrame.new(tPos + Vector3.new(0, trunkH * 0.5 - 2.2, 0)) * CFrame.Angles(0, 0, math.pi * 0.5),
+			Color = barkColor,
+			Material = Enum.Material.Wood,
+			Shape = Enum.PartType.Cylinder,
+			Parent = model,
+		})
+		if firstTrunk == nil then
+			firstTrunk = trunk
+			model.PrimaryPart = trunk
+		end
+
+		local topY = 3.2
 		for tier = 1, tiers do
-			local tierTop = STEP_MAX * tier - rng:NextNumber(0, 0.4)
-			local bottom = if tier == 1 then -2 else tierTop - STEP_MAX - 1.5
+			local tierTop = 3.2 + STEP_MAX * tier - rng:NextNumber(0, 0.35)
+			local bottom = if tier == 1 then 2.8 else tierTop - STEP_MAX - 1.1
 			local h = tierTop - bottom
 			local w = baseW * (1 - (tier - 1) * 0.22)
 			local spin = rng:NextNumber(0, math.pi)
 			for k = 0, 1 do
-				local part = makePart({
+				-- Offset k==1 in height & width so no two faces are ever coplanar (eliminates Z-fighting!)
+				local wOff = if k == 0 then 0 else -0.16
+				local hOff = if k == 0 then 0 else -0.18
+				makePart({
 					Name = `Canopy_{t}_{tier}_{k}`,
-					Size = Vector3.new(w, h, w),
-					CFrame = CFrame.new(tPos + Vector3.new(0, bottom + h * 0.5, 0)) * CFrame.Angles(0, spin + k * math.rad(45), 0),
-					Color = if k == 0 then leafColor else leafColor:Lerp(Color3.fromRGB(20, 40, 34), 0.25),
-					Material = Enum.Material.LeafyGrass,
+					Size = Vector3.new(w + wOff, h + hOff, w + wOff),
+					CFrame = CFrame.new(tPos + Vector3.new(0, bottom + h * 0.5, 0))
+						* CFrame.Angles(0, spin + k * math.rad(45), 0),
+					Color = if k == 0 then leafColor else leafColor:Lerp(Color3.fromRGB(20, 62, 28), 0.22),
+					Material = Enum.Material.Grass,
 					Parent = model,
 				})
-				if tier == 1 and k == 0 and firstTrunk == nil then
-					firstTrunk = part
-					model.PrimaryPart = part
-				end
 			end
 			topY = tierTop
 		end
 
-		-- Trunk tip above the top tier (decoration, no collision so it never blocks a landing).
-		local tipH = rng:NextNumber(6, 9)
-		local tip = makePart({
-			Name = `Tip_{t}`,
-			Size = Vector3.new(2.6, tipH, 2.6),
-			CFrame = CFrame.new(tPos + Vector3.new(0, topY + tipH * 0.5, 0)) * CFrame.Angles(0, math.rad(45), 0),
-			Color = leafColor:Lerp(Color3.fromRGB(16, 34, 30), 0.35),
-			Material = Enum.Material.LeafyGrass,
-			CanCollide = false,
-			Parent = model,
-		})
-		tip.CanQuery = false
-		tip.CanTouch = false
+		-- Tapered pine crown tip (two stepped cones, no boxy pillar!)
+		for step = 1, 2 do
+			local tipW = if step == 1 then 4.6 else 2.2
+			local tipH = if step == 1 then 3.2 else 3.4
+			local tipY = topY + (if step == 1 then 1.4 else 4.2)
+			local tip = makePart({
+				Name = `Tip_{t}_{step}`,
+				Size = Vector3.new(tipW, tipH, tipW),
+				CFrame = CFrame.new(tPos + Vector3.new(0, tipY, 0)) * CFrame.Angles(0, math.rad(22 + step * 35), 0),
+				Color = leafColor:Lerp(Color3.fromRGB(22, 74, 34), 0.15 * step),
+				Material = Enum.Material.Grass,
+				CanCollide = false,
+				Parent = model,
+			})
+			tip.CanQuery = false
+			tip.CanTouch = false
+		end
 	end
 end
 

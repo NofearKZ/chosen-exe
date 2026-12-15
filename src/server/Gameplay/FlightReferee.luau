@@ -203,50 +203,26 @@ function FlightReferee._referee(
 		track.Energy = 0
 	end
 
-	-- A spring / pad launch rises much faster than flight climbs: its arc is exempt.
+	-- Universal world-Y ceiling: never snap flyers to the ground and never lock their flight!
+	local maxWorldY = profile.MaxWorldY
 	local riseSpeed = root.AssemblyLinearVelocity.Y
 	if riseSpeed > profile.ClimbSpeed * LAUNCH_CLIMB_FACTOR then
 		local arcSeconds = 2 * riseSpeed / math.max(workspace.Gravity, 1)
 		track.ExemptUntil = math.max(track.ExemptUntil, clock + arcSeconds + LAUNCH_EXEMPT_EXTRA_SECONDS)
 	end
-	if ground == nil then
-		track.OverCapTicks = 0
-		return
-	end
 	local exempt = clock < track.ExemptUntil
-	if not exempt and riseSpeed > -FALLING_SPEED and altitude > cap + tolerance then
-		track.OverCapTicks += 1
-	else
-		track.OverCapTicks = 0
+	if not exempt and root.Position.Y > maxWorldY + tolerance then
+		local velocity = root.AssemblyLinearVelocity
+		if velocity.Y > 0 then
+			root.AssemblyLinearVelocity = Vector3.new(velocity.X, 0, velocity.Z)
+		end
+		-- Only clamp Y back to the sky ceiling if far above it (never teleport to the ground!)
+		if root.Position.Y > maxWorldY + tolerance + 8 then
+			root.CFrame = CFrame.new(root.Position.X, maxWorldY + tolerance, root.Position.Z) * root.CFrame.Rotation
+			root.AssemblyLinearVelocity = Vector3.new(velocity.X, math.min(velocity.Y, 0), velocity.Z)
+		end
 	end
-	local airtimeLimit = profile.EnergySeconds + Movement.SuperFlightServerGraceSeconds + Movement.SuperFlightServerSlackSeconds
-	local snapY: number? = nil
-	if track.OverCapTicks >= ALTITUDE_STRIKE_TICKS then
-		snapY = ground.Position.Y + cap
-	elseif not exempt and track.Energy <= 0 and track.AirborneFor > airtimeLimit and riseSpeed > -FALLING_SPEED then
-		snapY = ground.Position.Y + standHeight
-	end
-	if snapY == nil then
-		return
-	end
-	local velocity = root.AssemblyLinearVelocity
-	root.CFrame = CFrame.new(root.Position.X, snapY, root.Position.Z) * root.CFrame.Rotation
-	root.AssemblyLinearVelocity = Vector3.new(velocity.X, math.min(velocity.Y, 0), velocity.Z)
 	track.OverCapTicks = 0
-	extendDeadline(player, "FlightLockedUntil", serverNow() + Movement.SuperFlightLockSeconds)
-	if clock >= self._logAt then
-		self._logAt = clock + LOG_INTERVAL_SECONDS
-		warn(
-			string.format(
-				"[FlightReferee] %s (%s) snapped down (altitude %.1f, airtime %.1fs, meter %.1fs)",
-				player.Name,
-				profile.Kind,
-				altitude,
-				track.AirborneFor,
-				track.Energy
-			)
-		)
-	end
 end
 
 function FlightReferee.Clear(self: FlightReferee)

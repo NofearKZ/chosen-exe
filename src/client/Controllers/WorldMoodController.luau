@@ -56,7 +56,26 @@ mistRayParams.RespectCanCollide = true -- the floor, not decals, foliage or effe
 
 local function readTargetCorruption(): number
 	local value = workspace:GetAttribute(WorldMoods.CorruptionAttribute)
-	return if type(value) == "number" then math.clamp(value, 0, 1) else 0
+	local base = if type(value) == "number" then math.clamp(value, 0, 1) else 0
+	local restoredAttr = workspace:GetAttribute("RestoredAltars")
+	local restoredCount = if type(restoredAttr) == "number" then math.floor(restoredAttr) else 0
+	local altarsFolder = workspace:FindFirstChild("Altars")
+	if altarsFolder ~= nil then
+		local completed = 0
+		for _, altar in altarsFolder:GetChildren() do
+			if altar:GetAttribute("Completed") == true then
+				completed += 1
+			end
+		end
+		if completed > restoredCount then
+			restoredCount = completed
+		end
+	end
+	if restoredCount > 0 then
+		local byFire = math.clamp(restoredCount / 7, 0, 1)
+		return math.max(base, byFire)
+	end
+	return base
 end
 
 local function scenePreset(): Mood?
@@ -170,13 +189,13 @@ local function ensureEffect(name: string, className: string): Instance
 	local created = Instance.new(className)
 	created.Name = name
 	if created:IsA("DepthOfFieldEffect") then
-		created.NearIntensity = 0
-		created.FocusDistance = 36
-		created.InFocusRadius = 70
-		created.FarIntensity = 0
+		created.NearIntensity = 0.05
+		created.FocusDistance = 28
+		created.InFocusRadius = 64
+		created.FarIntensity = 0.24
 	elseif created:IsA("SunRaysEffect") then
-		created.Spread = 0.7
-		created.Intensity = 0
+		created.Spread = 0.82
+		created.Intensity = 0.14
 	end
 	created.Parent = Lighting
 	return created
@@ -211,8 +230,8 @@ local function ensureMist(): (Part, ParticleEmitter)
 	})
 	emitter.Rotation = NumberRange.new(0, 360)
 	emitter.RotSpeed = NumberRange.new(-5, 5)
-	emitter.LightInfluence = 0.3 -- night scenes are dark: the mist keeps a faint glow of its own
-	emitter.LightEmission = 0.05
+	emitter.LightInfluence = 0.55 -- catches wildfire glow & altar lights while staying visible at night
+	emitter.LightEmission = 0.06
 	emitter.Brightness = 1
 	emitter.Parent = part
 	part.Parent = workspace.CurrentCamera
@@ -263,6 +282,9 @@ local function apply(mood: Mood)
 	setColor(Lighting, "Ambient", mood.Ambient)
 	setColor(Lighting, "OutdoorAmbient", mood.OutdoorAmbient)
 	setColor(Lighting, "ColorShift_Top", mood.ColorShiftTop)
+	if mood.ColorShiftBottom ~= nil then
+		setColor(Lighting, "ColorShift_Bottom", mood.ColorShiftBottom)
+	end
 
 	local atmosphere = Lighting:FindFirstChild(WorldMoods.Names.Atmosphere) or Lighting:FindFirstChildOfClass("Atmosphere")
 	if atmosphere == nil then
@@ -299,8 +321,36 @@ local function apply(mood: Mood)
 		setColor(clouds, "Color", mood.CloudColor)
 	end
 
-	setNumber(ensureEffect(WorldMoods.Names.Dof, "DepthOfFieldEffect"), "FarIntensity", mood.DofFarIntensity, 0.003)
-	setNumber(ensureEffect(WorldMoods.Names.SunRays, "SunRaysEffect"), "Intensity", mood.SunRaysIntensity, 0.002)
+	local grade = Lighting:FindFirstChild(WorldMoods.Names.Grade) or Lighting:FindFirstChildOfClass("ColorCorrectionEffect")
+	if grade ~= nil and grade:IsA("ColorCorrectionEffect") and type(mood.GradeBrightness) == "number" then
+		setNumber(grade, "Brightness", mood.GradeBrightness, 0.003)
+	end
+
+	local dof = ensureEffect(WorldMoods.Names.Dof, "DepthOfFieldEffect")
+	if dof:IsA("DepthOfFieldEffect") then
+		setNumber(dof, "FarIntensity", mood.DofFarIntensity, 0.003)
+		if type(mood.DofNearIntensity) == "number" then
+			setNumber(dof, "NearIntensity", mood.DofNearIntensity, 0.003)
+		end
+		if type(mood.DofInFocusRadius) == "number" then
+			setNumber(dof, "InFocusRadius", mood.DofInFocusRadius, 0.25)
+		end
+		-- Dynamic camera-to-character autofocus so gameplay stays razor-sharp while distant horror fog softens
+		local targetFocus = 28
+		local cam = workspace.CurrentCamera
+		local char = if player ~= nil then player.Character else nil
+		local hrp = if char ~= nil then char:FindFirstChild("HumanoidRootPart") else nil
+		if cam ~= nil and hrp ~= nil and hrp:IsA("BasePart") then
+			local dist = (cam.CFrame.Position - hrp.Position).Magnitude
+			targetFocus = math.clamp(dist + 8, 16, 65)
+		end
+		setNumber(dof, "FocusDistance", targetFocus, 0.4)
+	end
+	local rays = ensureEffect(WorldMoods.Names.SunRays, "SunRaysEffect")
+	if rays:IsA("SunRaysEffect") then
+		setNumber(rays, "Intensity", mood.SunRaysIntensity, 0.002)
+		setNumber(rays, "Spread", 0.82, 0.01)
+	end
 	applyMist(mood)
 end
 

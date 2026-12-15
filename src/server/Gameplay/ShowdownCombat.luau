@@ -327,23 +327,15 @@ function ShowdownCombat._setPortals(self: ShowdownCombat, mode: "Open" | "Locked
 		local visual = portal.Visual
 		if visual ~= nil then
 			if mode == "Open" then
-				visual.Color = Color3.fromRGB(80, 200, 255)
+				visual.Color = Color3.fromRGB(255, 255, 255)
 				visual.Material = Enum.Material.Neon
-				visual.Transparency = 0.25
+				visual.Transparency = 0.05
 			elseif mode == "Locked" then
 				visual.Color = Color3.fromRGB(200, 20, 30)
 				visual.Material = Enum.Material.Neon
 				visual.Transparency = 0.4
 			else
-				if portal.OriginalColor ~= nil then
-					visual.Color = portal.OriginalColor
-				end
-				if portal.OriginalMaterial ~= nil then
-					visual.Material = portal.OriginalMaterial
-				end
-				if portal.OriginalTransparency ~= nil then
-					visual.Transparency = portal.OriginalTransparency
-				end
+				visual.Transparency = 1
 			end
 		end
 	end
@@ -534,9 +526,6 @@ function ShowdownCombat.OnKillerHitSuper(self: ShowdownCombat)
 		return
 	end
 	local t = serverNow()
-	self._flightEnergy = 0
-	self:_publishFlightEnergy()
-	extendDeadline(super, "SuperFlightLockedUntil", t + SuperConfig.KillerHitFlightLockSeconds)
 	super:SetAttribute("SlowedUntil", t + SuperConfig.KillerHitSlowSeconds)
 	super:SetAttribute("SlowMultiplier", SuperConfig.KillerHitSlowMultiplier)
 end
@@ -1468,55 +1457,25 @@ function ShowdownCombat._refereeSuper(self: ShowdownCombat, dt: number)
 	end
 	self:_publishFlightEnergy()
 
-	-- 5. Enforcement. A rise much faster than flight can climb is a launch (spring): its
-	-- arc is exempt from the altitude cap and the speed check.
+	-- 5. Universal world-Y ceiling: never snap the Super down to the ground or lock flight!
+	local maxWorldY = if profile ~= nil then profile.MaxWorldY else MovementConfig.FlightMaxWorldY
 	local riseSpeed = root.AssemblyLinearVelocity.Y
 	if riseSpeed > climbSpeed * LAUNCH_CLIMB_FACTOR then
 		local arcSeconds = 2 * riseSpeed / math.max(workspace.Gravity, 1)
 		self._exemptUntil = math.max(self._exemptUntil, clock + arcSeconds + SuperConfig.SpeedCheckExemptSeconds)
 	end
 	local exempt = clock < self._exemptUntil
-	local snapY: number? = nil
-	if ground ~= nil then
-		if not exempt and riseSpeed > -FALLING_SPEED and altitude > altitudeCap + capTolerance then
-			self._overCapTicks += 1
-		else
-			self._overCapTicks = 0
-		end
-		-- Out of energy and still in the air long after the client would have landed.
-		-- Not exempt: no legal move keeps the Super up this long.
-		local airtimeLimit = maxEnergy
-			+ MovementConfig.SuperFlightServerGraceSeconds
-			+ MovementConfig.SuperFlightServerSlackSeconds
-		if self._overCapTicks >= ALTITUDE_STRIKE_TICKS then
-			snapY = ground.Position.Y + altitudeCap
-		elseif self._flightEnergy <= 0 and self._airborneFor > airtimeLimit then
-			snapY = ground.Position.Y + standHeight
-		end
-	else
-		self._overCapTicks = 0
-	end
-	if snapY ~= nil then
+	if not exempt and root.Position.Y > maxWorldY + capTolerance then
 		local velocity = root.AssemblyLinearVelocity
-		root.CFrame = CFrame.new(root.Position.X, snapY, root.Position.Z) * root.CFrame.Rotation
-		root.AssemblyLinearVelocity = Vector3.new(velocity.X, math.min(velocity.Y, 0), velocity.Z)
-		self._overCapTicks = 0
-		self._lastSamplePos = nil
-		extendDeadline(super, "SuperFlightLockedUntil", serverNow() + MovementConfig.SuperFlightLockSeconds)
-		if clock >= self._refereeLogAt then
-			self._refereeLogAt = clock + SPEED_WINDOW_SECONDS
-			warn(
-				string.format(
-					"[ShowdownCombat] Super %s snapped down (altitude %.1f, airtime %.1fs, energy %.1fs)",
-					super.Name,
-					altitude,
-					self._airborneFor,
-					self._flightEnergy
-				)
-			)
+		if velocity.Y > 0 then
+			root.AssemblyLinearVelocity = Vector3.new(velocity.X, 0, velocity.Z)
 		end
-		return
+		if root.Position.Y > maxWorldY + capTolerance + 8 then
+			root.CFrame = CFrame.new(root.Position.X, maxWorldY + capTolerance, root.Position.Z) * root.CFrame.Rotation
+			root.AssemblyLinearVelocity = Vector3.new(velocity.X, math.min(velocity.Y, 0), velocity.Z)
+		end
 	end
+	self._overCapTicks = 0
 
 	-- 6. Speed telemetry over ~1 s windows of horizontal travel. Logs only unless
 	-- SuperConfig.SpeedEnforce is on, which moves the Super back to the last valid sample.
@@ -1631,6 +1590,23 @@ function ShowdownCombat.TriggerAwaken(self: ShowdownCombat, player: Player): boo
 		):Play()
 	end
 
+	-- Variant A: all 7 Chaos Emeralds lift off their Angel Island altars and fly straight to the Chosen One!
+	workspace:SetAttribute("EmeraldsClaimed", true)
+	local altarOrigins: { [string]: Vector3 } = {}
+	local altarsFolder = workspace:FindFirstChild(GameConfigs.World.Altars)
+	if altarsFolder ~= nil then
+		for _, altar in altarsFolder:GetChildren() do
+			local emNameAttr = altar:GetAttribute("EmeraldName")
+			local core = if altar:IsA("Model")
+				then (altar.PrimaryPart or altar:FindFirstChild("EmeraldCore"))
+				elseif altar:IsA("BasePart") then altar
+				else nil
+			if type(emNameAttr) == "string" and core ~= nil and core:IsA("BasePart") then
+				altarOrigins[emNameAttr] = core.Position
+			end
+		end
+	end
+
 	for _, recipient in self._context.GetRecipients() do
 		if recipient.Parent ~= nil then
 			Remotes.Events.GameVFX:FireClient(recipient, "SuperTransformStart", startCF.Position, {
@@ -1639,6 +1615,7 @@ function ShowdownCombat.TriggerAwaken(self: ShowdownCombat, player: Player): boo
 				Duration = curlSeconds,
 				HeroId = heroId,
 				Cutscene = cutscene ~= nil,
+				AltarOrigins = altarOrigins,
 			})
 		end
 	end

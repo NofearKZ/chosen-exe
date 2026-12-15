@@ -21,7 +21,7 @@ export type SurvivorClass = "Runner" | "Stunner" | "Scanner" | "Controller"
 export type KillerClass = "Chaser" | "Stealth" | "Controller" | "Juggernaut"
 export type RankId = "D" | "C" | "B" | "A" | "S" | "X"
 export type MatchEventId = "BloodFog" | "ChaosOverload" | "SignalJam"
-export type MatchState = "Waiting" | "Draft" | "InProgress" | "Showdown" | "Ended"
+export type MatchState = "Waiting" | "Draft" | "InProgress" | "Showdown" | "Ended" | "Intermission"
 export type HealthState = "Healthy" | "Injured" | "Downed" | "Cocooned" | "Eliminated" | "Escaped"
 export type QTEResult = "Great" | "Good" | "Fail"
 -- One card of a hero transformation cutscene (GameConfigs.Super.TransformCutscenes).
@@ -291,8 +291,8 @@ local Match = {
 	MinSurvivors = 1, -- small friend groups: 1 Killer + 1 Survivor can play; raise once the game has a crowd
 	MaxSurvivors = 6,
 	TimeLimitSeconds = 1800, -- 30:00 hard limit, resolved by ImpactTracker (no automatic Killer win)
-	AltarCountMin = 9,
-	AltarCountMax = 10,
+	AltarCountMin = 7,
+	AltarCountMax = 7,
 	-- Altars and cover must stay within this radius from the arena centre (the cliff guards sit at r=382).
 	ArenaPlayableRadius = 350, -- the floor runs to ~r=385
 	EmeraldsRequired = 7,
@@ -647,7 +647,7 @@ local RankTiers: { RankTier } = {
 
 local Ranked = {
 	Tiers = RankTiers,
-	StartingMMR = 500, -- PLACEHOLDER
+	StartingMMR = 1000,
 	MinMMR = 0,
 	-- Only low ranks receive beginner noise-warning text hints (e.g. QTE fail noise reminder);
 	-- medium & high ranks (B, A, S, X) get clean minimal feedback without hand-holding text.
@@ -760,6 +760,7 @@ local Rings = {
 	ScatterLifetimeSeconds = 10,
 	ScatterRadius = 8,
 	PickupRadius = 4,
+	RingMonitorReward = 10,
 }
 
 local Super = {
@@ -1098,7 +1099,8 @@ local Movement = {
 	-- Super flight: holding Jump climbs while energy lasts; energy refills only on the ground.
 	SuperFlightClimbSpeed = 22, -- upward climb speed while flight thrust is active
 	SuperFlightAccelRate = 10.5, -- responsiveness when reversing a fall into climb
-	SuperFlightMaxAltitude = 15, -- max root height above the surface below
+	SuperFlightMaxAltitude = 15, -- legacy per-surface ref (kept for config assertions)
+	FlightMaxWorldY = 74, -- universal world-Y flight ceiling across the entire map (no ground-plane drop!)
 	SuperFlightEnergySeconds = 4, -- seconds of flight thrust on a full meter
 	SuperFlightRefillPerSecond = 1.0, -- energy regained per second on the ground
 	SuperFlightRefillDelaySeconds = 0.5, -- ground time before refill starts
@@ -1891,6 +1893,8 @@ local Audio = {
 		Menu = "rbxassetid://102565625241970", -- Track 1: assets/audio/01_menu_lobby.mp3
 		Lobby = "rbxassetid://102565625241970", -- Track 1: assets/audio/01_menu_lobby.mp3 (shared with Menu, seamless)
 		MatchAmbient = "rbxassetid://117612153709579", -- Track 2: assets/audio/02_match_ambient.mp3
+		-- Plays once half of the altars are restored (>= 4 of 7, forest burning!).
+		MatchWildfire = "rbxassetid://83736848987008", -- assets/audio/07_match_wildfire.mp3 (6:50)
 		-- Chase music is layered on top of this bed by TerrorMusic (see Audio.TerrorMusic).
 		SuperDefault = "rbxassetid://78825293794738", -- Track 3: assets/audio/03_super_default.mp3 (all non-Mythic Super forms)
 		Showdown = "", -- Optional fallback alias if SuperDefault is empty
@@ -1911,6 +1915,7 @@ local Audio = {
 		Menu = 0.55,
 		Lobby = 0.55,
 		MatchAmbient = 0.48,
+		MatchWildfire = 0.54,
 		SuperDefault = 0.50,
 		HeroSuper = 0.55,
 		Duel = 0.54,
@@ -2005,6 +2010,11 @@ local Audio = {
 		ABL_Laugh_AncientX = "rbxassetid://9116239130", -- Laugh Evil Male Various Versions 2
 		ABL_Laugh_CursedPlush = "rbxassetid://9113784466", -- Child Giggle 1 (ProSoundEffects), first 2.6 s only
 		ABL_Laugh_Mimic = "rbxassetid://9116239157", -- Laugh Evil Male Various Versions 3
+		-- Classic Green Hill Zone interactive prop SFX
+		GH_StarPost = "rbxassetid://140207476686730", -- Star Post checkpoint chime (played lowered pitch)
+		GH_RingLoss = "rbxassetid://99200850658035", -- Classic Sonic Ring Loss / Scatter
+		GH_MonitorBreak = "rbxassetid://82689011355732", -- Classic Sonic Monitor break
+		GH_GoalPost = "rbxassetid://96848780146838", -- Goal Post spin chime (normal for Survivor, lowered pitch for Killer)
 	} :: { [string]: string },
 	-- Pitch of each Killer's laugh (ABL_Laugh_<KillerId>): one voice per Killer.
 	KillerLaughPitch = {
@@ -2207,6 +2217,7 @@ local World = {
 	Altars = "Altars",
 	Portals = "Portals",
 	RingSpawns = "RingSpawns",
+	RingMonitors = "RingMonitors",
 	Barriers = "Barriers",
 	Springs = "Springs",
 	BoostPads = "BoostPads",
@@ -2276,7 +2287,7 @@ local Emblems: { [string]: string } = {
 local Data = {
 	StoreName = "PlayerData", -- shared by lobby and match places (same universe)
 	KeyPrefix = "Player_",
-	SchemaVersion = 1,
+	SchemaVersion = 2, -- v2: migrates legacy 500-MMR testers up to StartingMMR (1000) once
 	AutosaveIntervalSeconds = 120,
 	-- Session lock: protects against two servers writing the same profile during teleports.
 	SessionLockStaleSeconds = 600, -- a lock not refreshed for this long is considered dead
@@ -2307,8 +2318,9 @@ local Controls = {
 
 -- Player settings kept in the profile, so they follow the player from the lobby to
 -- the arena (SettingsController saves, Systems/SettingsSync validates and restores).
--- "Volume" = a number 0..1 in 0.1 steps, "Toggle" = a boolean.
-local ClientSettings: { [string]: "Volume" | "Toggle" } = {
+-- "Volume" = a number 0..1 in 0.1 steps, "Toggle" = a boolean, "Language" = "en" | "ru".
+local ClientSettings: { [string]: "Volume" | "Toggle" | "Language" } = {
+	Language = "Language",
 	MusicVolume = "Volume",
 	SFXVolume = "Volume",
 	TerrorVolume = "Volume",

@@ -27,7 +27,7 @@ local started = false
 local lastSaveAt: { [Player]: number } = {}
 
 -- The stored form of `value` for setting `name`, or nil if it is not allowed.
-local function sanitize(name: unknown, value: unknown): (string?, (number | boolean)?)
+local function sanitize(name: unknown, value: unknown): (string?, (number | boolean | string)?)
 	if type(name) ~= "string" then
 		return nil, nil
 	end
@@ -39,6 +39,10 @@ local function sanitize(name: unknown, value: unknown): (string?, (number | bool
 	elseif kind == "Volume" then
 		if type(value) == "number" and value == value then
 			return name, math.clamp(math.round(value * 10) / 10, 0, 1)
+		end
+	elseif kind == "Language" then
+		if value == "en" or value == "ru" then
+			return name, value
 		end
 	end
 	return nil, nil
@@ -66,7 +70,7 @@ local function onSaveSettings(player: Player, values: unknown)
 	if type(values) ~= "table" or not PlayerDataManager.IsLoaded(player) then
 		return
 	end
-	local cleaned: { [string]: number | boolean } = {}
+	local cleaned: { [string]: number | boolean | string } = {}
 	local count = 0
 	for name, value in values :: { [unknown]: unknown } do
 		count += 1

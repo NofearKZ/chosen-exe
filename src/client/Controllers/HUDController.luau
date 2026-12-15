@@ -23,6 +23,7 @@ local TeleportService = game:GetService("TeleportService")
 local UserInputService = game:GetService("UserInputService")
 
 local GameConfigs = require(ReplicatedStorage.Shared.Configs.GameConfigs)
+local Locale = require(ReplicatedStorage.Shared.Util.Locale)
 local SuperMoves = require(ReplicatedStorage.Shared.Util.SuperMoves)
 local Remotes = require(ReplicatedStorage.Shared.Remotes)
 local UI = require(script.Parent.Parent.Util.UI)
@@ -559,7 +560,7 @@ local function onSlotTap(key: string)
 	if isKiller() then
 		if key == "Q" then
 			MovementController.TriggerKillerAbility("Primary")
-		elseif key == "R" then
+		elseif key == "R" or key == "E" then
 			MovementController.TriggerKillerAbility("Secondary")
 		end
 	elseif player:GetAttribute("IsSuper") == true then
@@ -2097,12 +2098,19 @@ local function onMatchState(payload: { [string]: any })
 		elseif newScenario == "Evacuation" then
 			UI.flash(
 				gui,
-				if isKiller() then "SUPER TRANSFORMED — STOP ESCAPE!" else "PORTALS OPEN — ESCAPE!",
+				if isKiller()
+					then (if Locale.GetLanguage() == "ru" then "SUPER-ПРОБУЖДЕНИЕ — ОСТАНОВИ ПОБЕГ!" else "SUPER TRANSFORMED — STOP ESCAPE!")
+					else Locale.T("HUD.PortalsOpen"),
 				Colors.Chosen,
 				3.5
 			)
 		elseif newScenario == "Duel" then
-			UI.flash(gui, "FINAL DUEL — PORTALS LOCKED", CRIMSON, 3.5)
+			UI.flash(
+				gui,
+				if Locale.GetLanguage() == "ru" then "ФИНАЛЬНАЯ ДУЭЛЬ — ПОРТАЛЫ ЗАКРЫТЫ" else "FINAL DUEL — PORTALS LOCKED",
+				CRIMSON,
+				3.5
+			)
 		end
 	end
 
@@ -2178,9 +2186,9 @@ updateIntroCountdown = function(introLeft: number, clock: number)
 		local jitter = (1 - frac) * 6 + math.sin(clock * 37) * 1.5
 		introGhostRed.Position = UDim2.fromOffset(-jitter, math.sin(clock * 23) * 1.5)
 		introGhostCyan.Position = UDim2.fromOffset(jitter, -math.sin(clock * 29) * 1.5)
-		introCaption.Text = "SIGNAL LOCKED // MATCH STARTS IN"
+		introCaption.Text = Locale.T("HUD.IntroSignal")
 		introCaption.TextTransparency = 0.15 + (math.sin(clock * 6) + 1) * 0.15
-		introRole.Text = if killerRole then "YOU ARE THE KILLER  -  HUNT THEM DOWN" else "AWAKEN THE ALTARS  -  SURVIVE"
+		introRole.Text = if killerRole then Locale.T("HUD.IntroHunt") else Locale.T("HUD.IntroSurvive")
 		introRole.TextColor3 = if killerRole then CRIMSON_TEXT else Color3.fromRGB(235, 235, 240)
 		return
 	end
@@ -2188,7 +2196,10 @@ updateIntroCountdown = function(introLeft: number, clock: number)
 		-- Countdown just ended: GO moment.
 		introLastSec = -1
 		introGoUntil = clock + 0.9
-		setIntroNumber(if killerRole then "HUNT!" else "RUN!", if killerRole then Color3.fromRGB(255, 60, 72) else Color3.fromRGB(255, 230, 90))
+		local goWord = if killerRole
+			then (if Locale.GetLanguage() == "ru" then "ОХОТА!" else "HUNT!")
+			else (if Locale.GetLanguage() == "ru" then "БЕГИ!" else "RUN!")
+		setIntroNumber(goWord, if killerRole then Color3.fromRGB(255, 60, 72) else Color3.fromRGB(255, 230, 90))
 		introNumberScale.Scale = INTRO_NUMBER_SCALE * 0.6
 		UI.tween(introNumberScale, 0.25, { Scale = INTRO_NUMBER_SCALE * 1.1 }, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
 		UI.tween(introScrim, 0.6, { BackgroundTransparency = 1 })
@@ -2264,7 +2275,7 @@ local function updateFrame(dt: number)
 	if showSurvivorVitals then
 		local ringsVal = player:GetAttribute("Rings")
 		local ringCount = if type(ringsVal) == "number" then ringsVal else 0
-		ringsLabel.Text = `RINGS: {ringCount}`
+		ringsLabel.Text = `{Locale.T("HUD.Rings")}: {ringCount}`
 		local heroId = tostring(player:GetAttribute("HeroId") or "")
 		if heroId == "ModernSpeedster" then
 			local boosting = player:GetAttribute("RingBoostActive") == true
@@ -2398,11 +2409,12 @@ local function updateFrame(dt: number)
 				ic1[1], ic1[2],
 				primaryAccent
 			)
+			local secondaryKey = if killerId == "OriginalX" then "E" else "R"
 			abilitySlot2.SetState(
 				MovementController.GetAbilityCooldownRemaining("Secondary"),
 				pair.Secondary.CooldownSeconds,
 				secondaryTitle,
-				"R",
+				secondaryKey,
 				ic2[1], ic2[2],
 				secondaryAccent
 			)
@@ -2794,7 +2806,9 @@ function HUDController.Start()
 
 	player:GetAttributeChangedSignal("AwakenReady"):Connect(function()
 		if player:GetAttribute("AwakenReady") == true then
-			local awakenText = if TouchLayout.IsTouch() then "★ TAP AWAKEN — UNLEASH CHAOS!" else "★ PRESS [C] TO AWAKEN — UNLEASH CHAOS!"
+			local awakenText = if TouchLayout.IsTouch()
+				then (if Locale.GetLanguage() == "ru" then "★ НАЖМИ ПРОБУЖДЕНИЕ — ВЫСВОБОДИ ХАОС!" else "★ TAP AWAKEN — UNLEASH CHAOS!")
+				else Locale.T("HUD.AwakenPrompt")
 			UI.flash(gui, awakenText, GOLD_SUPER, 4.5, 0.24)
 			Sfx.play("ABL_Awaken", 0.75)
 		end
